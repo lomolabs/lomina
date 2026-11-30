@@ -94,6 +94,10 @@ public:
                        PoolMultiFn pool, void* user, int32_t* out, std::string& err);
     /// Accepted prefix per slot. Rejected proposal rows never enter its recurrent/index/PLE state.
     bool commit_slot_prefixes(const int* keep, std::string& err);
+    /// LAMINA_BATCH_CYCLE=1 (opt-in; docs/FLASH_BATCH.md "Overlapped commit and drafts"): commit_slot_prefixes stages
+    /// each slot from a pinned block of its own and waits once for all slots instead of once per slot: the same kernels
+    /// on the same stream in the same order.  Call after init_slots.  Unset: the per-slot waits, as before.
+    bool set_batch_cycle(std::string& err);
     void set_slot_sampling(int slot, const lamina::kernels::SamplerParams& sp,
                            const int32_t* history = nullptr, int history_len = 0);
 
@@ -231,6 +235,8 @@ private:
     std::map<std::vector<int>, SlotGraph> slot_exec_;
     uint64_t slot_tick_ = 0;   // least-recently-used order of the cached slot layouts
     GraphLog* graph_log_ = nullptr;   // LAMINA_BATCH_STATS (set_batch_stats)
+    bool batch_cycle_ = false;        // LAMINA_BATCH_CYCLE (set_batch_cycle)
+    int32_t* h_commit_cycle_ = nullptr;   // ... per slot: [n_keep, last row, pos_0 .. pos_{max_t-1}], pinned
     int last_groups_ = 1, last_cut_ = 0;
     std::vector<lamina::kernels::SamplerParams> slot_sampling_;
     std::vector<const int32_t*> slot_history_;

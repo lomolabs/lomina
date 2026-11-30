@@ -34,7 +34,95 @@ void record(const std::string& name, const std::string& output) {
     static const std::regex timing("-?[0-9]+\\.[0-9]+");
     g_transcripts.emplace_back(name, std::regex_replace(output, timing, "#"));
 }
-void scenario(bool mtp) {
+#ifndef FLASH_BATCH_BASELINE
+// ---- LAMINA_BATCH_CYCLE's two-phase draft (FlashBatchOps::draft_begin/draft_end), built from a scenario's one-phase
+// `draft`: the begin keeps the arguments, the end runs that same draft with them (after the commit) and returns at most
+// its max_drafts.  Every window cycle's calls are logged ('|' a window, B<slot> a begin, C the commit, E<slot> an end,
+// D<slot> a dropped end) and checked: the begins come before the commit, the ends after it in slot order, every begin
+// is ended exactly once before the next window, and the one-phase `draft` is never reached.
+struct TwoPhase {
+    struct Pending { bool on = false; int first = 0, rows = 0, accepted = 0, chain = 0; int64_t old_pos = 0;
+                     std::array<int32_t, 8> picks{}; };
+    std::array<Pending, 4> pend;
+    std::string log;
+    int begins = 0, ends = 0, drops = 0, one_phase = 0;
+    // optional failure points: (slot, window) of a failing begin / end
+    int windows = 0, fail_begin_slot = -1, fail_begin_window = -1, fail_end_slot = -1, fail_end_window = -1;
+    std::function<bool(int,int,int,int64_t,int,const int32_t*,int,int32_t*,int&,std::string&)> inner;
+    bool idle() const { for (const auto& q : pend) if (q.on) return false; return true; }
+    // the part of the log since the last window
+    std::string cycle() const { const size_t at = log.rfind('|'); return at == std::string::npos ? log : log.substr(at + 1); }
+};
+void make_two_phase(FlashBatchOps& ops, const std::shared_ptr<TwoPhase>& tp) {
+    tp->inner = std::move(ops.draft);
+    ops.draft = [tp](int b,int f,int n,int64_t p,int a,const int32_t* picks,int md,int32_t* out,int& n_out,std::string& e) {
+        ++tp->one_phase; return tp->inner(b,f,n,p,a,picks,md,out,n_out,e); };
+    auto decode = std::move(ops.decode);
+    ops.decode = [tp, decode](const int* rows,int n,const int32_t* tok,const int64_t* pos,const std::vector<FlashSlot>& slots,
+                              int32_t* out,std::string& e) {
+        assert(tp->idle());   // every begun draft was ended before this window
+        ++tp->windows; tp->log += "|";
+        return decode(rows,n,tok,pos,slots,out,e); };
+    auto commit = std::move(ops.commit);
+    ops.commit = [tp, commit](const int* keep,std::string& e) {
+        const std::string c = tp->cycle();
+        assert(c.find('C') == std::string::npos && c.find('E') == std::string::npos);   // one commit, before any end
+        tp->log += "C";
+        return commit(keep,e); };
+    ops.draft_begin = [tp](int b,int first,int n,int64_t p,int a,const int32_t* picks,int md,std::string& e) {
+        assert(b >= 0 && b < 4 && !tp->pend[(size_t) b].on && n >= 1 && n <= 8);
+        assert(tp->cycle().find('C') == std::string::npos);   // before the commit
+        if (b == tp->fail_begin_slot && tp->windows == tp->fail_begin_window) { e = "fixture draft failure"; return false; }
+        auto& q = tp->pend[(size_t) b];
+        q.on = true; q.first = first; q.rows = n; q.old_pos = p; q.accepted = a; q.chain = md;
+        for (int i = 0; i < n; ++i) q.picks[(size_t) i] = picks[i];
+        ++tp->begins; tp->log += "B" + std::to_string(b);
+        return true; };
+    ops.draft_end = [tp](int b,int md,int32_t* out,int& n_out,std::string& e) {
+        n_out = 0;
+        assert(b >= 0 && b < 4 && tp->pend[(size_t) b].on);
+        assert(tp->cycle().find('C') != std::string::npos);   // after the commit
+        auto q = tp->pend[(size_t) b];
+        tp->pend[(size_t) b].on = false;
+        const bool dropped = md == FlashSlot::kMaxDrafts && md != q.chain;
+        ++(dropped ? tp->drops : tp->ends); tp->log += (dropped ? "D" : "E") + std::to_string(b);
+        if (!dropped && b == tp->fail_end_slot && tp->windows == tp->fail_end_window) { e = "fixture draft failure"; return false; }
+        std::array<int32_t, FlashSlot::kMaxDrafts + 1> full{};
+        int n_full = 0;
+        if (!tp->inner(b,q.first,q.rows,q.old_pos,q.accepted,q.picks.data(),q.chain,full.data(),n_full,e)) return false;
+        n_out = std::min(n_full, md);   // (an out-of-range count above the chain still reaches the scheduler's check)
+        if (n_full > q.chain) n_out = n_full;
+        for (int j = 0; j < std::min(n_out, md); ++j) out[j] = full[(size_t) j];
+        return true; };
+}
+// the one-phase run's transcript of the same scenario
+const std::string& transcript(const std::string& name) {
+    const auto it = std::find_if(g_transcripts.begin(), g_transcripts.end(), [&](const auto& t) { return t.first == name; });
+    assert(it != g_transcripts.end());
+    return it->second;
+}
+void check_two_phase(const std::string& name, const TwoPhase& tp, bool clean) {
+    assert(transcript(name + " two-phase") == transcript(name));   // the same lines, in the same order
+    assert(tp.one_phase == 0 && tp.idle());
+    if (clean) assert(tp.begins == tp.ends + tp.drops);
+    // each window cycle: begins (ascending slots), at most one commit, then ends/drops (ascending slots)
+    static const std::regex cycle("(B[0-3])*(C([ED][0-3])*)?");
+    size_t at = 0;
+    while (at < tp.log.size()) {
+        const size_t bar = tp.log.find('|', at);
+        const std::string c = tp.log.substr(at, bar == std::string::npos ? std::string::npos : bar - at);
+        assert(std::regex_match(c, cycle));
+        for (char kind : {'B', 'E'}) {   // slots in order
+            int last = -1;
+            for (size_t i = 0; i + 1 < c.size(); ++i)
+                if (c[i] == kind || (kind == 'E' && c[i] == 'D')) { assert(c[i + 1] - '0' > last); last = c[i + 1] - '0'; }
+        }
+        if (bar == std::string::npos) break;
+        at = bar + 1;
+    }
+}
+#endif
+void scenario(bool mtp, bool two_phase = false) {
     {
         int slots[] = {0,0,1,1,2,2,3,3}; int64_t pos[] = {4,5,6,7,8,9,10,11};
         assert(!lamina::core::batch_rows_error(slots,8,pos,4,8));
@@ -138,9 +226,24 @@ void scenario(bool mtp) {
     c.push("BGEN 1 80 seed=101 temperature=0.7 11,12,13,14,15,16,17,18,19");
     c.push("BGEN 2 80 seed=102 21,22,23,24,25,26,27,28,29");
     c.push("BGENI 3 80 seed=103 fixture.sve 31,32,33,34,35,36,37,38,39");
+#ifndef FLASH_BATCH_BASELINE
+    const auto tp = std::make_shared<TwoPhase>();
+    if (two_phase) make_two_phase(ops, tp);
+#else
+    (void) two_phase;
+#endif
     FlashBatchServe serve(4,256,1000,4,mtp,{},std::move(ops),serve_io());
     assert(serve.run()==0);
-    record("scenario(mtp=" + std::to_string(mtp) + ")", c.output);
+    record("scenario(mtp=" + std::to_string(mtp) + ")" + (two_phase ? " two-phase" : ""), c.output);
+#ifndef FLASH_BATCH_BASELINE
+    if (two_phase) {
+        check_two_phase("scenario(mtp=" + std::to_string(mtp) + ")", *tp, true);
+        assert(!mtp || tp->begins > 0);
+        std::printf("PASS two-phase drafts (LAMINA_BATCH_CYCLE): scenario(mtp=%d) prints what the one-phase draft prints; "
+                    "%d drafts begun before their commit, ended after it in slot order, %d dropped\n",
+                    mtp ? 1 : 0, tp->begins, tp->drops);
+    }
+#endif
     assert(max_rows==(mtp?8:4)&&four_windows>=3&&prefills==8);
     assert(mtp ? accepted>0&&rejected>0 : accepted==0&&rejected==0);
     assert(c.output.find("INFO batch_slots=4 slot_cache=0 context=256 batch_window=8 batch_mtp=" + std::to_string(mtp?1:0))!=std::string::npos);
@@ -231,7 +334,8 @@ void terminal_failure_scenario(bool numerical, bool solo, bool during_admission,
 
 // Multi-draft batch MTP: the committed sequence is exactly the target's own (each pick is token + 1), whatever the
 // drafts; each slot gets its fair share of the eight-row window; max_new, context and EOS bound every chain.
-void multi_draft_scenario(int nslots, int max_drafts, int64_t max_new, int64_t eos_token, bool bad_count) {
+void multi_draft_scenario(int nslots, int max_drafts, int64_t max_new, int64_t eos_token, bool bad_count,
+                          bool two_phase = false) {
     struct Channel {
         std::mutex m; std::condition_variable cv; std::deque<std::string> input;
         bool ended=false; std::string output; size_t pushed=0, reads=0;
@@ -286,10 +390,24 @@ void multi_draft_scenario(int nslots, int max_drafts, int64_t max_new, int64_t e
     ops.report=[&](int b){ return "fixture_report="+std::to_string(b); };
     for(int b=0;b<nslots;++b) c.push("BGEN "+std::to_string(b)+" "+std::to_string(max_new)+" "+std::to_string(100*b+1)+","+std::to_string(100*b+2)+","+std::to_string(100*b+3));
     std::vector<int64_t> eos; if(eos_token>=0) eos.push_back(eos_token);
+#ifndef FLASH_BATCH_BASELINE
+    const auto tp = std::make_shared<TwoPhase>();
+    if (two_phase) make_two_phase(ops, tp);
+#else
+    (void) two_phase;
+#endif
     FlashBatchServe serve(4,256,100000,4,true,eos,std::move(ops),serve_io(),max_drafts);
     const int rc=serve.run();
-    record("multi_draft(" + std::to_string(nslots) + "," + std::to_string(max_drafts) + "," + std::to_string(max_new) + "," +
-           std::to_string(eos_token) + "," + std::to_string(bad_count) + ")", c.output);
+    const std::string name = "multi_draft(" + std::to_string(nslots) + "," + std::to_string(max_drafts) + "," +
+                             std::to_string(max_new) + "," + std::to_string(eos_token) + "," + std::to_string(bad_count) + ")";
+    record(name + (two_phase ? " two-phase" : ""), c.output);
+#ifndef FLASH_BATCH_BASELINE
+    if (two_phase) {
+        check_two_phase(name, *tp, !bad_count);
+        std::printf("PASS two-phase drafts (LAMINA_BATCH_CYCLE): %s prints what the one-phase draft prints (%d begun, "
+                    "%d dropped)\n", name.c_str(), tp->begins, tp->drops);
+    }
+#endif
     if(bad_count) {
         assert(rc==1);
         assert(c.output.find("error_hex="+lamina::program::terminal_error_hex("batch drafter returned an out-of-range proposal count"))!=std::string::npos);
@@ -758,6 +876,85 @@ void concurrent_ring_scenario() {
 
 #endif  // FLASH_BATCH_BASELINE
 
+#ifndef FLASH_BATCH_BASELINE
+// LAMINA_BATCH_CYCLE's edge cases, each run with the one-phase draft and with the two-phase one, whose transcripts must
+// be equal: mode 1 cancels slot 1 during window W's commit (after its draft began: the draft is dropped), mode 2 fails
+// slot 1's draft in window W (two-phase: at its begin), mode 3 the same (two-phase: at its end), mode 4 fails window W's
+// commit (two-phase: with every slot's draft begun).  Mode 0 is the plain run.
+std::shared_ptr<TwoPhase> cycle_scenario(int mode, bool two_phase) {
+    struct Channel {
+        std::mutex m; std::condition_variable cv; std::deque<std::string> input;
+        bool ended=false; std::string output; size_t pushed=0, reads=0;
+        void push(std::string s) { std::lock_guard<std::mutex> l(m); input.push_back(std::move(s)); ++pushed; cv.notify_all(); }
+        void settle() { std::unique_lock<std::mutex> l(m); cv.wait(l,[&]{return reads>pushed;}); }
+    } c;
+    ServeIo io; io.in_process=true;
+    io.read_line=[&](std::string& s) { std::unique_lock<std::mutex> l(c.m); ++c.reads; c.cv.notify_all();
+        c.cv.wait(l,[&]{return c.ended||!c.input.empty();});
+        if(c.input.empty())return false;s=std::move(c.input.front());c.input.pop_front();return true; };
+    io.end_input=[&] { std::lock_guard<std::mutex> l(c.m);c.ended=true;c.cv.notify_all(); };
+    int dones=0;
+    io.write=[&](std::string_view s) { c.output+=s;
+        if(s.rfind("INFO batch_slots",0)==0)c.settle();
+        if(s.rfind("BDONE ",0)==0 && ++dones==4)c.push("QUIT"); };
+    set_serve_io(io);
+    constexpr int W = 8;
+    std::array<std::vector<int32_t>,4> state, pending;
+    int windows=0;
+    FlashBatchOps ops;
+    ops.prepare=[&](int b,const FlashRequest&,std::string&) { state[b].clear(); return true; };
+    ops.prefill=[&](int b,int64_t from,int64_t n,std::string&) {
+        for(int64_t i=0;i<n;++i)state[b].push_back(100*b+1+(int32_t)from+(int32_t)i); return true; };
+    ops.decode=[&](const int* rows,int n,const int32_t* tok,const int64_t* pos,const std::vector<FlashSlot>&,int32_t* out,std::string&) {
+        ++windows;
+        for(auto& p:pending)p.clear();
+        for(int i=0;i<n;++i) { int b=rows[i];
+            assert(pos[i]==(int64_t)state[b].size()+(int64_t)pending[b].size());
+            pending[b].push_back(tok[i]); out[i]=tok[i]+1; }
+        return true; };
+    ops.commit=[&](const int* keep,std::string& e) {
+        if(mode==4 && windows==W) { e="fixture commit failure"; return false; }
+        for(int b=0;b<4;++b)if(!pending[b].empty())for(int i=0;i<keep[b];++i)state[b].push_back(pending[b][i]);
+        if(mode==1 && windows==W) { c.push("BSTOP 1"); c.settle(); }   // applies before the loop's cancel test
+        return true; };
+    ops.draft=[&](int b,int,int,int64_t,int a,const int32_t* picks,int md,int32_t* out,int& n_out,std::string& e) {
+        n_out=0;
+        if((mode==2||mode==3) && b==1 && windows==W) { e="fixture draft failure"; return false; }
+        assert(md==1);
+        out[0]= b==2 ? picks[a]+7 : picks[a]+1;   // slot 2's drafts are always rejected, the others accepted
+        n_out=1; return true; };
+    const auto tp = std::make_shared<TwoPhase>();
+    if (two_phase) {
+        make_two_phase(ops, tp);
+        if (mode==2) { tp->fail_begin_slot=1; tp->fail_begin_window=W; }
+        if (mode==3) { tp->fail_end_slot=1; tp->fail_end_window=W; }
+    }
+    for(int b=0;b<4;++b) c.push("BGEN "+std::to_string(b)+" 24 "+std::to_string(100*b+1)+","+std::to_string(100*b+2)+","+std::to_string(100*b+3));
+    FlashBatchServe serve(4,256,100000,4,true,{},std::move(ops),serve_io(),1);
+    const int rc=serve.run();
+    assert(rc==(mode>=2?1:0));
+    if (mode<=1) for(int b=0;b<4;++b) for(size_t i=1;i<state[b].size();++i) assert(state[b][i]==state[b][i-1]+1);
+    record("cycle(" + std::to_string(mode) + ")" + (two_phase ? " two-phase" : ""), c.output);
+    return tp;
+}
+void cycle_scenarios() {
+    for (int mode = 0; mode <= 4; ++mode) {
+        cycle_scenario(mode, false);
+        const auto tp = cycle_scenario(mode, true);
+        check_two_phase("cycle(" + std::to_string(mode) + ")", *tp, mode <= 1);
+        const std::string& out = transcript("cycle(" + std::to_string(mode) + ")");
+        if (mode == 1) assert(tp->drops == 1 && out.find("BDONE 1 ") != std::string::npos && out.find(" cancel ") != std::string::npos);
+        if (mode == 2 || mode == 3) assert(out.find("error_hex=" + terminal_error_hex("fixture draft failure")) != std::string::npos);
+        if (mode == 4) assert(out.find("error_hex=" + terminal_error_hex("fixture commit failure")) != std::string::npos &&
+                              tp->drops >= 1);   // every begun draft was ended before the failure returned
+        std::printf("PASS two-phase drafts (LAMINA_BATCH_CYCLE) edge case %d: %s; the transcript equals the one-phase "
+                    "draft's (%d begun, %d ended, %d dropped)\n", mode,
+                    mode == 0 ? "plain" : mode == 1 ? "cancel during the commit drops the begun draft" :
+                    mode == 2 ? "a failed begin fails where the draft would" : mode == 3 ? "a failed end fails where the draft would" :
+                    "a failed commit drops every begun draft", tp->begins, tp->ends, tp->drops);
+    }
+}
+#endif
 // The transcripts against the baseline (above), or written out as a new baseline (FLASH_BATCH_TRANSCRIPTS=path).
 #ifndef FLASH_BATCH_BASELINE
 #include "flash_batch_baseline.inc"
@@ -812,5 +1009,15 @@ int main() {
     terminal_failure_scenario(false, false, true);
     terminal_failure_scenario(true, true, false);
     terminal_failure_scenario(false, true, false);
+#ifndef FLASH_BATCH_BASELINE
+    // LAMINA_BATCH_CYCLE: the two-phase draft prints what the one-phase draft prints
+    scenario(true, true);
+    multi_draft_scenario(4, 3, 61, -1, false, true);
+    multi_draft_scenario(3, 3, 7, -1, false, true);
+    multi_draft_scenario(2, 7, 61, -1, false, true);
+    multi_draft_scenario(2, 3, 61, 140, false, true);
+    multi_draft_scenario(1, 3, 61, -1, true, true);
+    cycle_scenarios();
+#endif
     check_transcripts();
 }

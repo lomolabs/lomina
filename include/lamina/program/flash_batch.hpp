@@ -113,6 +113,15 @@ struct FlashBatchOps {
     /// draft(slot, first_row, rows, old_pos, accepted_row, picks, max_drafts, proposals, n_proposals, error):
     /// at most max_drafts kept proposals in chain order; proposals holds FlashSlot::kMaxDrafts entries.
     std::function<bool(int, int, int, int64_t, int, const int32_t*, int, int32_t*, int&, std::string&)> draft;
+    /// Optional pair (LAMINA_BATCH_CYCLE=1; docs/FLASH_BATCH.md "Overlapped commit and drafts"): `draft` in two halves.
+    /// draft_begin(slot, first_row, rows, old_pos, accepted_row, picks, max_drafts, error) starts the slot's draft
+    /// with draft's arguments and returns without waiting; draft_end(slot, max_drafts, proposals, n_proposals, error)
+    /// waits for it and returns what `draft` would.  With both set (and MTP on), a window's step starts every
+    /// continuing slot's draft before the commit and takes them after it, in slot order: the drafts of the slots and
+    /// the commit then run side by side.  Every decision, printed line and committed token is the one `draft` gives;
+    /// a draft begun for a slot that turns out cancelled is ended and dropped.  Unset: `draft`, as before.
+    std::function<bool(int, int, int, int64_t, int, const int32_t*, int, std::string&)> draft_begin;
+    std::function<bool(int, int, int32_t*, int&, std::string&)> draft_end;
     /// Optional: the slot's own decode-stage figures as space-separated key=value fields for its BDONE line.
     std::function<std::string(int)> report;
     /// Optional (LAMINA_BATCH_SLOT_RESUME=1): prepare a request whose prompt extends exactly what the slot's sessions
@@ -287,7 +296,37 @@ class FlashBatchServe {
             slots_[(size_t) b].drafts_offered += count[b] - 1;
             slots_[(size_t) b].drafts_accepted += k - 1;
         }
-        if (!ops_.commit(keep, err)) return false;
+        // LAMINA_BATCH_CYCLE (ops_.draft_begin/draft_end): each slot that goes on gets its draft started now, with the
+        // arguments the loop below would pass `draft`.  A slot goes on unless its new token is a stop, it reached its
+        // length, or it is cancelled: the loop's own test, made here first (a cancel only ever turns on, so a slot the
+        // loop finds cancelled after its draft started is the only difference: that draft is ended and dropped).
+        const bool cycle = mtp_ && ops_.draft_begin && ops_.draft_end;
+        bool begun[4]{};
+        int begin_failed = -1;   // the slot whose draft could not start: the loop fails there, as `draft` would have
+        std::string begin_err;
+        if (cycle) {
+            const int chain = std::max(1, std::min(max_drafts_, share - 1));
+            for (int b = 0; b < (int) slots_.size() && begin_failed < 0; ++b) if (count[b]) {
+                const FlashSlot& s = slots_[(size_t) b]; const int a = first[b], k = keep[b];
+                const int32_t token = picks[a + k - 1];
+                const bool ends = eos(token) || s.produced + k >= s.request.max_new || s.pos + k >= context_ ||
+                                  cancelled(b, s);
+                if (ends) continue;
+                if (!ops_.draft_begin(b, a, count[b], s.pos, k - 1, picks + a, chain, begin_err)) begin_failed = b;
+                else begun[b] = true;
+            }
+        }
+        // a draft that was begun and is not needed (an error path, a cancel since): ended, its proposals dropped
+        auto drop = [&](int b) {
+            if (!begun[b]) return;
+            begun[b] = false;
+            std::array<int32_t, FlashSlot::kMaxDrafts> unused{};
+            int n_unused = 0;
+            std::string unused_err;
+            (void) ops_.draft_end(b, FlashSlot::kMaxDrafts, unused.data(), n_unused, unused_err);
+        };
+        auto drop_all = [&] { for (int b = 0; b < (int) slots_.size(); ++b) drop(b); };
+        if (!ops_.commit(keep, err)) { drop_all(); return false; }
         for (int b = 0; b < (int) slots_.size(); ++b) if (count[b]) {
             FlashSlot& s = slots_[(size_t) b]; const int a = first[b], k = keep[b];
             for (int j = 0; j < k; ++j) {
@@ -299,13 +338,24 @@ class FlashBatchServe {
             const int64_t old_pos = s.pos; s.pos += k; s.n_proposals = 0;
             const char* why = eos(s.token) ? "stop" : s.produced >= s.request.max_new || s.pos >= context_ ? "length" : nullptr;
             if (!why && cancelled(b, s)) why = "cancel";
+            if (why) drop(b);   // (LAMINA_BATCH_CYCLE: cancelled after its draft started)
             if (!why && mtp_) {
                 // Draft no longer a chain than this slot's share of the next window can verify.
                 const int chain = std::max(1, std::min(max_drafts_, share - 1));
-                if (!ops_.draft(b, a, count[b], old_pos, k - 1, picks + a, chain,
-                                s.proposals.data(), s.n_proposals, err)) return false;
+                bool drafted;
+                if (b == begin_failed) {
+                    err = begin_err;
+                    drafted = false;
+                } else if (begun[b]) {
+                    begun[b] = false;
+                    drafted = ops_.draft_end(b, chain, s.proposals.data(), s.n_proposals, err);
+                } else {
+                    drafted = ops_.draft(b, a, count[b], old_pos, k - 1, picks + a, chain,
+                                         s.proposals.data(), s.n_proposals, err);
+                }
+                if (!drafted) { drop_all(); return false; }
                 if (s.n_proposals < 0 || s.n_proposals > chain) {
-                    s.n_proposals = 0; err = "batch drafter returned an out-of-range proposal count"; return false;
+                    s.n_proposals = 0; err = "batch drafter returned an out-of-range proposal count"; drop_all(); return false;
                 }
             }
             if (s.admitting) {

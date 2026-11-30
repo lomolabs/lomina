@@ -84,3 +84,42 @@ One line per active-slot count `s` that ran a window since the previous print:
 A `layouts` line lists the most frequent window layouts as `s<slots> T<rows> cut<first row of group B>` with their count and mean window ms. A `graphs` line gives the slot-layout graph cache since start: windows, misses (each captures a graph), re-captures (misses of a layout held before), evictions, captures (including the single-stream graphs), mean capture ms, cached layouts, layouts seen, and the least free VRAM right after a capture. Each capture also prints its own `lamina batch stats: the N-token capture took ...` line.
 
 Cost when on: two clock reads per pool thread per phase, one per waiting down part, a 36-entry histogram per pool call, and `cudaMemGetInfo` after each graph capture. The pool and dispatch counters only time and count the same tasks in the same order; `numa_test` checks that a timed fused layer gives the untimed layer's bytes.
+
+## Overlapped commit and drafts (`LAMINA_BATCH_CYCLE=1`)
+
+Opt-in, default off, MTP only (ignored without `--mtp`). Between two windows the engine commits every slot's accepted rows and then drafts each slot's next proposals. Off, both are serial per slot:
+- each slot's commit ends with a wait on the verifier's stream (`Verifier::commit_slot_prefixes`);
+- each slot's draft copies the window's rows on the main stream, waits for the copy, launches the drafter's round and waits for it (the one-phase adapter `ops.draft`).
+
+At four slots that is about 1 ms of host and GPU latency per slot per cycle.
+
+On, a window's step (`FlashBatchServe::step`) does this:
+1. It decides, with the loop's own test, which slots go on: the new token is not a stop, the slot is under its length, and it is not cancelled.
+2. It starts those slots' drafts (`FlashBatchOps::draft_begin`). The adapter sets the slot's mrope table and chain limit, and calls `MtpDrafter::draft_launch`, which copies the window's rows to the drafter's staging and launches the round graph on the drafter's own stream, without waiting.
+3. It commits. Each slot stages from a pinned block of its own and the verifier waits once for all slots (`Verifier::set_batch_cycle`).
+4. In the usual loop, in slot order, it takes each draft (`draft_end`: `MtpDrafter::draft_collect` waits for that drafter only, runs the chain's steps as before, and keeps what `ops.draft` keeps).
+
+The rounds of the slots and the commit then run side by side on the GPU, and the host launches the commit while the rounds run.
+
+Why every value is unchanged:
+1. **Committed tokens.** A draft is committed only while it equals the target's own pick after the row before it (`flash_batch.hpp`, the `keep` loop), and sampled rows draw `Philox(seed, pos)`. So no draft value, timing or order can change a committed token or a sampled draw.
+2. **Draft values.** `MtpDrafter::draft` is exactly `draft_launch` then `draft_collect`: the same CUDA calls in the same order. Each drafter has its own stream, K/V state, mapped staging, scratch (argmax, router counter, expert groups, proxy scratch) and graphs. It shares only weights that are read-only once loaded (`LAMINA_BATCH_MTP_SHARE`: dense, experts, draft head, proxy) and the session's rope table, which nothing writes. The round reads only its staging (copied from the window's final rows, which the window completed and nothing writes before the next window), its own state, those weights and the token embedding. None of the drafter kernels spin on a flag or use the QSA top-k grid barrier (`g_topk_sync`), so running rounds side by side cannot deadlock or interleave state.
+3. **Copy order.** The row copy now runs on the drafter's stream ahead of its round. Stream order gives the guarantee that the host's wait on the main stream gave before.
+4. **Commit kernels.** They are unchanged, on the same stream in the same slot order. The device block they read (`commit_`) is rewritten only by the next slot's upload, which the stream orders after them. The per-slot pinned host blocks remove the only reason for the per-slot wait: the host rewriting the one staging block before the copy had read it. The commit writes only the slots' trunk states (GDN state and conv, indexer tail, PLE history), which no draft reads. The drafts write only drafter state, which the commit does not read.
+5. **mrope table.** It is a host-side pointer passed to kernels at launch or capture. The adapter sets the slot's table before the round (whose first launch may capture) and again before the collect (a chain step may capture). This is what `ops.draft` does once for both.
+6. **Decisions and protocol lines.** The begin test is the loop's `why` test made earlier. A cancel only ever turns on, so the loop can differ from it in one way only: a slot it finds cancelled after its draft began. That draft is ended and dropped, and the slot finishes as before, a cancel arriving a few microseconds later than the one-phase path sees it. Error paths fail at the same slot with the same message: a failed begin is reported where that slot's draft would have failed, after its tokens are printed. A failed commit, end or out-of-range count ends every begun draft first.
+
+`flash_batch_test` runs these with a two-phase mock built from each scenario's one-phase draft, and checks that the transcripts are equal and that every begin is ended exactly once, before the commit / after it / in slot order:
+- the 4-slot scenario;
+- 5 multi-draft scenarios, including an out-of-range count;
+- 5 edge cases: plain, a cancel during the commit, a failed begin, a failed end, a failed commit.
+
+`test_batch_mtp_adapter.py` compiles the two-phase adapter block (from `ops.draft_begin` to the `LAMINA_BATCH_CYCLE adapter end` marker) against fixtures, under ASAN and UBSAN. It checks:
+- the copy goes to the drafter, with the main stream never touched;
+- the chain limit and the kept-prefix clamp;
+- the mrope table at both halves;
+- the failure paths.
+
+The one-phase block is unchanged. Not yet run on the GPU.
+
+With `LAMINA_BATCH_STATS=1`, `draft` counts each round from its launch to its collect, overlap included, and `gap` still measures the whole host time between windows: the gain shows as a smaller `gap`.

@@ -654,29 +654,60 @@ void MtpDrafter::set_sampling(const lamina::kernels::SamplerParams& sp) {
 
 bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* drafts, std::string& err,
                        float* probs, float min_p, int* n_drafts, int* n_kept) {
+    // the same calls in the same order as one function: the launch, then at once the wait and the chain
+    return draft_launch(T, tokens, p, a, err) && draft_collect(drafts, err, probs, min_p, n_drafts, n_kept);
+}
+
+void MtpDrafter::put_step(int row, int64_t cell) {
+    const int64_t NH = g_->n_head;
+    h_step_[row * 4 + 0] = (int32_t) cell;
+    h_step_[row * 4 + 1] = (int32_t) (cell + 1);
+    h_step_[row * 4 + 2] = (int32_t) ((cell + 1) / 4);
+    h_step_[row * 4 + 3] = (int32_t) (cell + 1);
+    for (int64_t h = 0; h < NH; ++h) h_pos_[row * NH + h] = (int32_t) cell;
+}
+
+bool MtpDrafter::draft_launch(int T, const int32_t* tokens, int64_t p, int a, std::string& err, const void* rows_src,
+                              void* rows_dst, size_t rows_bytes) {
+    pending_ = false;
     if (T < 1 || T > max_t_ || a < 0 || a >= T) { err = "mtp: draft arguments out of range"; return false; }
     // the accepted rows' K/V and row a's layer: no read reaches a cell past the one being drafted, and the chain or the
     // next round writes the rejected rows' cells first
     T = a + 1;
     if (!capture_round(T, err)) return false;
-    const Clock::time_point t0 = Clock::now();
-    const int64_t NH = g_->n_head;
-    auto put = [&](int row, int64_t cell) {
-        h_step_[row * 4 + 0] = (int32_t) cell;
-        h_step_[row * 4 + 1] = (int32_t) (cell + 1);
-        h_step_[row * 4 + 2] = (int32_t) ((cell + 1) / 4);
-        h_step_[row * 4 + 3] = (int32_t) (cell + 1);
-        for (int64_t h = 0; h < NH; ++h) h_pos_[row * NH + h] = (int32_t) cell;
-    };
+    // LAMINA_BATCH_CYCLE: the window's rows into the staging the round graph reads (bind's window_R), on this drafter's
+    // stream ahead of the graph: stream order replaces the host's wait on the copy
+    if (rows_src != nullptr &&
+        cudaMemcpyAsync(rows_dst, rows_src, rows_bytes, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) {
+        err = "slot MTP row copy failed";
+        return false;
+    }
+    pend_t0_ = Clock::now();
     for (int t = 0; t < T; ++t) {
         h_tok_[t] = tokens[t];
-        put(t, p + t);
+        put_step(t, p + t);
     }
-    put(2 * max_t_ - 1, p + a);
+    put_step(2 * max_t_ - 1, p + a);
     h_row_[0] = a;
     h_row_[1] = 0;
     std::atomic_thread_fence(std::memory_order_seq_cst);
-    if (cudaGraphLaunch(round_exec_[T], cs_) != cudaSuccess || cudaStreamSynchronize(cs_) != cudaSuccess) {
+    if (cudaGraphLaunch(round_exec_[T], cs_) != cudaSuccess) {
+        err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    pend_p_ = p;
+    pend_a_ = a;
+    pending_ = true;
+    return true;
+}
+
+bool MtpDrafter::draft_collect(int32_t* drafts, std::string& err, float* probs, float min_p, int* n_drafts, int* n_kept) {
+    if (!pending_) { err = "mtp: no draft round to collect"; return false; }
+    pending_ = false;
+    const int64_t p = pend_p_;
+    const int a = pend_a_;
+    const Clock::time_point t0 = pend_t0_;
+    if (cudaStreamSynchronize(cs_) != cudaSuccess) {
         err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError());
         return false;
     }
@@ -707,7 +738,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
                                               st_.max_cells - (p + a));
     for (int j = 1; j < chain && kept; ++j) {
         if (!capture_step(j, err)) return false;
-        put(max_t_ + j - 1, p + a + j);
+        put_step(max_t_ + j - 1, p + a + j);
         std::atomic_thread_fence(std::memory_order_seq_cst);
         if (cudaGraphLaunch(step_exec_[j], cs_) != cudaSuccess || cudaStreamSynchronize(cs_) != cudaSuccess) {
             err = std::string("mtp draft step: ") + cudaGetErrorString(cudaGetLastError());

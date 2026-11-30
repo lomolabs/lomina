@@ -3764,6 +3764,24 @@ int lamina::program::run(int argc, char** argv) {
             std::fprintf(stderr, "lamina batch: window counters on (LAMINA_BATCH_STATS=1): \"lamina batch stats\" lines "
                                  "at each request's end\n");
         }
+        // LAMINA_BATCH_CYCLE=1 (opt-in; docs/FLASH_BATCH.md "Overlapped commit and drafts"): between two windows the
+        // slots' drafts start first, each on its drafter's own stream, then the commit stages every slot from a block of
+        // its own and waits once, and the drafts are taken after it (FlashBatchOps::draft_begin/draft_end below).  The
+        // same kernels with the same inputs: every committed token, draft and printed line is unchanged.  Unset
+        // (anything but "1"): nothing here runs, the commit waits per slot and the slots draft one after another.
+        bool batch_cycle = false;
+        if (const char* cv = std::getenv("LAMINA_BATCH_CYCLE"); cv != nullptr && cv[0] == '1' && cv[1] == '\0') {
+            if (o.mtp.empty()) {
+                std::fprintf(stderr, "lamina batch: LAMINA_BATCH_CYCLE=1 ignored: it overlaps the MTP drafts\n");
+            } else if (!ver.set_batch_cycle(err)) {
+                std::fprintf(stderr, "lamina batch: %s\n", err.c_str());
+                return 1;
+            } else {
+                batch_cycle = true;
+                std::fprintf(stderr, "lamina batch: overlapped cycle on: the slots' drafts run side by side and beside "
+                                     "the commit, which waits once for all slots\n");
+            }
+        }
         drive.d.plan = ver.plan_sink(); drive.d.host_res = ver.residency();
         drive.d.pcie_num = std::clamp((int) (o.pcie_frac * 256.0 + 0.5), 0, 256);
         ver.set_pcie_share(drive.d.pcie_num > 0);
@@ -4166,6 +4184,36 @@ int lamina::program::run(int argc, char** argv) {
                                      "every %.0f ms at its layer and sub-chunk boundaries (LAMINA_PREFILL_YIELD_MS)\n", q);
             }
         }
+        // LAMINA_BATCH_CYCLE=1: the batch MTP adapter in two halves (FlashBatchOps::draft_begin/draft_end), the second
+        // block tests/program/test_batch_mtp_adapter.py compiles (from "ops.draft_begin" to the end marker).  The begin
+        // copies the slot's window rows and launches its round on the slot drafter's own stream
+        // (MtpDrafter::draft_launch): no wait on the main stream, so the rounds and the commit run side by side.  The
+        // end waits for that drafter alone and keeps what ops.draft keeps.  The mrope table is the slot's at the begin
+        // (the round's capture) and again at the end (a chain step's capture), as ops.draft sets it once for both.
+        if (batch_cycle) {
+            ops.draft_begin = [&](int b, int first, int n, int64_t p, int a, const int32_t* picks, int max_drafts,
+                                  std::string& e) {
+                lamina::kernels::mrope_table_set(batch_sessions[(size_t) b]->mrope);
+                // The chain stops at the scheduler's limit for this slot: no draft steps the window cannot verify.
+                batch_mtp[(size_t) b]->set_max_drafts(std::clamp(max_drafts, 1, lamina::program::FlashSlot::kMaxDrafts));
+                return batch_mtp[(size_t) b]->draft_launch(n, picks, p, a, e,
+                    ver.final_R_all() + (size_t) first * g.hc * g.n_embd, draft_rows[(size_t) b],
+                    (size_t) n * g.hc * g.n_embd * sizeof(float));
+            };
+            ops.draft_end = [&](int b, int max_drafts, int32_t* out, int& n_out, std::string& e) {
+                n_out = 0;   // no stale proposals on any failure path
+                lamina::kernels::mrope_table_set(batch_sessions[(size_t) b]->mrope);
+                // the drafter's full output (it clears through max_t - 2) apart from the bounded proposals
+                std::array<int32_t, lamina::kernels::kVerifyMaxT> proposals{};
+                int drafts_kept = 0;
+                if (!batch_mtp[(size_t) b]->draft_collect(proposals.data(), e, nullptr, (float) o.spec_min_p, nullptr,
+                                                          &drafts_kept)) return false;
+                const int kept = std::clamp(drafts_kept, 0, std::min(max_drafts, lamina::program::FlashSlot::kMaxDrafts));
+                for (int j = 0; j < kept; ++j) out[j] = proposals[(size_t) j];
+                n_out = kept;
+                return true;
+            };
+        }   // LAMINA_BATCH_CYCLE adapter end
         // Turn checkpoints (0027) are bound before ops.draft so that the batch MTP adapter, ops.draft up to the
         // FlashBatchServe construction, stays the exact block tests/program/test_batch_mtp_adapter.py compiles.
         if (turn.depth > 0) {

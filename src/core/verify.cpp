@@ -115,7 +115,7 @@ Verifier::~Verifier() {
     if (arena_) cudaFree(arena_);
     if (xk_dev_) cudaFree(xk_dev_);
     if (stamps_) cudaFree(stamps_);
-    void* hosts[] = {h_tok_, h_val_, h_step_, h_pos_, h_commit_, h_ple_, h_out_, h_x_, h_ids_, h_w_, h_seq_, h_flag_,
+    void* hosts[] = {h_tok_, h_val_, h_step_, h_pos_, h_commit_, h_commit_cycle_, h_ple_, h_out_, h_x_, h_ids_, h_w_, h_seq_, h_flag_,
                      h_ymiss_, h_bad_,
                      h_flagA_, h_plan_, h_flagB_, h_pids_, h_pw_, h_pseq_, h_pleflag_, h_rows_, h_res_, h_flag2_,
                      h_list2_, h_xk_, h_xq1_};
@@ -1930,9 +1930,11 @@ bool Verifier::commit_slot_prefixes(const int* keep, std::string& err) {
         while (t < last_t_ && batch_rows_[t] == batch_rows_[a]) ++t;
         const int slot = batch_rows_[a], n = keep[slot];
         SessionState& sx = *slots_[(size_t) slot];
-        h_commit_[0] = n; h_commit_[1] = a + n - 1;
-        for (int j = 0; j < max_t_; ++j) h_commit_[2 + j] = j < n ? (int32_t) batch_pos_[a + j] : -1;
-        if (cudaMemcpyAsync(commit_, h_commit_, (2 + MT) * sizeof(int32_t), cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
+        // LAMINA_BATCH_CYCLE: each slot stages from a pinned block of its own, so no slot waits for the one before
+        int32_t* const hc = batch_cycle_ ? h_commit_cycle_ + (size_t) slot * (size_t) (2 + MT) : h_commit_;
+        hc[0] = n; hc[1] = a + n - 1;
+        for (int j = 0; j < max_t_; ++j) hc[2 + j] = j < n ? (int32_t) batch_pos_[a + j] : -1;
+        if (cudaMemcpyAsync(commit_, hc, (2 + MT) * sizeof(int32_t), cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
             err = "verify: slot commit staging failed"; return false;
         }
         mrope_table_set(sx.mrope);
@@ -1959,13 +1961,39 @@ bool Verifier::commit_slot_prefixes(const int* keep, std::string& err) {
             }
         }
         if (sx.ple.ready()) copy_indexed(sx.ple.hist, hist_snap_, HS, commit_ + 1, HS, cs_);
+        if (batch_cycle_) {   // (the slot's host-side PLE tokens need nothing from the device)
+            for (int j = 0; j < n; ++j) { sx.ple_prev[0] = sx.ple_prev[1]; sx.ple_prev[1] = last_tokens_[a + j]; }
+            continue;
+        }
         // The mapped commit buffer is reused for the next slot only after all readers have finished.
         const cudaError_t e = cudaStreamSynchronize(cs_);
         if (e != cudaSuccess) { mrope_table_set(saved_mrope); err = "verify: slot commit failed"; return false; }
         for (int j = 0; j < n; ++j) { sx.ple_prev[0] = sx.ple_prev[1]; sx.ple_prev[1] = last_tokens_[a + j]; }
     }
+    // LAMINA_BATCH_CYCLE: one wait for every slot's commit.  The slots' kernels ran on this one stream in the same order
+    // as above, and the device copy each slot's kernels read (commit_) is rewritten only by the next slot's upload,
+    // which the stream orders after them.
+    if (batch_cycle_ && cudaStreamSynchronize(cs_) != cudaSuccess) {
+        mrope_table_set(saved_mrope);
+        err = "verify: slot commit failed";
+        return false;
+    }
     mrope_table_set(saved_mrope);
     last_batch_ = false;
+    return true;
+}
+
+bool Verifier::set_batch_cycle(std::string& err) {
+    if (slots_.empty()) { err = "verify: LAMINA_BATCH_CYCLE needs the batch slots (init_slots) first"; return false; }
+    if (h_commit_cycle_ == nullptr &&
+        cudaHostAlloc((void**) &h_commit_cycle_, slots_.size() * (size_t) (2 + max_t_) * sizeof(int32_t),
+                      cudaHostAllocPortable) != cudaSuccess) {
+        (void) cudaGetLastError();
+        h_commit_cycle_ = nullptr;
+        err = "verify: LAMINA_BATCH_CYCLE's per-slot commit staging could not be pinned";
+        return false;
+    }
+    batch_cycle_ = true;
     return true;
 }
 

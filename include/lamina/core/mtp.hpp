@@ -29,6 +29,7 @@
 
 #include <cuda_runtime.h>
 
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -105,6 +106,17 @@ public:
     /// set_max_drafts() limits the chain. Unused outputs are cleared on success.
     bool draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* drafts, std::string& err,
                float* probs = nullptr, float min_p = 0.0f, int* n_drafts = nullptr, int* n_kept = nullptr);
+    /// `draft` in two halves (LAMINA_BATCH_CYCLE=1, docs/FLASH_BATCH.md "Overlapped commit and drafts"):
+    /// draft_launch stages the round and launches its graph on this drafter's stream, first copying `rows_bytes` from
+    /// `rows_src` to `rows_dst` (bind's window_R) on that stream when `rows_src` is set, and returns without waiting;
+    /// draft_collect waits for the round and runs the rest of `draft` (the drafts, the chain's steps, the outputs).
+    /// draft(...) is exactly draft_launch(...) then draft_collect(...).  One round in flight per drafter: each has its
+    /// own stream, staging, K/V and scratch, and only reads the weights it may share (load's `weights`), so the
+    /// drafters of several slots can run side by side.
+    bool draft_launch(int T, const int32_t* tokens, int64_t p, int a, std::string& err, const void* rows_src = nullptr,
+                      void* rows_dst = nullptr, size_t rows_bytes = 0);
+    bool draft_collect(int32_t* drafts, std::string& err, float* probs = nullptr, float min_p = 0.0f,
+                       int* n_drafts = nullptr, int* n_kept = nullptr);
 
     /// The draft head's rows gathered from the main head now (before the main GPU keeps only part of it); `bind`
     /// then takes them as they are.
@@ -131,6 +143,12 @@ private:
     bool record_rest(int step_row, cudaStream_t cs, std::string& err);
     void norm_rope(float* data, const float* gamma, int rows, int cols, const int32_t* p, cudaStream_t cs);
     bool capture_round(int T, std::string& err);
+    void put_step(int row, int64_t cell);   // a step record and its positions in the mapped staging
+    // the round draft_launch launched, for draft_collect
+    bool pending_ = false;
+    int64_t pend_p_ = 0;
+    int pend_a_ = 0;
+    std::chrono::steady_clock::time_point pend_t0_{};
     bool capture_step(int j, std::string& err);
     cudaGraphExec_t step_exec_[9] = {};
     const float* f32(const char* name) const;
