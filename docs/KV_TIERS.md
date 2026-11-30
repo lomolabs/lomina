@@ -34,13 +34,14 @@ Status: default off; on in the q6-quad profile. Off = byte-identical behaviour t
 
 Tests: `kv_tier_test` (tests/core, GPU, exit 77 = skipped): byte readback across the boundary; `qsa_decode_attn_batch` (plain and gated) and `qsa_prefill_attn` over selections crossing the boundary, tiered == all-VRAM bitwise; `qsa_state_zero` zeroes near, middle and last MiB; sizes; elastic turns tiers off. End to end: temperature-0 hashes per body against the reference set R.
 
-## Costs (to measure)
+## Costs, as estimated when this was written
 
 - VRAM per 262K slot (INT8 K/V ~ 1,056 B per cell per layer x 12 layers ~ 12.7 KB per cell): near 64K ~ 0.81 GB instead of 3.32 GB.
 - Host pinned per 262K slot at 64K near: ~ 2.5 GB. 4 slots ~ 10 GB on node 0. Drafter K/V stays in VRAM (~ 296 MiB per slot at 262K).
 - Start-up maps thousands of 2 MiB host handles (~ 10 GB): time the first 4 x 262K start; if slow, one host handle per array is the fallback.
 - Decode: only selected far cells cross PCIe (PCIe 3.0 x16 on the P920). Contexts <= N: no cost. Long contexts: the newest cells (sliding part of the selection) are far, so per-row reads up to ~ 2 MB per layer; probe `kv_tier_probe.cu` measures scattered 256-B row read bandwidth.
-- Reset: `qsa_state_zero` memsets the host tier over PCIe (~ 2.5 GB per slot) and the slot reset synchronizes the main stream, so a new request stalls the batch for ~ 0.2 s (estimate). Bounded zeroing (previous occupant's high-water mark plus the verify window) is a possible follow-up only if a test shows the stall matters; it needs its own exactness argument.
+- Reset: `qsa_state_zero` memsets the host tier over PCIe (~ 2.5 GB per slot) and the slot reset synchronizes the main stream, so a new request stalls the batch for ~ 0.2 s (estimate). Bounded zeroing (previous occupant's high-water mark plus the verify window) was a possible follow-up then; a probe later measured the reset at about 0.86 s, and bounded zeroing
+(`LAMINA_KV_ZERO_BOUNDED`, below) is on in the q6-quad profile.
 
 ## Far stage (`LAMINA_KV_FAR_STAGE=1`)
 
@@ -71,7 +72,7 @@ The prompt path's attention (`qsa_prefill_attn`, a block per query and KV head) 
 
 Test: `kv_far_stage_test` (tests/core, GPU, exit 77 = skipped): INT8 at 262,144 cells (chunk `[131070, 135169)`, across the scale arrays' VRAM edge), K8V4, Q4 and FP16 at 65,536 (chunk `[2050, 6149)`, across the near edge); poisoned stage, sentinel past the chunk; attention bitwise equal to the all-VRAM state in place, every array bytewise equal after the store; the ranged copy writes exactly its cells' rows.
 
-### Cost (to measure)
+### Cost, as estimated when this was written
 
 - Load per layer and chunk: `(p0 - N) x 1,056 B` host to device; store: the chunk's far cells, device to host; both bulk copies. 87,473 tokens: ~ 2 GB in all; 205,497: ~ 7.5 GB; ~ 0.2 s and ~ 0.6 s at 12.5 GB/s, against 141 s and 396 s of scattered reads at near 4K.
 - Loan: +264 MiB (~ 63 expert slots lent during a staged chunk, refilled after it). The start-up planner halves the prompt chunk if the cache cannot lend `bytes_needed` (generate.cpp, setup_prompt_path): check that INFO still says `prefill_chunk=65536` and that `expert_cache_slots_main` equals the arm without the stage.

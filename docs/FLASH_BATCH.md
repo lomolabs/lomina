@@ -6,7 +6,7 @@ Use `--serve --batch 4 --max-context 262144 --kv int8 --spec 1` with the normal 
 
 Every slot owns its full-context KV/index state, GDN state, PLE history/token window, image position table, sampling seed/history, and MTP state. Immutable trunk weights, PLE table, RoPE angle table, expert pool/cache, verifier scratch and prompt scratch are shared. The dense/expert window processes all active rows together. Stateful operations process each contiguous slot group independently; commit keeps only that slot's accepted prefix. A layout-specific graph cache keeps the 24 most recently used slot/draft layouts.
 
-MTP currently duplicates its immutable runtime weights per slot, alongside independent KV and scratch. This preserves state ownership through the existing drafter API but increases memory use. A later weight-sharing change needs separate parity and lifetime checks. No MTP, no tail-routing or approximation settings are required for the four-slot reference.
+Without a switch, MTP keeps its own copy of the immutable runtime weights in each slot, alongside independent KV and scratch. `LAMINA_BATCH_MTP_SHARE=1` (commit 25 in [PATCHES.md](PATCHES.md)) lets every slot use slot 0's draft weights and draft head. No MTP, no tail-routing or approximation settings are required for the four-slot reference.
 
 All requested full-context sessions are allocated and zeroed before `READY`; failures refuse startup rather than reduce the requested slot count or context. Allocation categories appear in `INFO` lines. At 262144 cells with INT8 KV, the four trunk session arenas with one shared RoPE angle table total 15450360832 bytes (14.3893 GiB), before model weights, expert caches, shared verifier/prefill buffers, MTP, CUDA context or graph overhead. This is a static source calculation; native allocation remains unqualified. MTP runtime weight bytes depend on the exact `DIR` files. `mtp_accounted_bytes` sums the drafter's existing byte counter; late full-head logits and residual staging are reported separately.
 
@@ -235,7 +235,7 @@ With `LAMINA_BATCH_NANSCAN=1` as well, the first non-finite window prints its sc
   - At temperature 0, an explicit seed, or the seed the server gave the pass, the sampler draws the same numbers (Philox(seed, position)).
   - The tokens already delivered must come back one for one: the server checks each and does not send it again. A difference ends the request with an error, never with a changed stream.
   - This is the path that came out exact in that test run: 1,471 tokens verified, final hash equal to R.
-- **Why every slot, not only the non-finite ones.** The fault's mechanism is not known yet (docs/CONCURRENCY.md). It may reach a slot whose own rows stayed finite but wrong, so no slot of a faulting window is trusted to continue.
+- **Why every slot, not only the non-finite ones.** The fault's mechanism was not known when this was written; it has since been found and fixed (docs/CONCURRENCY.md). A fault of that kind may reach a slot whose own rows stayed finite but wrong, so no slot of a faulting window is trusted to continue.
 - **What stays shared.**
   - The weights and the expert caches are read-only during a window.
   - In the test run with the fault, NANSCAN placed the first non-finite value in one slot's FFN input, as the GPU's mixer and router made it.

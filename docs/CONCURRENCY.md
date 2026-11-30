@@ -308,7 +308,13 @@ A replay of a faulting window once came out finite and wrong (docs/FLASH_BATCH.m
 - The fault is sticky. One window was non-finite in its first run and both replays, against a base rate of about one window in 3,000. Either that window's data, or state the first run left and the replays' restore does not cover, keeps it failing.
 - A finite-wrong replay has two readings: the race leaving values finite that time, or a replay of poisoned state.
 
-The mechanism is not found yet. `LAMINA_BATCH_NANSCAN=2` names the first stage that goes non-finite in each run of a window: compare the first run's with each replay's. The per-row, per-group and per-lane buffers in the table above were checked again, and so were the top-k barrier state, which these positions never use (one chunk a query), and the attention scratch's sizing.
+The mechanism was not found at first. `LAMINA_BATCH_NANSCAN=2` names the first stage that goes non-finite in each run of a window: compare the first run's with each replay's. The per-row, per-group and per-lane buffers in the table above were checked again, and so were the top-k barrier state, which these positions never use (one chunk a query), and the attention scratch's sizing.
+
+**Found and fixed.** Both lanes quantized their expert input rows into one shared buffer: rows of 2,920 and
+2,720 bytes overlapped by 200 bytes for each row of the cut, so one lane could overwrite the head of the other group's
+rows. Commit 66 in
+[PATCHES.md](PATCHES.md) gives the second lane its own buffer. With it, 338 answers with both lanes on came out
+with 0 wrong, 391 checked in all, and `flash_batch_test` asserts that the two lanes' byte ranges never overlap.
 
 **The interim gate.** `LAMINA_BATCH_CONCURRENT_MIN_ROWS=R` (opt-in, 2..8; unset or 1: as before) records a split window on two lanes only when every slot run in it holds at least R rows (`batch_runs_at_least`). Otherwise both groups go on A's lane, as without `LAMINA_BATCH_CONCURRENT`.
 - The decision depends on the layout alone, the window graph's key. `record_window` and the host's ring words in `run()` make it from the same rows, so it is the same every time.
@@ -338,7 +344,7 @@ A fault on a window that ran on one lane has no fallback left: its slots run aga
 **Why turn off the lanes, and not raise `LAMINA_BATCH_CONCURRENT_MIN_ROWS` or turn off `LAMINA_BATCH_SPLIT_MULTI`:**
 - One lane is the only setting whose runs at the fault's exposure were clean. That run's arm with `LAMINA_BATCH_CONCURRENT` off ran three-slot one-row windows for 5 runs at T0 and gave R. Its split windows and cuts were the lane path's, and only the lanes differed.
 - `LAMINA_BATCH_SPLIT_MULTI` off still runs two-slot windows on two lanes, and that case was not cleared when this was written: the test runs had little such exposure.
-- The minimum-rows gate is still being measured, and it would keep multi-row windows on two lanes, where the fault's mechanism is not known.
+- The minimum-rows gate is still being measured, and it would keep multi-row windows on two lanes, where the fault's mechanism was not known when this was written (it is found and fixed; see above).
 - One lane also keeps every window's split and cut, so the CPU pool and the GPU tiers see the same groups as before.
 
 **Why the outputs stay byte-identical:**
@@ -348,7 +354,7 @@ A fault on a window that ran on one lane has no fallback left: its slots run aga
 4. **Nothing of the faulting window was committed or printed.**
 5. **The switch moves nothing until a fault.** It is read once, the lanes stay as configured, and graphs are dropped only at a fallback.
 
-**What it does not cover.** A fault that leaves a window finite and wrong, if one exists, is not caught, by this or by `LAMINA_BATCH_NAN_RECOVER`. Until the root cause is found, only running without two lanes from the start (`LAMINA_BATCH_CONCURRENT` off, or the minimum-rows gate once it is cleared) protects against that.
+**What it does not cover.** A fault that leaves a window finite and wrong is not caught, by this or by `LAMINA_BATCH_NAN_RECOVER`. The fault above was of that kind at its cause, the shared buffer, which commit 66 fixes; this fallback stays as a guard.
 
 Test: `fallback_scenario` in `tests/program/flash_batch_test.cpp`. It drives the real `NanRecovery` against a mock lane path that fails persistently in three-slot windows from window 40 on, while the one-lane path is clean, and its harness plays the server. It checks:
 - one fallback;
