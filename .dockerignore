@@ -1,0 +1,20 @@
+# The image takes the source only: setup.py builds and prepares the rest (Dockerfile)
+.git
+.venv/
+__pycache__/
+*.pyc
+build*/
+third_party/llama.cpp/
+third_party/stable-diffusion.cpp/
+third_party/*.zip
+third_party/*.zip.part
+models/
+packs/
+mtp/
+logs/
+*.log
+lamina-*.json
+run-*.sh
+run-*.bat
+*-learned.bin
+docs/

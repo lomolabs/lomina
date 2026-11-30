@@ -1,0 +1,71 @@
+# tools/vision - lamina-vision, the image encoder for Lamina's multimodal path (optional; setup.py builds it when
+# the vision encoder is chosen).  Uses llama.cpp's mtmd library at the same pinned commit as the engine's ggml.
+#
+#   cmake -S tools/vision -B build-vision -G Ninja -DCMAKE_BUILD_TYPE=Release -DLLAMA_DIR=third_party/llama.cpp
+#         [-DLAMINA_VISION_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=native] [-DLAMINA_PORTABLE=OFF]
+#   cmake --build build-vision --target lamina-vision
+#
+# Portable (AVX2 baseline; arm64: Armv8.2 + dotprod + fp16) is the default, so an encoder built without extra flags
+# runs on any AVX2 PC: the 0.1.32 release's encoder was built native on an AVX-512 machine and stopped with an illegal
+# instruction elsewhere (#411 #412 #419).  setup.py builds it portable too, into build-vision (the CPU encoder: a
+# native build on an AVX-512 CPU runs without flash attention, about half as fast) or, with --vision gpu, with CUDA for
+# the PC's GPUs into build-vision-cuda.  The option is kept in CMakeCache.txt, so a build folder configured before
+# this default still needs the flag (or a fresh folder).
+cmake_minimum_required(VERSION 3.21)
+project(lamina_vision C CXX)
+
+set(LLAMA_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../third_party/llama.cpp" CACHE PATH "llama.cpp checkout")
+option(LAMINA_VISION_CUDA "run the vision encoder on the GPU (builds ggml-cuda)" OFF)
+option(LAMINA_PORTABLE "build for other PCs: AVX2 (arm64: Armv8.2 + dotprod + fp16) baseline, static MSVC runtime" ON)
+if(LAMINA_PORTABLE AND MSVC)
+  set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded")
+endif()
+
+set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+set(LLAMA_BUILD_COMMON OFF CACHE BOOL "" FORCE)
+set(LLAMA_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
+set(LLAMA_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(LLAMA_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(LLAMA_BUILD_SERVER OFF CACHE BOOL "" FORCE)
+set(LLAMA_BUILD_APP OFF CACHE BOOL "" FORCE)
+set(LLAMA_BUILD_MTMD ON CACHE BOOL "" FORCE)
+set(LLAMA_OPENSSL OFF CACHE BOOL "" FORCE)
+set(LLAMA_CURL OFF CACHE BOOL "" FORCE)
+if(LAMINA_PORTABLE)
+  include(${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/lamina_ggml_portable.cmake)
+  lamina_ggml_portable()   # AVX2 and nothing above it (arm64: Armv8.2 + dotprod + fp16), even when a -D asks for more
+  set(GGML_OPENMP OFF CACHE BOOL "" FORCE)        # no vcomp140.dll / libgomp needed on the user's PC
+  message(STATUS "lamina-vision: portable build (runs on other PCs)")
+else()
+  # this PC's instruction set; a build folder that was portable before gets a fresh native build's settings back
+  set(GGML_NATIVE ON CACHE BOOL "" FORCE)
+  set(GGML_OPENMP ON CACHE BOOL "" FORCE)
+  foreach(_f GGML_AVX GGML_AVX2 GGML_FMA GGML_F16C GGML_BMI2)
+    set(${_f} OFF CACHE BOOL "" FORCE)
+  endforeach()
+  message(STATUS "lamina-vision: native build for this CPU (LAMINA_PORTABLE=OFF) - not for other PCs")
+endif()
+set(GGML_BACKEND_DL OFF CACHE BOOL "" FORCE)
+set(GGML_CUDA ${LAMINA_VISION_CUDA} CACHE BOOL "" FORCE)
+
+add_subdirectory(${LLAMA_DIR} llama EXCLUDE_FROM_ALL)
+
+add_executable(lamina-vision lamina_vision.cpp)
+if(MSVC)   # UTF-8 as its code page: image and model paths outside the ANSI code page (../../cmake/utf8.manifest)
+  target_sources(lamina-vision PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/utf8.manifest)
+endif()
+target_link_libraries(lamina-vision PRIVATE mtmd llama)
+target_compile_features(lamina-vision PRIVATE cxx_std_17)
+install(TARGETS lamina-vision RUNTIME DESTINATION bin COMPONENT lamina)
+set_target_properties(lamina-vision PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+if(UNIX AND NOT APPLE)
+  # the libraries it needs are the ones in its own folder (a component folder is relocatable): RUNPATH $ORIGIN
+  set_target_properties(lamina-vision PROPERTIES BUILD_WITH_INSTALL_RPATH ON INSTALL_RPATH "$ORIGIN")
+  target_link_options(lamina-vision PRIVATE -Wl,--enable-new-dtags)
+endif()
+
+# opens a GGUF that has tensor types llama.cpp does not know (a Gyro quantization's TQK6 / TQK7) for its vocabulary only
+add_executable(lamina-vision-gguf-test EXCLUDE_FROM_ALL gguf_meta_test.cpp)
+target_link_libraries(lamina-vision-gguf-test PRIVATE llama)
+target_compile_features(lamina-vision-gguf-test PRIVATE cxx_std_17)
+set_target_properties(lamina-vision-gguf-test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)

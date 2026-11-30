@@ -1,0 +1,12 @@
+# The tools' Python packages (tools/*.py and their tests: gguf-py's numpy, PyYAML and tqdm), pinned so a checkout
+# installs the same ones on any day (#214). Setup takes none of them (the Python standard library only); the CMake and
+# Ninja of a build are in requirements-build.txt, which it installs for one.
+# Python 3.10+ (numpy's newest releases need a newer Python: one line per range).
+numpy==2.5.3; python_version >= "3.12"
+numpy==2.4.6; python_version == "3.11"
+numpy==2.2.6; python_version < "3.11"
+pyyaml==6.0.3
+tqdm==4.70.1
+
+# their dependencies
+colorama==0.4.6; sys_platform == "win32"
