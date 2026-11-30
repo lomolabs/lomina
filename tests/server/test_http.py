@@ -376,6 +376,40 @@ class TemplateFile(unittest.TestCase):
 
 
 @unittest.skipUnless(os.environ.get("LAMINA_TEST_GGUF"), "LAMINA_TEST_GGUF names no model file")
+class XHighDefaults(unittest.TestCase):
+    def test_config_shared_defaults_and_request_types(self):
+        port, proc, log = mock_server(self, "--config", config_file(
+            reasoning_effort="xhigh", chat_template_file="data/chat-template-froggeric-v22.5.jinja"))
+        wait_ready(port, proc, "lamina-server with xhigh config", log)
+        for effort in ("xhigh", "high"):
+            status, ctype, raw = call(port, "POST", "/settings", {"defaults": {"reasoning_effort": effort}}, {})
+            self.assertEqual(status, 200, raw)
+            self.assertEqual(parse_body(ctype, raw)["defaults"]["reasoning_effort"], effort)
+
+        rendered = {}
+        for effort in ("xhigh", "high", None, False):
+            status, ctype, raw = call(port, "POST", "/apply-template", {
+                "model": "m",
+                "messages": msgs("Explain each assumption and verify this reasoning carefully. " * 40),
+                "reasoning_effort": effort}, {})
+            self.assertEqual(status, 200, raw)
+            rendered[str(effort)] = parse_body(ctype, raw)["prompt"]
+        self.assertEqual(rendered["xhigh"], rendered["high"])
+        self.assertIn("Reasoning effort is set to xhigh.", rendered["xhigh"])
+        self.assertTrue(rendered["False"].endswith("<think>\n\n</think>\n\n"))
+        for value in (True, 0):
+            status, _, raw = call(port, "POST", "/apply-template", {"model": "m", "messages": msgs(), "reasoning_effort": value}, {})
+            self.assertEqual(status, 400, raw)
+        for invalid in (True, False, "extreme"):
+            status, _, raw = call(port, "POST", "/settings", {"defaults": {"reasoning_effort": invalid}}, {})
+            self.assertEqual(status, 400, raw)
+            self.assertIn(b"xhigh", raw)
+        status, ctype, raw = call(port, "POST", "/settings", {"defaults": {"reasoning_effort": None}}, {})
+        self.assertEqual(status, 200, raw)
+        self.assertEqual(parse_body(ctype, raw)["defaults"], {})
+
+
+@unittest.skipUnless(os.environ.get("LAMINA_TEST_GGUF"), "LAMINA_TEST_GGUF names no model file")
 class ShortOpening(unittest.TestCase):
     """A conversation's opening message of a few tokens is read without the top effort's sentence."""
     TOP = "Reasoning effort is set to xhigh."

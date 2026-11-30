@@ -304,7 +304,7 @@ json effort_kwargs(const json& value) {
     const std::string text = value.is_string() ? value.get<std::string>() : py_repr_value(value);
     const auto it = effort.find(lower(strip(text)));
     if (it == effort.end())
-        throw RequestError("unknown reasoning effort " + py_repr_value(value) + ": use none, low, medium or high");
+        throw RequestError("unknown reasoning effort " + py_repr_value(value) + ": use none, low, medium, high or xhigh");
     if (it->second.empty()) return {{"enable_thinking", false}};
     return {{"reasoning_effort", it->second}};
 }

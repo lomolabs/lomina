@@ -173,8 +173,8 @@ json clean_shared_defaults(const json& d) {
         const double v = number ? value.get<double>() : 0.0;
         if (key == "reasoning_effort") {
             const std::string e = value.is_string() ? value.get<std::string>() : "";
-            if (e != "none" && e != "low" && e != "medium" && e != "high")
-                throw RequestError("reasoning_effort: none, low, medium or high");
+            if (e != "none" && e != "low" && e != "medium" && e != "high" && e != "xhigh")
+                throw RequestError("reasoning_effort: none, low, medium, high or xhigh");
         } else if (key == "temperature") {
             if (!number || !(v >= 0 && v <= 2)) throw RequestError("temperature: 0..2");
         } else if (key == "top_p") {
