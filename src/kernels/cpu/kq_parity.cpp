@@ -85,7 +85,7 @@ int check(int type, int n, std::mt19937& rng) {
     }
     cpu::set_native_exact_swiglu(false);
     cpu::kq256_set_prefetch(0);
-    std::printf("  %-8s n=%-5d %s\n", ggml_type_name((ggml_type) type), n, bad ? "*** DIFFERS ***" : "bit-exact (1-8 tokens, prefetch 0/4096/16384)");
+    std::printf("  %-8s n=%-5lld %s\n", ggml_type_name((ggml_type) type), (long long) n, bad ? "*** DIFFERS ***" : "bit-exact (1-8 tokens, prefetch 0/4096/16384)");
     return bad ? 1 : 0;
 }
 
