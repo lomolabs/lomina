@@ -136,6 +136,18 @@ struct FlashBatchOps {
         std::function<bool(int, int, int64_t, const FlashRequest&, std::string&)> restore;
         bool on() const { return depth > 0 && turn_token >= 0 && checkpoint && restore; }
     } turn;
+    /// Optional (LAMINA_PREFILL_YIELD_MS=Q, docs/FLASH_BATCH.md): decode windows inside a prompt chunk.  `prefill`
+    /// reads the chunk exactly as `FlashBatchOps::prefill` does (the same positions, launches and order) and, at its
+    /// safe points, asks `wanted()` (any slot decoding); when true it waits for its own GPU work and calls
+    /// `yield(error)`, which runs one window of the decoding slots once their last window is `ms` old or older.
+    /// false from `yield`: that window failed, and the read fails as after a failed window between chunks.  The chunk
+    /// boundaries stay where the scheduler cuts them.  Unset or ms <= 0 (default): `prefill` alone, as before it.
+    struct Yield {
+        double ms = 0;
+        std::function<bool(int, int64_t, int64_t, const std::function<bool()>&, const std::function<bool(std::string&)>&,
+                           std::string&)> prefill;
+        bool on() const { return ms > 0 && (bool) prefill; }
+    } prefill_yield;
 };
 
 class FlashBatchServe {
@@ -162,6 +174,7 @@ class FlashBatchServe {
     };
     std::deque<InputLine> lines_;
     bool eof_ = false;
+    Clock::time_point windowed_{};   // when step()'s last window of decoding slots ended (FlashBatchOps::prefill_yield)
     static double ms(Clock::time_point a) { return std::chrono::duration<double, std::milli>(Clock::now() - a).count(); }
     bool eos(int32_t t) const { return std::find(eos_.begin(), eos_.end(), t) != eos_.end(); }
     bool cancelled(int b, const FlashSlot& s, bool admission = false) const {
@@ -303,7 +316,22 @@ class FlashBatchServe {
                 if (why) { keep_held(b, why, false); s.active = false; }
             } else if (why) finish(b, why);
         }
+        windowed_ = Clock::now();
         return true;
+    }
+    // One prompt chunk of slot b, [p0, p0 + n): with FlashBatchOps::prefill_yield, decode windows inside it (counted
+    // in `yields`), else the plain prefill.  Either way the chunk is the one the caller cut.
+    bool read_chunk(int b, int64_t p0, int64_t n, int& yields, std::string& err) {
+        if (!ops_.prefill_yield.on()) return ops_.prefill(b, p0, n, err);
+        const std::function<bool()> wanted = [this] {
+            return std::any_of(slots_.begin(), slots_.end(), [](const FlashSlot& o) { return o.active; });
+        };
+        const std::function<bool(std::string&)> yield = [this, &yields](std::string& e) {
+            if (ms(windowed_) < ops_.prefill_yield.ms) return true;
+            ++yields;
+            return step(e);   // the reading slot is not active: only the decoding slots' rows
+        };
+        return ops_.prefill_yield.prefill(b, p0, n, wanted, yield, err);
     }
     bool request(const InputLine& queued, std::string& err) {
         const std::string& line = queued.text;
@@ -396,11 +424,12 @@ class FlashBatchServe {
         const int64_t cut = ops_.turn.on() && !image ? flash_turn_checkpoint(s.request.prompt, reuse, ops_.turn.turn_token,
                                                                             ops_.turn.tail_role_token) : 0;
         int64_t p0 = reuse;
+        int yields = 0;
         while (p0 < total) {
             if (cancelled(b, s, true)) break;
             int64_t n = std::min(chunk_, total - p0);
             if (cut > p0 && cut < p0 + n) n = cut - p0;
-            if (!ops_.prefill(b, p0, n, err)) return false;
+            if (!read_chunk(b, p0, n, yields, err)) return false;
             p0 += n;
             if (p0 == cut) save_turn(b, cut);
             const double elapsed = ms(s.started);
@@ -408,6 +437,9 @@ class FlashBatchServe {
                 elapsed > 0 ? p0 * 1000.0 / elapsed : 0.0);
             if (!step(err)) return false; // every decoding slot runs between bounded prompt chunks
         }
+        if (yields > 0)
+            std::fprintf(stderr, "lamina batch: slot %d read %lld prompt tokens with %d decode windows inside its chunks\n",
+                         b, (long long) (p0 - reuse), yields);
         s.prompt_ms = ms(s.started); s.decoded = s.scheduled = Clock::now();
         if (cancelled(b, s, true) || s.request.max_new == 0) {
             serve_print("DONE 0 %zu %.3f 0 %s 0 0 %lld 0 0\n", s.request.prompt.size(), s.prompt_ms,

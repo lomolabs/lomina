@@ -14,6 +14,31 @@ The existing `GEN`/`GENI`, `BGEN`/`BGENI`, `T`, `BT`, `PP`, `DONE`, `BADM`, `BDO
 
 Batch slots currently start each admission fresh: `slot_cache=0`. Two opt-in switches keep what a slot read (text only, never after a non-finite or engine error, not with `LAMINA_BATCH_KV_GROW`): `LAMINA_BATCH_SLOT_RESUME=1` continues a slot whose sessions hold exactly the start of a prompt; `LAMINA_BATCH_TURN_REUSE=1` keeps turn checkpoints per slot (`LAMINA_BATCH_TURN_REUSE_DEPTH`, 1 to 4, default 1; 2 also keeps the previous turn's, for an edited last message, at twice the memory), the sessions' fixed-size state (`session_ckpt_*`: GDN recurrence and conv history, indexer tail, spare key, open pooled row and block position, PLE history and token window; 118,069,308 bytes on Flash-Next) at the last `<|im_start|>` of a prompt the slot read, in host buffers allocated before `READY` (`INFO turn_reuse=<depth>`, `INFO turn_ckpt_bytes=`). The prompt read ends a chunk there. A later prompt that agrees with the slot's tokens up to and including a checkpoint's `<|im_start|>` restores it and reads only from there; the K/V cells below it are the slot's own. With turn reuse, `DONE` field 8 and `BDONE reused=` give the prompt tokens not read again, a read that ends before decoding (cancelled, or `max_new=0`) keeps what it read, and the server admits a lone request into the slot that holds its conversation instead of the solo path (slot 0). Without it the engine and the server print and choose exactly as before the switch existed: `flash_batch_test` compares every protocol line of its scenarios (timing figures aside) with what ebf99df6's scheduler prints (`tests/program/flash_batch_baseline.inc`). Partial prompt admission yielding, prompt splitting, draft dumps and suffix lookup are unsupported together with this path. `batch_prompt_yield=0` prevents the server from issuing unsupported `BYIELD` requests. Use target-only solo mode for `score=` diagnostics. Public request correlation is a separate server concern.
 
+### Decode windows inside a prompt chunk (`LAMINA_PREFILL_YIELD_MS`)
+
+Default off; 500 in the q6-quad profile. Without the switch a decoding slot waits for a whole prompt chunk of another slot's read. One `--prefill` chunk is 65,536 tokens in the q6 configs: about 21-23 s on q6-dual (read from the progress lines, not a measured gap) and 120.7 s with `LAMINA_KV_NEAR_CELLS=4096` (the fillers' measured gap). That is the decoding slots' `scheduling_max_gap_ms`.
+
+`LAMINA_PREFILL_YIELD_MS=Q` (milliseconds, > 0) lets the decoding slots in while a chunk is read. At the chunk's safe points (`Prefill::between`) the prompt path asks whether any slot decodes. If one does, it waits for its own queued GPU work, and the scheduler runs one window of the decoding slots once their last window is Q ms old. The safe points are before each layer after the first, before each of a layer's 2,048-token sub-chunks after the first, and before a layer's routed experts. There are none while the chunk's PLE rows are read on their thread (layer 0 and the start of layer 1). The reading slot is never in such a window. The stderr line `slot N read T prompt tokens with W decode windows inside its chunks` counts them.
+
+Why the outputs stay the same:
+
+- The scheduler cuts the same chunks, and `ops.prefill` reads each one with the same launches, order and inputs. The prompt path's arithmetic does not depend on time or on which experts are resident: MMQ batches are formed by expert id and row count, and an expert held, copied ahead or streamed differs only in where its bytes are read. Chunk sizes stay as they are, because MMQ's launch geometry (tile width, stream-k grid and fixup) follows the rows a launch holds.
+- A window inside a chunk runs while the prompt path holds its loan of expert-cache slots. `SlotLoan::lend` marks them not resident, so the window computes those experts on the CPU. Under `--expert-math exact` that is bit-identical to the GPU.
+- The tiers stage, pump, admit and rank nothing during such a window (`Drive::frozen`). No copy can land in a lent slot, and no resident that the chunk reads in place can move.
+- After the window, the reading slot's M-RoPE table is set again.
+
+The switch is refused (prompt chunks run whole) without `--expert-math exact`, with `LAMINA_BATCH_KV_GROW`, and with the prompt path's second-GPU share, helpers or `--prompt-split`.
+
+Cost, from source arithmetic (not measured): each window inside a chunk is a window of the decoding slots, with the lent experts on the CPU. That is slower than a window between chunks, an estimated 55-70 ms with three slots, against the 49 ms measured for the windows of a long-prompt test case. On top of that come the host waits at sub-chunk points while slots decode, estimated at 1-3%. They do not hold up the copies ahead: the main GPU's are all queued at each layer's start (`ExpertRunner::prefetch_begin`). The reading request's prompt time grows by about w/Q + 0.03: about +10% at Q=1000 and +16% at Q=500. A decoding slot's longest gap is about Q plus the longest stretch between safe points, plus one window. The longest stretches are a layer's expert phase, layers 0-1 (both GDN, so no host-tier K/V reads there), and a chunk's end with the lent slots' refill (about 0.6 s).
+
+Unset, or Q <= 0: `FlashBatchOps::prefill_yield` stays empty and the scheduler calls `ops.prefill` exactly as before. `flash_batch_test`'s ebf99df6 transcripts still pass. `flash_batch_yield_test` checks the scheduler's side with fake operations:
+
+- the same chunks;
+- the same per-slot tokens and lines;
+- no reading slot in a window;
+- a slot that ends, a read cancelled, and a window that fails inside a chunk;
+- the gates.
+
 CPU controls run with `ctest -L cpu` when configured with tests, or directly:
 
 ```sh
@@ -21,6 +46,9 @@ BATCH_TEST_OUTPUT=build/flash_batch_test
 c++ -std=c++20 -O1 -g -Wall -Wextra -Werror -pthread -Iinclude \
   tests/program/flash_batch_test.cpp src/program/serve_io.cpp -o "$BATCH_TEST_OUTPUT"
 "$BATCH_TEST_OUTPUT"
+c++ -std=c++20 -O1 -g -Wall -Wextra -Werror -pthread -Iinclude \
+  tests/program/flash_batch_yield_test.cpp src/program/serve_io.cpp -o "$BATCH_TEST_OUTPUT-yield"
+"$BATCH_TEST_OUTPUT-yield"
 ```
 
 The test uses fake model operations. It checks four active slots, four/eight row layouts, accepted/rejected proposal groups, per-slot cancellation while peers complete, isolated token histories/seeds, bounded prefill scheduling, mock image admission and malformed/context-exceeding input. Checks remain active in Release builds. Cancellation uses per-request epoch snapshots: malformed slot IDs are ignored, later admissions cannot erase an active slot's cancellation, and requests queued after an earlier cancellation start fresh. It does not execute CUDA or an image encoder. Native CUDA build, four simultaneous full-context text/vision runs, target-only/MTP parity, request cancellation and 40 tok/s per stream were still open when this was written; the report has the GPU results.

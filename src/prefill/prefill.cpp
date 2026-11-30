@@ -621,6 +621,18 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
         return false;
     }
 
+    // `between` (LAMINA_PREFILL_YIELD_MS): at a safe point, when wanted, this stream's queued work is waited for and the
+    // caller's work runs; never while the PLE rows' read is on its thread (the table serves one reader at a time).
+    // The chunk's own launches after it are the ones it would have queued anyway.
+    auto between_point = [&]() -> bool {
+        if (!between.wanted || !between.run || ple_read.th.joinable() || !between.wanted()) return true;
+        if (cudaStreamSynchronize(m.cs) != cudaSuccess) {
+            err = std::string("prefill: ") + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+        return between.run(err);
+    };
+
     static const bool trace = std::getenv("LAMINA_TRACE") != nullptr;
     processed_ = 0;
     stopped_ = false;
@@ -697,6 +709,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
         };
         int64_t qsa_index = 0, gdn_index = 0;   // from L0: the session state holds the layers from L0 on
         for (int64_t l = L0; l < L1; ++l) {
+            if (l > L0 && !between_point()) return false;   // the layer before (its experts queued) waited for
             if (on_progress)
                 on_progress(((double) c0 + (double) T * (double) (l - L0) / (double) (L1 - L0)) / (double) n);
             const core::LayerView v(*m.wt, l);
@@ -789,6 +802,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                 }
             // ================ per sub-chunk: the mixer half, then the FFN half up to the routing ================
             for (int64_t t0 = 0; t0 < T; t0 += SUB) {
+                if (t0 > 0 && !between_point()) return false;   // the sub-chunks before waited for
                 const int64_t P = std::min(SUB, T - t0), pp = p0 + t0;
                 uint16_t* mixed_h = b.mixed_h + t0 * N;
                 if (l == L0 && !residual_in(t0, P)) return false;
@@ -987,6 +1001,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                 err = std::string("prefill: ") + cudaGetErrorString(cudaGetLastError());
                 return false;
             }
+            if (!between_point()) return false;   // the routing is in host memory; the experts not yet queued
             mark(kPsExperts);
             // group the (token, k) entries by expert: this GPU takes the experts its cache holds (all of them without
             // a second GPU), the second GPU the others

@@ -176,6 +176,17 @@ public:
     /// Called before each layer of each chunk with the share of this `run`'s layer-tokens already queued (0..1): how
     /// near its end is (the clock locks of --second-gpu-clocks-lead), or null.
     std::function<void(double done)> on_progress;
+    /// LAMINA_PREFILL_YIELD_MS (FlashBatchOps::prefill_yield): other work between a chunk's steps.  At the chunk's safe
+    /// points - before each layer after its first, before each of a layer's sub-chunks after the first, and before a
+    /// layer's routed experts; none while the chunk's PLE rows are still being read - `wanted()` is asked, and when
+    /// it is true the stream's queued work is waited for and `run(err)` is called (false: the run fails, err set).
+    /// The chunk's launches, their order and their inputs are the same with or without it.  `run` must leave alone
+    /// this instance, its session, the expert-cache slots its buffers were carved from and the residency table it read
+    /// (no tier moves).  Empty (default): never called, nothing waited for.
+    struct Between {
+        std::function<bool()> wanted;
+        std::function<bool(std::string& err)> run;
+    } between;
 
     /// The vision path: HOST rows (n_embd floats) indexed by absolute position, read in place of the token
     /// embedding where non-null (an image's <|image_pad|> cells).  Null (default): every position embeds its token.

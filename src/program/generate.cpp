@@ -619,6 +619,11 @@ struct Drive {
     bool gap_open = false;                       // no pool since the tail
     bool adapt_next = false;                     // an update is ranked at this window's tail
     bool flush_next = false;                     // the next window's tail ranks one: this gap takes the rest
+    /// LAMINA_PREFILL_YIELD_MS: a window inside a prompt chunk, while the prompt path holds expert-cache slots and
+    /// reads the residency it found at its layer's start.  The tiers stage, pump, admit and rank nothing then (no copy
+    /// may land in a lent slot, no resident the chunk reads in place may move); what such a window routes counts as
+    /// any window's.  The window's arithmetic is unchanged (--expert-math exact: a lent expert on the CPU is the same).
+    bool frozen = false;
     std::string tier_err;
     /// --second-gpu-sleep-us: a tier after the first that sleeps while the CPU pool would not need it (tier_power,
     /// before each window).  `avg` and `fast`: the pool's us a layer without the tier over ~kLong and ~kFast rounds,
@@ -766,6 +771,7 @@ void drive_window(Drive* t, int T, bool prompt = false) {
         const std::string moved = t->placement->tick(*t->d.pool);
         if (!moved.empty()) std::fprintf(stderr, "lamina: %s\n", moved.c_str());
     }
+    if (t->frozen) return;   // inside a prompt chunk: no tier admits or stages a move (Drive::frozen)
     for (lamina::core::AdaptiveTier* p : t->paced) p->apply_pending(false);
     if (t->tier1 == nullptr) return;
     t->tier1->apply_pending(false);
@@ -786,7 +792,7 @@ void drive_window(Drive* t, int T, bool prompt = false) {
 /// A layer's CPU rows are in (Verifier::set_rows_in): the first tier's piece that lands before the next router.
 void drive_rows_in(void* user, int64_t layer) {
     Drive* t = (Drive*) user;
-    if (t->tier1 == nullptr || t->burst || t->d.failed || layer + 1 >= t->n_layers) return;
+    if (t->frozen || t->tier1 == nullptr || t->burst || t->d.failed || layer + 1 >= t->n_layers) return;
     const double us = t->ring_us[(size_t) (t->win_t * t->n_layers + layer + 1)] - kLinkReserveUs -
                       std::chrono::duration<double, std::micro>(Clock::now() - t->rows_at).count();
     if (us > 0 && !t->tier1->pump_bytes((uint64_t) (tier1_rate(t) * us / 1e3), t->tier_err)) {
@@ -833,7 +839,7 @@ void drive_tail(void* user) {
     t->tail_at = Clock::now();
     for (Clock::time_point& e : t->copies_end) e = t->tail_at;
     t->gap_open = true;
-    if (t->d.failed) return;
+    if (t->d.failed || t->frozen) return;   // (frozen: no update ranked, no copy pumped)
     if (t->adapt_next) {
         t->start_adapt();
     } else if (!pump_gap(t, t->tier_err, t->flush_next)) {
@@ -3999,8 +4005,8 @@ int lamina::program::run(int argc, char** argv) {
             drive.d.layers = drive.d.experts = 0; drive.d.failed = false;
             drive.pos = positions[0];
             drive_window(&drive, n);
-            drive.adapt_next = !drive.d.usage.empty() && ((batch_round + 1) % o.adapt_every) == 0;
-            drive.flush_next = !drive.d.usage.empty() && ((batch_round + 2) % o.adapt_every) == 0;
+            drive.adapt_next = !drive.frozen && !drive.d.usage.empty() && ((batch_round + 1) % o.adapt_every) == 0;
+            drive.flush_next = !drive.frozen && !drive.d.usage.empty() && ((batch_round + 2) % o.adapt_every) == 0;
             const auto stage_t0 = std::chrono::steady_clock::now();
             const double pool0 = drive.cpu_ms, wait0 = ver.ms_wait;
             const int64_t miss0 = drive.d.multi_misses, entry0 = drive.d.multi_entries,
@@ -4029,6 +4035,48 @@ int lamina::program::run(int argc, char** argv) {
             return true;
         };
         ops.commit = [&](const int* keep, std::string& e) { return ver.commit_slot_prefixes(keep, e); };
+        // LAMINA_PREFILL_YIELD_MS=Q (opt-in; docs/FLASH_BATCH.md): while slots decode, a prompt chunk gives them a window
+        // at its safe points (Prefill::between: layer, sub-chunk and expert-phase boundaries) once their last one is Q ms
+        // old.  The chunk is the one the scheduler cut, read by the same ops.prefill: same launches, order and inputs.
+        // The window runs while the prompt path holds its loan of expert-cache slots (marked not resident by
+        // SlotLoan::lend), so it computes those experts on the CPU, which --expert-math exact makes bit-identical; the
+        // tiers move nothing meanwhile (Drive::frozen).  Refused (off) without exact expert math, with the elastic K/V,
+        // and with the prompt path's second-GPU share, helpers or split, whose other GPUs this does not wait for.
+        // Unset: ops.prefill_yield stays empty and FlashBatchServe calls ops.prefill as before.
+        if (const char* yv = std::getenv("LAMINA_PREFILL_YIELD_MS"); yv != nullptr && yv[0] != '\0') {
+            char* end = nullptr;
+            const double q = std::strtod(yv, &end);
+            const char* why = !(end != yv && *end == '\0' && std::isfinite(q) && q > 0) ? "takes a positive number of ms"
+                              : o.expert_math != "exact" ? "needs --expert-math exact"
+                              : kvg.on ? "is off with the elastic K/V (LAMINA_BATCH_KV_GROW)"
+                              : pbuf.offload != nullptr || pbuf.help || pbuf.split != nullptr
+                                  ? "is off with the prompt path's second-GPU share, helpers or --prompt-split"
+                                  : nullptr;
+            if (why != nullptr) {
+                std::fprintf(stderr, "lamina batch: LAMINA_PREFILL_YIELD_MS %s; prompt chunks run whole\n", why);
+            } else {
+                ops.prefill_yield.ms = q;
+                ops.prefill_yield.prefill = [&, plain = ops.prefill](int b, int64_t from, int64_t n,
+                                                                    const std::function<bool()>& wanted,
+                                                                    const std::function<bool(std::string&)>& yield,
+                                                                    std::string& e) {
+                    prefill.between.wanted = wanted;
+                    prefill.between.run = [&, b](std::string& ye) {
+                        drive.frozen = true;
+                        const bool ok = yield(ye);
+                        drive.frozen = false;
+                        // the window's drafts set each decoding slot's M-RoPE table: the chunk's next rotations read this one
+                        lamina::kernels::mrope_table_set(batch_sessions[(size_t) b]->mrope);
+                        return ok;
+                    };
+                    const bool ok = plain(b, from, n, e);
+                    prefill.between = {};
+                    return ok;
+                };
+                std::fprintf(stderr, "lamina batch: prefill yield on: while slots decode, a prompt chunk gives them a window "
+                                     "every %.0f ms at its layer and sub-chunk boundaries (LAMINA_PREFILL_YIELD_MS)\n", q);
+            }
+        }
         // Turn checkpoints (0027) are bound before ops.draft so that the batch MTP adapter, ops.draft up to the
         // FlashBatchServe construction, stays the exact block tests/program/test_batch_mtp_adapter.py compiles.
         if (turn.depth > 0) {
