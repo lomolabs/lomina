@@ -56,4 +56,29 @@ int main() {
     assert(sampled.begin({}, false) && !sampled.pending() && sampled.verified == 1);
     std::puts("PASS nonfinite resume: off by default, delivered prefix verified and skipped, mismatch and unseeded "
               "sampling end the request, one run again per request");
+
+    // the server's seed for a pass that samples without one (NonfiniteResume::pass_seed)
+    int64_t tick = 1000;
+    const auto clock = [&] { return tick++; };
+    lamina::NonfiniteResume quiet;   // the switch off: never a seed, the request goes as it is
+    assert(!quiet.pass_seed(0.7, 0, false, clock) && quiet.seeded == 0 && tick == 1000);
+    lamina::NonfiniteResume seeds(true);
+    assert(!seeds.pass_seed(0.0, 0, false, clock));      // greedy: none needed
+    assert(!seeds.pass_seed(0.7, 42, false, clock));     // its own seed: sent as it is
+    assert(!seeds.pass_seed(0.7, 42, true, clock) && tick == 1000);
+    const auto first = seeds.pass_seed(0.7, 0, false, clock);   // sampled, unseeded: the clock's
+    assert(first && *first == 1000 && seeds.seeded == 1);
+    const auto again = seeds.pass_seed(0.7, 0, true, clock);    // the pass run again: the same seed
+    assert(again && *again == 1000 && seeds.seeded == 1);
+    const auto next = seeds.pass_seed(0.7, -1, false, clock);   // the next pass (a seed <= 0 is none): a new one
+    assert(next && *next == 1001 && seeds.seeded == 2);
+    assert(lamina::NonfiniteResume::deterministic(0.7, *next));   // so it can run again
+    assert(!seeds.pass_seed(0.0, 0, true, clock));       // greedy again: none, and none kept
+    const auto fresh = seeds.pass_seed(0.7, 0, true, clock);    // a run again with nothing kept takes a new one
+    assert(fresh && *fresh == 1002);
+    lamina::NonfiniteResume zero(true);   // the clock's 0 (no seed to the engine) becomes 1
+    assert(*zero.pass_seed(1.0, 0, false, [] { return (int64_t) 0; }) == 1);
+    assert(lamina::NonfiniteResume::clock_seed() > 0);
+    std::puts("PASS nonfinite resume seeds: none when off, greedy or seeded; the clock's for an unseeded sampled pass, "
+              "kept for its run again, new for the next pass");
 }

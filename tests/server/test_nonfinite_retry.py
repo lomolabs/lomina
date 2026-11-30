@@ -217,16 +217,19 @@ class PublicResume(OutputDirectory):
         self.assertEqual(request["finish"], "error")
         self.assertEqual(request["nonfinite_resumes"], 1)
 
-    def test_unseeded_sampling_is_not_run_again_and_a_seed_is(self):
-        port = self.server(PARTIAL, PARTIAL, ANSWER, **RECOVER)
-        status, _, raw = call(port, "POST", "/v1/chat/completions", chat(temperature=0.7), {})
-        self.assertEqual(status, 503, raw)
-        self.assertIn(b"neither greedy nor seeded", raw)
-        status, _, raw = call(port, "POST", "/v1/chat/completions", chat(temperature=0.7, seed=7), {})
-        self.assertEqual(status, 200, raw)
+    def test_sampled_requests_resume_with_their_own_seed_or_the_servers(self):
+        # unseeded: the server gave the pass a seed (the engine's own clock source) and kept it for the run again
+        port = self.server(PARTIAL, ANSWER, PARTIAL, ANSWER, **RECOVER)
+        for body, seeded in ((chat(temperature=0.7), 1), (chat(temperature=0.7, seed=7), 0)):
+            with self.subTest(seed=body.get("seed")):
+                status, _, raw = call(port, "POST", "/v1/chat/completions", body, {})
+                self.assertEqual(status, 200, raw)
+                self.assertNotIn(b"non-finite", raw)
         metrics = self.metrics(port)
-        self.assertEqual(sorted(r["nonfinite_resumes"] for r in metrics["requests"]), [0, 1])
-        self.assertEqual(metrics["totals"]["nonfinite_resumes_verified"], 1)
+        self.assertEqual(sorted(r["nonfinite_resumes"] for r in metrics["requests"]), [1, 1])
+        # one server seed for the unseeded request's pass, kept for its run again; none for the seeded one
+        self.assertEqual(sorted(r["nonfinite_server_seeds"] for r in metrics["requests"]), [0, 1])
+        self.assertEqual(metrics["totals"]["nonfinite_resumes_verified"], 2)
 
     def test_a_second_fault_in_the_request_ends_it(self):
         port = self.server(PARTIAL, PARTIAL, ANSWER, **RECOVER)

@@ -481,6 +481,7 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
     bool answered = false, close_retried = false, leaving = false, timed_out = false;
     NonfiniteRetryState nf(nonfinite_retry);
     NonfiniteResume resume(nonfinite_resume);   // LAMINA_BATCH_NAN_RECOVER: a pass run again after its slot's fault
+    bool rerun_pass = false;                    // ... and the next pass is that run again (it keeps its seed)
     json timings = nullptr;
     int recovery_count = 0, marker_names = 0;
     std::string reasoning_text;
@@ -601,7 +602,10 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
             if (truthy(jget(last, "expert_tiers"))) h["expert_tiers"] = last["expert_tiers"];
             h["nonfinite_failures"] = nf.failures;
             h["nonfinite_retries"] = nf.retries;
-            if (resume.enabled) h["nonfinite_resumes"] = resume.resumes;   // (LAMINA_BATCH_NAN_RECOVER only)
+            if (resume.enabled) {   // (LAMINA_BATCH_NAN_RECOVER only)
+                h["nonfinite_resumes"] = resume.resumes;
+                h["nonfinite_server_seeds"] = resume.seeded;
+            }
             history.push_back(h);
             while (history.size() > 500) history.pop_front();
             json& t = totals;
@@ -901,8 +905,23 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
                     }
                 }
             };
+            // LAMINA_BATCH_NAN_RECOVER: a pass that samples without a seed of its own sends the one the engine would
+            // have taken (NonfiniteResume::pass_seed), so its run again draws the same numbers; off: none
+            const double pass_temperature =
+                jget(sampling, "temperature").is_number() ? sampling["temperature"].get<double>() : 0.0;
+            const json& own_seed = jget(sampling, "seed");
+            const int64_t own = is_int(own_seed) ? own_seed.get<int64_t>() : 0;
+            const std::optional<int64_t> server_seed =
+                resume.enabled ? resume.pass_seed(pass_temperature, own, rerun_pass) : std::nullopt;
+            rerun_pass = false;
+            json seeded_sampling;
+            if (server_seed) {
+                seeded_sampling = sampling;
+                seeded_sampling["seed"] = *server_seed;
+            }
             try {
-                engine->generate(prompt, max_new - pass_from, sampling, cancel, emb, on_token, on_beat);
+                engine->generate(prompt, max_new - pass_from, server_seed ? seeded_sampling : sampling, cancel, emb,
+                                 on_token, on_beat);
             } catch (const EngineNonFinite& error) {
                 nonfinite = true;
                 nonfinite_fatal = error.engine_fatal;
@@ -943,14 +962,13 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
                 // check) the pass runs again from its prompt when it comes out the same (greedy or seeded) and its
                 // tokens so far were all its own (no stop, budget or marker ended it); those come back first, are
                 // checked one for one and are not delivered again.
-                const double temperature =
-                    jget(sampling, "temperature").is_number() ? sampling["temperature"].get<double>() : 0.0;
-                const json& sd = jget(sampling, "seed");
-                const int64_t seed = is_int(sd) ? sd.get<int64_t>() : 0;
+                const double temperature = pass_temperature;
+                const int64_t seed = server_seed ? *server_seed : own;   // (the server's for an unseeded pass)
                 const bool whole = !pass_ended && n - pass_from == (int64_t) seg.size();
                 const int64_t delivered = (int64_t) seg.size();
                 if (whole && resume.begin(seg, NonfiniteResume::deterministic(temperature, seed))) {
                     segments.resize(segments_before);   // the run again's DONE, not this one's, holds the pass
+                    rerun_pass = true;
                     say("[lamina] the engine ended this request's batch slot alone after non-finite logits; running the "
                         "pass again from its prompt, its " + std::to_string(delivered) +
                         " delivered tokens checked and not sent again (LAMINA_BATCH_NAN_RECOVER)");
