@@ -202,7 +202,9 @@ public:
 
 private:
     std::vector<SessionState*> slots_;
-    std::map<std::vector<int>, cudaGraphExec_t> slot_exec_;
+    struct SlotGraph { cudaGraphExec_t exec = nullptr; uint64_t used = 0; };
+    std::map<std::vector<int>, SlotGraph> slot_exec_;
+    uint64_t slot_tick_ = 0;   // least-recently-used order of the cached slot layouts
     std::vector<lamina::kernels::SamplerParams> slot_sampling_;
     std::vector<const int32_t*> slot_history_;
     std::vector<int> slot_history_len_;

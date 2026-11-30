@@ -501,7 +501,7 @@ void usage() {
                  "                       accept the drafts that match it, so speculation settings compare on the\n"
                  "                       same text (not --serve)\n"
                  "  --batch N           --serve: 1..4 independent Flash-Next streams, max-context cells each\n"
-                 "                       --spec 1: target only; --spec >=2 with --mtp: one proposal per slot\n"
+                 "                       --spec 1: target only; --spec >=2 with --mtp: up to spec-1 drafts per slot\n"
                  "                       --prefill sets scheduler chunk size (batch default: 512)\n"
                  "  --prefill CHUNK      batched prompt processing in chunks of CHUNK tokens (needs --native; auto: 16384)\n"
                  "  --no-prefill-borrow  the prompt path's buffers keep VRAM of their own for the whole session\n"
@@ -1527,7 +1527,7 @@ int lamina::program::run(int argc, char** argv) {
             const std::string v = next("--prefill");
             o.prefill_chunk = v == "auto" ? 16384 : std::atoll(v.c_str());
         }
-        else if (a == "--batch-mtp") {} // compatibility: --spec >=2 and --mtp enable one proposal per slot
+        else if (a == "--batch-mtp") {} // compatibility: --spec >=2 and --mtp enable up to spec-1 drafts per slot
         else if (a == "--no-prefill-borrow") o.no_prefill_borrow = true;
         else if (a == "--no-prompt-offload") o.no_prompt_offload = true;
         else if (a == "--spec") o.spec = std::atoi(next("--spec"));
@@ -3309,6 +3309,10 @@ int lamina::program::run(int argc, char** argv) {
             std::fprintf(stderr, "lamina batch: every slot's penalty rows must fit before READY\n"); return 1;
         }
         at_exit.undo.push_back([histories] { cudaFree(histories); });
+        // Batch MTP drafts up to --spec - 1 tokens per slot; the scheduler shares the eight-row window fairly.
+        static_assert(lamina::program::FlashSlot::kMaxDrafts == lamina::kernels::kVerifyMaxT - 1,
+                      "a slot's token and its drafts must fit one verify window");
+        const int batch_drafts = std::clamp(o.spec - 1, 1, lamina::program::FlashSlot::kMaxDrafts);
         if (!o.mtp.empty()) for (int b = 0; b < o.batch; ++b) {
             if (cudaMalloc((void**) &draft_rows[(size_t) b], (size_t) o.max_window() * g.hc * g.n_embd * sizeof(float)) != cudaSuccess) {
                 std::fprintf(stderr, "lamina batch: every slot's MTP row staging must fit before READY\n"); return 1;
@@ -3317,7 +3321,7 @@ int lamina::program::run(int argc, char** argv) {
             if (!batch_mtp[(size_t) b]->bind(wt, &native_head, p, err)) {
                 std::fprintf(stderr, "lamina batch: slot %d drafter: %s\n", b, err.c_str()); return 1;
             }
-            batch_mtp[(size_t) b]->set_max_drafts(1);
+            batch_mtp[(size_t) b]->set_max_drafts(batch_drafts);
         }
         int64_t batch_round = 0;
         std::vector<int> nonfinite_slots;
@@ -3417,7 +3421,8 @@ int lamina::program::run(int argc, char** argv) {
         };
         ops.commit = [&](const int* keep, std::string& e) { return ver.commit_slot_prefixes(keep, e); };
         ops.draft = [&](int b, int first, int n, int64_t p, int a, const int32_t* picks,
-                        int32_t& proposal, bool& kept, std::string& e) {
+                        int max_drafts, int32_t* out, int& n_out, std::string& e) {
+            n_out = 0;   // no stale proposals on any failure path
             lamina::kernels::mrope_table_set(batch_sessions[(size_t) b]->mrope);
             // The drafter uses its own non-blocking stream. Complete this copy
             // before that stream reads the slot's private row staging.
@@ -3427,18 +3432,21 @@ int lamina::program::run(int argc, char** argv) {
                 e = "slot MTP row copy failed"; return false;
             }
             // draft() clears every unused output through max_t - 2, even when the
-            // chain is limited to one proposal. Keep its full output separate from
-            // FlashSlot's scalar proposal and the flags that follow that scalar.
+            // chain is limited. Keep its full output separate from FlashSlot's
+            // bounded proposal array and copy only the kept prefix.
             std::array<int32_t, lamina::kernels::kVerifyMaxT> proposals{};
             int drafts_kept = 0;
+            // The chain stops at the scheduler's limit for this slot: no draft steps the window cannot verify.
+            batch_mtp[(size_t) b]->set_max_drafts(std::clamp(max_drafts, 1, lamina::program::FlashSlot::kMaxDrafts));
             if (!batch_mtp[(size_t) b]->draft(n, picks, p, a, proposals.data(), e, nullptr, (float) o.spec_min_p,
                                              nullptr, &drafts_kept)) return false;
-            proposal = proposals[0];
-            kept = drafts_kept > 0;
+            const int kept = std::clamp(drafts_kept, 0, std::min(max_drafts, lamina::program::FlashSlot::kMaxDrafts));
+            for (int j = 0; j < kept; ++j) out[j] = proposals[(size_t) j];
+            n_out = kept;
             return true;
         };
         lamina::program::FlashBatchServe serving(o.batch, o.max_context, n_vocab, o.prefill_chunk,
-            !o.mtp.empty(), o.eos_ids, std::move(ops), lamina::program::serve_io());
+            !o.mtp.empty(), o.eos_ids, std::move(ops), lamina::program::serve_io(), batch_drafts);
         std::fprintf(stderr, "lamina batch: allocated %d independent sessions of %lld cells, vision=%d, MTP=%d; native GPU qualification still required\n",
                      o.batch, (long long) o.max_context, o.vision ? 1 : 0, o.mtp.empty() ? 0 : 1);
         uint64_t mtp_accounted = 0;

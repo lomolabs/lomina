@@ -73,8 +73,8 @@ void scenario(bool mtp) {
             for(int i=0;i<keep[b];++i)state[b].push_back(pending[b][i]);
         }
         return true; };
-    ops.draft=[&](int b,int,int,int64_t,int a,const int32_t* picks,int32_t& proposal,bool& kept,std::string&) {
-        proposal=picks[a]+(b==1?2:1);kept=true;return true; };
+    ops.draft=[&](int b,int,int,int64_t,int a,const int32_t* picks,int max_drafts,int32_t* out,int& n_out,std::string&) {
+        assert(max_drafts==1); out[0]=picks[a]+(b==1?2:1);n_out=1;return true; };
     c.push("BGEN 9 1 1");
     c.push("BGEN 0 300 1");
     c.push("BGEN 0 1 temperature=nan 1");
@@ -160,8 +160,99 @@ void terminal_failure_scenario(bool numerical, bool solo, bool during_admission,
                 numerical, solo, during_admission);
 }
 
+
+// Multi-draft batch MTP: the committed sequence is exactly the target's own (each pick is token + 1), whatever the
+// drafts; each slot gets its fair share of the eight-row window; max_new, context and EOS bound every chain.
+void multi_draft_scenario(int nslots, int max_drafts, int64_t max_new, int64_t eos_token, bool bad_count) {
+    struct Channel {
+        std::mutex m; std::condition_variable cv; std::deque<std::string> input;
+        bool ended=false; std::string output;
+        void push(std::string s) { std::lock_guard<std::mutex> l(m); input.push_back(std::move(s)); cv.notify_all(); }
+    } c;
+    ServeIo io; io.in_process=true;
+    io.read_line=[&](std::string& s) { std::unique_lock<std::mutex> l(c.m); c.cv.wait(l,[&]{return c.ended||!c.input.empty();});
+        if(c.input.empty())return false;s=std::move(c.input.front());c.input.pop_front();return true; };
+    io.end_input=[&] { std::lock_guard<std::mutex> l(c.m);c.ended=true;c.cv.notify_all(); };
+    int dones=0;
+    io.write=[&](std::string_view s) { c.output+=s; if(s.rfind("BDONE ",0)==0 && ++dones==nslots)c.push("QUIT"); };
+    set_serve_io(io);
+    std::array<std::vector<int32_t>,4> state, pending;
+    std::array<int,4> max_slot_rows{}, offered{}, accepted{};
+    int max_window=0, windows=0, last_active=0, max_chain_when_shared=0;
+    FlashBatchOps ops;
+    ops.prepare=[&](int b,const FlashRequest&,std::string&) { state[b].clear(); return true; };
+    ops.prefill=[&](int b,int64_t from,int64_t n,std::string&) {
+        for(int64_t i=0;i<n;++i)state[b].push_back(100*b+1+(int32_t)from+(int32_t)i); return true; };
+    ops.decode=[&](const int* rows,int n,const int32_t* tok,const int64_t* pos,const std::vector<FlashSlot>&,int32_t* out,std::string&) {
+        ++windows; max_window=std::max(max_window,n); assert(n<=8);
+        for(auto& p:pending)p.clear();
+        std::array<int,4> per{};
+        for(int i=0;i<n;++i) { int b=rows[i]; ++per[b];
+            assert(pos[i]==(int64_t)state[b].size()+(int64_t)pending[b].size());
+            pending[b].push_back(tok[i]); out[i]=tok[i]+1; }
+        int active=0; for(int b=0;b<4;++b) if(per[b]) { ++active; max_slot_rows[b]=std::max(max_slot_rows[b],per[b]); }
+        last_active=active;
+        for(int b=0;b<4;++b) assert(per[b]<=std::min(1+max_drafts, std::max(1,8/std::max(1,active))));   // fair share in this window
+        return true; };
+    ops.commit=[&](const int* keep,std::string&) {
+        for(int b=0;b<4;++b)if(!pending[b].empty()) {
+            assert(keep[b]>=1&&keep[b]<=(int)pending[b].size());
+            offered[b]+=(int)pending[b].size()-1; accepted[b]+=keep[b]-1;
+            for(int i=0;i<keep[b];++i)state[b].push_back(pending[b][i]);
+        }
+        return true; };
+    ops.draft=[&](int b,int,int,int64_t,int a,const int32_t* picks,int md,int32_t* out,int& n_out,std::string&) {
+        // The chain limit is this slot's share of the window, never above the configured width.
+        assert(md>=1 && md<=std::min(max_drafts,7));
+        if(last_active>=2) max_chain_when_shared=std::max(max_chain_when_shared,md);
+        if(bad_count) { n_out=md+1; return true; }
+        // slot b drafts b%3 correct continuations, then wrong ones: full, partial and zero acceptance
+        const int good=b%3; n_out=md;
+        for(int j=0;j<md;++j) out[j]= j<good+1 ? picks[a]+1+j : picks[a]+1000+j;
+        if(b==3) n_out=0; // a slot whose drafter keeps nothing still decodes one row
+        return true; };
+    for(int b=0;b<nslots;++b) c.push("BGEN "+std::to_string(b)+" "+std::to_string(max_new)+" "+std::to_string(100*b+1)+","+std::to_string(100*b+2)+","+std::to_string(100*b+3));
+    std::vector<int64_t> eos; if(eos_token>=0) eos.push_back(eos_token);
+    FlashBatchServe serve(4,256,100000,4,true,eos,std::move(ops),serve_io(),max_drafts);
+    const int rc=serve.run();
+    if(bad_count) {
+        assert(rc==1);
+        assert(c.output.find("error_hex="+lamina::program::terminal_error_hex("batch drafter returned an out-of-range proposal count"))!=std::string::npos);
+        assert(c.output.find(" error ")!=std::string::npos && c.output.find("engine_fatal=1")!=std::string::npos);
+        std::printf("PASS multi-draft: out-of-range drafter count fails closed\n"); return;
+    }
+    assert(rc==0);
+    assert(c.output.find("batch_drafts="+std::to_string(max_drafts))!=std::string::npos);
+    for(int b=0;b<nslots;++b) {
+        for(size_t i=1;i<state[b].size();++i) assert(state[b][i]==state[b][i-1]+1);   // exact target sequence
+        const int64_t produced=(int64_t)state[b].size()-2;                           // prompt-1 prefilled + produced
+        if(eos_token>=0 && eos_token/100==b) {
+            assert(state[b].back()+1==eos_token || state[b].back()==eos_token-1);
+            assert(c.output.find("BDONE "+std::to_string(b)+" ")!=std::string::npos);
+        } else {
+            assert(produced==max_new);
+            assert(c.output.find("BDONE "+std::to_string(b)+" "+std::to_string(max_new)+" length")!=std::string::npos);
+        }
+        assert(max_slot_rows[b]<=1+max_drafts);
+        if(b%3>=1 && max_drafts>=2 && b!=3) assert(accepted[b]>0);
+        if(b==3) assert(offered[b]==0);
+    }
+    assert(max_window<=8);
+    if(nslots>=2) assert(max_chain_when_shared<=std::max(1,8/2-1));   // never drafts past a shared window's room
+    std::printf("PASS multi-draft: slots=%d max_drafts=%d max_new=%lld eos=%lld, %d windows, max window %d, per-slot caps held, target-exact commits\n",
+                nslots,max_drafts,(long long)max_new,(long long)eos_token,windows,max_window);
+}
+
 int main() {
     scenario(false); scenario(true);
+    multi_draft_scenario(1, 3, 61, -1, false);
+    multi_draft_scenario(1, 7, 61, -1, false);
+    multi_draft_scenario(2, 3, 61, -1, false);
+    multi_draft_scenario(2, 7, 61, -1, false);
+    multi_draft_scenario(4, 3, 61, -1, false);
+    multi_draft_scenario(3, 3, 7, -1, false);
+    multi_draft_scenario(2, 3, 61, 140, false);
+    multi_draft_scenario(1, 3, 61, -1, true);
     terminal_failure_scenario(true, false, true);
     terminal_failure_scenario(true, false, false);
     terminal_failure_scenario(true, false, true, true);

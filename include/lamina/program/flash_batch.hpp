@@ -3,6 +3,7 @@
 #include "lamina/kernels/sampler.hpp"
 #include "lamina/program/serve_io.hpp"
 #include "lamina/program/terminal_error.hpp"
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -25,11 +26,16 @@ struct FlashRequest {
     kernels::SamplerParams sampling;
 };
 struct FlashSlot {
+    /// One verify window holds at most eight rows; a slot's own token takes one of them.
+    static constexpr int kMaxDrafts = 7;
     FlashRequest request;
     std::vector<int32_t> history;
     int64_t pos = 0, produced = 0;
-    int32_t token = 0, proposal = 0;
-    bool active = false, proposed = false, solo = false, admitting = false, reading = false;
+    int32_t token = 0;
+    /// The drafter's kept proposals for this slot's next window, in chain order (n_proposals of them).
+    std::array<int32_t, kMaxDrafts> proposals{};
+    int n_proposals = 0;
+    bool active = false, solo = false, admitting = false, reading = false;
     uint64_t stop_epoch = 0, cancel_epoch = 0;
     double prompt_ms = 0, max_gap_ms = 0;
     std::chrono::steady_clock::time_point started, decoded, scheduled;
@@ -42,7 +48,9 @@ struct FlashBatchOps {
     std::function<bool(const int*, std::string&)> commit;
     /// Slots whose own completed window rows were non-finite; an ordinary engine error leaves this empty.
     std::function<std::vector<int>()> nonfinite_slots;
-    std::function<bool(int, int, int, int64_t, int, const int32_t*, int32_t&, bool&, std::string&)> draft;
+    /// draft(slot, first_row, rows, old_pos, accepted_row, picks, max_drafts, proposals, n_proposals, error):
+    /// at most max_drafts kept proposals in chain order; proposals holds FlashSlot::kMaxDrafts entries.
+    std::function<bool(int, int, int, int64_t, int, const int32_t*, int, int32_t*, int&, std::string&)> draft;
 };
 
 class FlashBatchServe {
@@ -53,6 +61,7 @@ class FlashBatchServe {
     int64_t context_, vocab_, chunk_;
     std::vector<int64_t> eos_;
     bool mtp_;
+    int max_drafts_;
     std::array<std::atomic<uint64_t>, 4> stop_epochs_{};
     std::atomic<uint64_t> stop_epoch_{0};
     std::atomic<bool> quit_{false};
@@ -98,6 +107,10 @@ class FlashBatchServe {
     bool step(std::string& err) {
         int rows[8], first[4]{}, count[4]{}, keep[4]{};
         int32_t tokens[8], picks[8]; int64_t positions[8]; int n = 0;
+        // Fair share of the eight-row window: each active slot gets 8/active rows (its token and drafts).
+        int active = 0;
+        for (const FlashSlot& s : slots_) active += s.active ? 1 : 0;
+        const int share = active > 0 ? std::max(1, 8 / active) : 1;
         for (int b = 0; b < (int) slots_.size(); ++b) {
             FlashSlot& s = slots_[(size_t) b];
             if (!s.active) continue;
@@ -108,16 +121,23 @@ class FlashBatchServe {
             s.scheduled = now;
             first[b] = n;
             rows[n] = b; tokens[n] = s.token; positions[n++] = s.pos;
-            if (s.proposed && s.produced + 1 < s.request.max_new && s.pos + 1 < context_ && n < 8) {
-                rows[n] = b; tokens[n] = s.proposal; positions[n++] = s.pos + 1;
+            // Drafts only where every one of them could still be a produced token inside the context.
+            const int64_t room = std::min<int64_t>({(int64_t) share - 1, (int64_t) s.n_proposals, (int64_t) max_drafts_,
+                s.request.max_new - s.produced - 1, context_ - s.pos - 1, (int64_t) (8 - n)});
+            for (int64_t j = 0; j < room; ++j) {
+                rows[n] = b; tokens[n] = s.proposals[(size_t) j]; positions[n++] = s.pos + 1 + j;
             }
             count[b] = n - first[b];
         }
         if (!n) return true;
         if (!ops_.decode(rows, n, tokens, positions, slots_, picks, err)) return false;
         for (int b = 0; b < (int) slots_.size(); ++b) if (count[b]) {
+            // The exact target's own pick after each kept row decides the next draft: a draft stays only while it
+            // equals that pick, so the committed tokens are the ones target-only decoding produces.
             const int a = first[b];
-            keep[b] = count[b] == 2 && picks[a] == tokens[a + 1] && !eos(picks[a]) ? 2 : 1;
+            int k = 1;
+            while (k < count[b] && !eos(picks[a + k - 1]) && picks[a + k - 1] == tokens[a + k]) ++k;
+            keep[b] = k;
         }
         if (!ops_.commit(keep, err)) return false;
         for (int b = 0; b < (int) slots_.size(); ++b) if (count[b]) {
@@ -128,11 +148,18 @@ class FlashBatchServe {
                 if (s.solo || s.admitting) serve_print("T %d\n", s.token);
                 else serve_print("BT %d %d\n", b, s.token);
             }
-            const int64_t old_pos = s.pos; s.pos += k; s.proposed = false;
+            const int64_t old_pos = s.pos; s.pos += k; s.n_proposals = 0;
             const char* why = eos(s.token) ? "stop" : s.produced >= s.request.max_new || s.pos >= context_ ? "length" : nullptr;
             if (!why && cancelled(b, s)) why = "cancel";
-            if (!why && mtp_ && !ops_.draft(b, a, count[b], old_pos, k - 1, picks + a,
-                                           s.proposal, s.proposed, err)) return false;
+            if (!why && mtp_) {
+                // Draft no longer a chain than this slot's share of the next window can verify.
+                const int chain = std::max(1, std::min(max_drafts_, share - 1));
+                if (!ops_.draft(b, a, count[b], old_pos, k - 1, picks + a, chain,
+                                s.proposals.data(), s.n_proposals, err)) return false;
+                if (s.n_proposals < 0 || s.n_proposals > chain) {
+                    s.n_proposals = 0; err = "batch drafter returned an out-of-range proposal count"; return false;
+                }
+            }
             if (s.admitting) {
                 serve_print("DONE %lld %zu %.3f %.3f %s 0 0 0 0 0\n", (long long) s.produced,
                     s.request.prompt.size(), s.prompt_ms, ms(s.decoded), why ? why : "length");
@@ -216,9 +243,10 @@ class FlashBatchServe {
     }
 public:
     FlashBatchServe(int slots, int64_t context, int64_t vocab, int64_t chunk, bool mtp,
-                    std::vector<int64_t> eos, FlashBatchOps ops, const ServeIo& io)
+                    std::vector<int64_t> eos, FlashBatchOps ops, const ServeIo& io, int max_drafts = 1)
         : slots_((size_t) slots), ops_(std::move(ops)), io_(io), context_(context), vocab_(vocab),
-          chunk_(std::max<int64_t>(1, chunk)), eos_(std::move(eos)), mtp_(mtp) {}
+          chunk_(std::max<int64_t>(1, chunk)), eos_(std::move(eos)), mtp_(mtp),
+          max_drafts_(std::clamp(max_drafts, 1, FlashSlot::kMaxDrafts)) {}
     int run() {
         std::thread reader([&] {
             std::string line;
@@ -242,7 +270,7 @@ public:
             std::lock_guard<std::mutex> lock(mutex_); eof_ = true; cv_.notify_one();
         });
         ReaderEnd end{reader, io_};
-        serve_print("INFO batch_slots=%zu slot_cache=0 context=%lld batch_window=8 batch_mtp=%d prefill_chunk=%lld\n", slots_.size(), (long long) context_, mtp_ ? 1 : 0, (long long) chunk_);
+        serve_print("INFO batch_slots=%zu slot_cache=0 context=%lld batch_window=8 batch_mtp=%d batch_drafts=%d prefill_chunk=%lld\n", slots_.size(), (long long) context_, mtp_ ? 1 : 0, mtp_ ? max_drafts_ : 0, (long long) chunk_);
         serve_print("READY %lld stop\n", (long long) context_);
         while (!quit_) {
             InputLine line; std::string err; bool busy = false;

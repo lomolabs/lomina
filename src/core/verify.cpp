@@ -97,7 +97,7 @@ Verifier::~Verifier() {
                           cpfork_, cpjoin_[0], cpjoin_[1], efork_, rdone_, kjoin_, iproj_,
                           sgjoin_})
         if (e) cudaEventDestroy(e);
-    for (const auto& e : slot_exec_) if (e.second) cudaGraphExecDestroy(e.second);
+    for (const auto& e : slot_exec_) if (e.second.exec) cudaGraphExecDestroy(e.second.exec);
     if (batch_tail_) cudaFree(batch_tail_);
     if (arena_) cudaFree(arena_);
     if (xk_dev_) cudaFree(xk_dev_);
@@ -1721,14 +1721,20 @@ bool Verifier::run_slot_rows(const int* rows, int T, const int32_t* tokens, cons
     }
     // Graph keys contain the complete slot layout. Slot state/table addresses are stable until destruction.
     const std::vector<int> key(rows, rows + T);
-    // Each run is synchronized before returning. Bound graph residency across changing slot/proposal layouts.
-    if (!slot_exec_.contains(key) && slot_exec_.size() >= 8) {
+    // Each run is synchronized before returning. Bound graph residency across changing slot/proposal layouts:
+    // multi-draft windows have more layouts, so evict the least recently used one, never a hot layout.
+    constexpr size_t kSlotGraphs = 24;
+    if (!slot_exec_.contains(key) && slot_exec_.size() >= kSlotGraphs) {
         auto old = slot_exec_.begin();
-        if (old->second) cudaGraphExecDestroy(old->second);
+        for (auto it = slot_exec_.begin(); it != slot_exec_.end(); ++it)
+            if (it->second.used < old->second.used) old = it;
+        if (old->second.exec) cudaGraphExecDestroy(old->second.exec);
         slot_exec_.erase(old);
     }
     groups_[T] = 1;
-    cudaGraphExec_t& cached = slot_exec_[key];
+    SlotGraph& entry = slot_exec_[key];
+    entry.used = ++slot_tick_;
+    cudaGraphExec_t& cached = entry.exec;
     std::swap(exec_[T], cached);
     batch_mode_ = true;
     const bool ok = run(T, tokens, 0, pool, user, out, err);

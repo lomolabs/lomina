@@ -27,6 +27,7 @@ def adapter(source):
 
 def fixture(actual_adapter, clear_loop):
     return r'''
+#include <algorithm>
 #include <array>
 #include <cassert>
 #include <cstdint>
@@ -38,6 +39,9 @@ def fixture(actual_adapter, clear_loop):
 namespace lamina::kernels {
 inline constexpr int kVerifyMaxT = 8;
 inline void mrope_table_set(const int32_t*) {}
+}
+namespace lamina::program {
+struct FlashSlot { static constexpr int kMaxDrafts = 7; };
 }
 constexpr int cudaSuccess = 0, cudaMemcpyDeviceToDevice = 1;
 bool copy_fails = false, sync_fails = false, copy_pending = false;
@@ -66,7 +70,8 @@ struct Draft {
     int max_t_ = 8;
     float chances_[8]{};
     bool fails = false;
-    int wanted_kept = 1;
+    int wanted_kept = 1, chain = 1, chain_limit = -1;
+    void set_max_drafts(int n) { chain_limit = n; }
     int calls = 0, seen_n = -1, seen_a = -1;
     int64_t seen_p = -1;
     int32_t seen_pick = -1;
@@ -77,8 +82,9 @@ struct Draft {
         assert(!copy_pending && "drafter launched before row copy completed");
         ++calls; seen_n = rows; seen_a = a; seen_p = p; seen_pick = picks[a];
         if (fails) { e = "fixture draft failure"; return false; }
-        drafts[0] = result;
-        const int n = 1;
+        // The chain makes `chain` drafts (result, result+1, ...) and keeps `wanted_kept` of them.
+        const int n = chain;
+        for (int j = 0; j < n; ++j) drafts[j] = result + j;
 ''' + clear_loop + r'''
         *n_kept = wanted_kept;
         return true;
@@ -90,8 +96,9 @@ struct Verifier {
     const float* final_R_all() const { return rows.data(); }
 };
 struct Ops {
-    std::function<bool(int,int,int,int64_t,int,const int32_t*,int32_t&,bool&,std::string&)> draft;
+    std::function<bool(int,int,int,int64_t,int,const int32_t*,int,int32_t*,int&,std::string&)> draft;
 };
+int argv1_max_drafts(int) { return 1; }
 int main(int argc, char**) {
     Ops ops;
     struct { int hc = 2, n_embd = 2; } g;
@@ -111,42 +118,52 @@ int main(int argc, char**) {
 ''' + actual_adapter + r'''
     const int32_t picks[2] = {71,72};
     if (argc > 1) {
-        // A separately allocated scalar makes the historical overflow observable
-        // to ASAN, rather than relying on intra-object bool corruption.
-        auto scalar = std::make_unique<int32_t>(19);
-        bool kept = false; std::string err;
-        assert(ops.draft(0,0,1,90,0,picks,*scalar,kept,err));
+        // An exactly max_drafts-sized heap output: the adapter must copy no more than that, even when the
+        // drafter keeps a longer chain. ASAN makes any overflow fatal.
+        const int max_drafts = argv1_max_drafts(argc);
+        auto out = std::make_unique<int32_t[]>((size_t) max_drafts);
+        drafters[0].chain = 7; drafters[0].wanted_kept = 7;
+        int n_out = -1; std::string err;
+        assert(ops.draft(0,0,1,90,0,picks,max_drafts,out.get(),n_out,err));
+        assert(n_out == max_drafts);
+        for (int j = 0; j < n_out; ++j) assert(out[(size_t) j] == 1000 + j);
         return 0;
     }
-    struct Output { uint32_t before = 0x12345678; int32_t proposal = 19; uint32_t after = 0xabcdef01; };
+    struct Output { uint32_t before = 0x12345678; std::array<int32_t,7> proposals; uint32_t after = 0xabcdef01; };
     for (int slots : {1,2,4}) {
-        for (int round = 0; round < 8; ++round) {
-            for (int b = 0; b < slots; ++b) {
-                const int n = (round % 2) + 1, a = n - 1, first = b * 2;
-                Output out; bool kept = false; std::string err;
-                drafters[b].wanted_kept = round % 2;
-                assert(ops.draft(b,first,n,90+round,a,picks,out.proposal,kept,err));
-                assert(out.before == 0x12345678 && out.after == 0xabcdef01);
-                assert(out.proposal == 1000 + b && kept == bool(round % 2) && err.empty());
-                assert(drafters[b].seen_n == n && drafters[b].seen_a == a);
-                assert(drafters[b].seen_p == 90+round && drafters[b].seen_pick == picks[a]);
-                for (int j = 0; j < n*4; ++j) assert(staging[b][j] == ver.rows[first*4+j]);
+        for (int max_drafts : {1,3,7}) {
+            for (int round = 0; round < 16; ++round) {
+                for (int b = 0; b < slots; ++b) {
+                    const int n = (round % 2) + 1, a = n - 1, first = b * 2;
+                    Output out; out.proposals.fill(19); int n_out = -1; std::string err;
+                    drafters[b].chain = 1 + round % 7;
+                    drafters[b].wanted_kept = round % 8 <= drafters[b].chain ? round % 8 : drafters[b].chain;
+                    assert(ops.draft(b,first,n,90+round,a,picks,max_drafts,out.proposals.data(),n_out,err));
+                    assert(out.before == 0x12345678 && out.after == 0xabcdef01 && err.empty());
+                    const int expected = std::min(drafters[b].wanted_kept, max_drafts);
+                    assert(n_out == expected);
+                    assert(drafters[b].chain_limit == max_drafts);   // the drafter chain stops at the scheduler's limit
+                    for (int j = 0; j < 7; ++j) assert(out.proposals[(size_t) j] == (j < expected ? 1000 + b + j : 19));
+                    assert(drafters[b].seen_n == n && drafters[b].seen_a == a);
+                    assert(drafters[b].seen_p == 90+round && drafters[b].seen_pick == picks[a]);
+                    for (int j = 0; j < n*4; ++j) assert(staging[b][j] == ver.rows[first*4+j]);
+                }
             }
         }
     }
     for (int b = 0; b < 4; ++b) {
-        Output out; bool kept = false; std::string err;
+        Output out; out.proposals.fill(19); int n_out = -1; std::string err;
         copy_fails = true; const int old_calls = drafters[b].calls;
-        assert(!ops.draft(b,0,1,90,0,picks,out.proposal,kept,err));
-        assert(out.proposal == 19 && !kept && drafters[b].calls == old_calls);
+        assert(!ops.draft(b,0,1,90,0,picks,3,out.proposals.data(),n_out,err));
+        assert(out.proposals[0] == 19 && n_out == 0 && drafters[b].calls == old_calls);
         assert(err == "slot MTP row copy failed");
-        copy_fails = false; err.clear(); sync_fails = true;
-        assert(!ops.draft(b,0,1,90,0,picks,out.proposal,kept,err));
-        assert(out.proposal == 19 && !kept && drafters[b].calls == old_calls);
+        copy_fails = false; err.clear(); sync_fails = true; n_out = -1;
+        assert(!ops.draft(b,0,1,90,0,picks,3,out.proposals.data(),n_out,err));
+        assert(out.proposals[0] == 19 && n_out == 0 && drafters[b].calls == old_calls);
         assert(err == "slot MTP row copy failed");
-        copy_pending = false; sync_fails = false; err.clear(); drafters[b].fails = true;
-        assert(!ops.draft(b,0,1,90,0,picks,out.proposal,kept,err));
-        assert(out.proposal == 19 && !kept && err == "fixture draft failure");
+        copy_pending = false; sync_fails = false; err.clear(); drafters[b].fails = true; n_out = -1;
+        assert(!ops.draft(b,0,1,90,0,picks,3,out.proposals.data(),n_out,err));
+        assert(out.proposals[0] == 19 && n_out == 0 && err == "fixture draft failure");
         assert(out.before == 0x12345678 && out.after == 0xabcdef01);
     }
 }
@@ -194,16 +211,17 @@ class BatchMtpAdapter(unittest.TestCase):
 
     def test_actual_adapter_and_drafter_clear_contract_under_sanitizers(self):
         self.assertIn("proposals.data()", self.actual)
+        self.assertIn("n_out = kept;", self.actual)
         binary = self.compile("fixed-sanitized", fixture(self.actual, self.clear_loop), True)
         for scalar in (False, True):
             result = self.run_binary(binary, scalar)
             self.assertEqual(result.returncode, 0, result.stderr)
 
-    def test_historical_scalar_adapter_reproduces_asan_heap_overflow(self):
-        historical = self.actual.replace("proposals.data()", "&proposal").replace("            proposal = proposals[0];\n", "")
-        historical = historical.replace("            std::array<int32_t, lamina::kernels::kVerifyMaxT> proposals{};\n", "")
-        self.assertNotIn("proposals", historical)
-        binary = self.compile("historical-sanitized", fixture(historical, self.clear_loop), True)
+    def test_unclamped_multi_draft_copy_reproduces_asan_heap_overflow(self):
+        clamp = "std::min(max_drafts, lamina::program::FlashSlot::kMaxDrafts)"
+        self.assertEqual(self.actual.count(clamp), 1)
+        unclamped = self.actual.replace(clamp, "std::max(max_drafts, lamina::program::FlashSlot::kMaxDrafts)")
+        binary = self.compile("unclamped-sanitized", fixture(unclamped, self.clear_loop), True)
         result = self.run_binary(binary, True)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("AddressSanitizer: heap-buffer-overflow", result.stderr)
@@ -226,7 +244,7 @@ class BatchMtpAdapter(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
-        receipt = {"schema": 1, "kind": "lamina-batch-mtp-adapter-public-controls-v1",
+        receipt = {"schema": 1, "kind": "lamina-batch-mtp-adapter-public-controls-v2",
                    "source_root": str(ROOT), "actual_adapter_sha256": hashlib.sha256(cls.actual.encode()).hexdigest(),
                    "actual_drafter_clear_loop_sha256": hashlib.sha256(cls.clear_loop.encode()).hexdigest(),
                    "cuda_and_drafter_math": "fixtures; no GPU/model execution", "output": str(cls.output)}
