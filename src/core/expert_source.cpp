@@ -1,5 +1,6 @@
 // src/core/expert_source.cpp - the adapter.  See the header for the three clauses of the contract.
 #include "lamina/core/expert_source.hpp"
+#include "lamina/core/nan_scan.hpp"
 #include "lamina/core/second_gpu.hpp"
 #include "lamina/core/expert_activation.hpp"
 #include "lamina/artifact/gguf_reader.hpp"
@@ -231,6 +232,13 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     const auto c1 = std::chrono::steady_clock::now();
     // the gate/up activations: the window's router wrote them as Q8_K rows when the layer takes those
     const uint8_t* xk = d.plan != nullptr ? d.plan->xk : nullptr;
+    if (d.nanscan && d.nan_kind == 0) {   // LAMINA_BATCH_NANSCAN=1: the rows this layer's experts take, as the GPU made them
+        int bad = -1;
+        if (xk == nullptr) bad = first_nonfinite_rows(x_f, (int) n_tok, H, H);
+        else if (pool_takes_q8k(lay.fmt[(size_t) d.layers]))
+            bad = first_nonfinite_q8k(xk, (int) n_tok, d.plan->xk_stride, H / 256, 4 + 256 + 2 * 16);   // block_q8_K
+        if (bad >= 0) { d.nan_kind = 1; d.nan_layer = d.layers; d.nan_token = bad; d.nan_expert = -1; }
+    }
     auto nact = [&](int64_t t) -> const void* {
         return xk != nullptr ? xk + (size_t) t * (size_t) d.plan->xk_stride
                              : d.nact_multi.data() + (size_t) t * kNativeActBytes;
@@ -353,6 +361,12 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         d.fail_layer = d.layers;
         return;
     }
+    if (d.nanscan && d.nan_kind == 0)   // LAMINA_BATCH_NANSCAN=1: the CPU experts' rows, as the pool wrote them
+        for (int64_t i = 0; i < n; ++i)
+            if (kind[i] < 0 && first_nonfinite_rows(out + (size_t) i * H, 1, H, H) >= 0) {
+                d.nan_kind = 2; d.nan_layer = d.layers; d.nan_token = (int) (i / k); d.nan_expert = ids[i];
+                break;
+            }
     const auto c4 = std::chrono::steady_clock::now();
     pt("ran");
     auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };

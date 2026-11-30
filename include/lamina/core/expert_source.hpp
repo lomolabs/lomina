@@ -157,6 +157,15 @@ struct ExpertDispatch {
     /// tier, [3] the PCIe share - in bucket min(entries, 8).  `stats` false (the default): never written.
     bool stats = false;
     int64_t stat_nt[4][9] = {};
+    /// LAMINA_BATCH_NANSCAN=1 (diagnostics only; core/nan_scan.hpp): each verify-window pool call checks its FFN input
+    /// rows (the router's Q8_K rows' scales, or the float rows the host quantizes) and its CPU experts' output rows for a
+    /// non-finite value; the first one found stays here until the caller clears `nan_kind`.  `nanscan` false (the
+    /// default): nothing is read.
+    bool nanscan = false;
+    int nan_kind = 0;          ///< 0 none, 1 an FFN input row (the GPU's mixer and router), 2 a CPU expert's output row
+    int64_t nan_layer = -1;
+    int nan_token = -1;        ///< the row within the call's token group
+    int32_t nan_expert = -1;   ///< (kind 2) its expert
     /// Routed (token, expert) entries per (layer, expert) in verify windows, when the caller sizes it: how many of
     /// the entries a cache of the N most-routed experts would serve.
     std::vector<uint32_t> routed;

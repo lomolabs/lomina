@@ -131,3 +131,21 @@ With `LAMINA_KQ_PREFETCH=1` the AVX2 expert kernels (`kq_avx2.cpp`: Q6_K, Q4_K a
 - unset, or not a number in range, it stays 4096; an invalid value is reported once on stderr.
 
 It is read on first use, like `LAMINA_KQ_PREFETCH`. A prefetch is only a hint: the loads, the dots and their order do not change. `kq_parity` checks the kernels bit for bit at 0, 4096 and 16384 bytes, and checks the variable's rule. The pool's rate per busy thread (`LAMINA_BATCH_STATS=1`) shows whether a distance helps under the pool's own load.
+
+## Finding a non-finite batch row (`LAMINA_BATCH_NANSCAN=1`)
+
+Diagnostics only, default off. With it unset nothing is read or printed.
+
+When on, every verify-window pool call checks two things for a NaN or an infinity (`core/nan_scan.hpp`, test `tests/core/nan_scan_test.cpp`):
+- the FFN input rows it takes, as the GPU's mixer and router made them: the router's Q8_K rows' block scales, or the float rows the host quantizes for Q8_0 layers;
+- the rows its CPU experts wrote.
+
+The window's first finding is kept. A window whose logits are non-finite, or whose pool saw a non-finite row, prints one line on stderr, then the engine fails closed as before:
+
+```
+lamina batch nanscan: window W rows [slots] positions [...] groups G cut C; non-finite logit rows [...]; first non-finite pool row: layer L group g row r (slot s, position p): its FFN input, as the GPU's mixer and router made it | CPU expert e's output
+```
+
+If no pool row was non-finite, the line says so. The fault then lies after the pool: the second GPU tier's rows (written asynchronously, not scanned), the main GPU's experts and combine, or the head.
+
+The checks read host memory the pool already holds, so no value changes. They cost about one pass over the group's input rows and its CPU rows per pool call. Q8_1 input layers (i-quant packs) are not scanned.

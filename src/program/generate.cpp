@@ -585,6 +585,7 @@ struct Drive {
     lamina::core::ExpertDispatch d;
     double cpu_ms = 0;
     int64_t calls = 0;
+    int64_t nan_call = -1;   // LAMINA_BATCH_NANSCAN: the pool call (`calls` then) that found d.nan_kind first
     int64_t records = 0;   // --dump-routing's
     /// THE ROUTING TRACE, which is P0.S8 and a stated prerequisite of Phase 3.  `drive_pool` is called once
     /// per layer from the main loop - the workers live inside `expert_pool_dispatch` - so a single FILE* here
@@ -866,6 +867,7 @@ void drive_pool_multi(void* user, const float* x_f, const int32_t* ids, const fl
         if (gap < 20.0) t->gap_ms = t->gap_ms > 0 ? 0.8 * t->gap_ms + 0.2 * gap : gap;
     }
     lamina::core::expert_pool_dispatch_multi(t->d, x_f, ids, n_tok, k, out);
+    if (t->d.nan_kind != 0 && t->nan_call < 0) t->nan_call = t->calls;   // (LAMINA_BATCH_NANSCAN)
     t->rows_at = Clock::now();
     t->cpu_ms += std::chrono::duration<double, std::milli>(t->rows_at - a).count();
     ++t->calls;
@@ -3782,6 +3784,20 @@ int lamina::program::run(int argc, char** argv) {
                                      "the commit, which waits once for all slots\n");
             }
         }
+        // LAMINA_BATCH_NANSCAN=1 (diagnostics only, default off; docs/FLASH_BATCH.md "Finding a non-finite batch row"):
+        // every pool call checks its FFN input rows and its CPU experts' rows for a non-finite value
+        // (core/nan_scan.hpp), and a window whose logits or rows are non-finite prints one line: its layout, cut,
+        // positions, the bad logit rows and the first non-finite pool row (layer, group, row, slot, and which side made
+        // it).  Unset: nothing is read or printed.
+        const bool batch_nanscan = [] {
+            const char* v = std::getenv("LAMINA_BATCH_NANSCAN");
+            return v != nullptr && v[0] == '1' && v[1] == '\0';
+        }();
+        if (batch_nanscan) {
+            drive.d.nanscan = true;
+            std::fprintf(stderr, "lamina batch: non-finite scan on (LAMINA_BATCH_NANSCAN=1): FFN input and CPU expert "
+                                 "rows checked in every pool call\n");
+        }
         drive.d.plan = ver.plan_sink(); drive.d.host_res = ver.residency();
         drive.d.pcie_num = std::clamp((int) (o.pcie_frac * 256.0 + 0.5), 0, 256);
         ver.set_pcie_share(drive.d.pcie_num > 0);
@@ -4086,6 +4102,8 @@ int lamina::program::run(int argc, char** argv) {
                 phase0 = pool.phase_ns();
                 std::memcpy(nt0, drive.d.stat_nt, sizeof nt0);
             }
+            const int64_t nan_calls0 = drive.calls;   // LAMINA_BATCH_NANSCAN: this window's first pool call
+            if (batch_nanscan) { drive.d.nan_kind = 0; drive.nan_call = -1; }
             const bool ok = ver.run_slot_rows(rows, n, tokens, positions, &drive_pool_multi, &drive, out, e);
             if (ok) {
                 const auto stage_t1 = std::chrono::steady_clock::now();
@@ -4126,10 +4144,38 @@ int lamina::program::run(int argc, char** argv) {
             ++batch_round;
             if (!drive.join_adapt()) { e = "batch adaptive refill failed"; return false; }
             if (!ok || drive.d.failed) { if (drive.d.failed && drive.d.fail) e = drive.d.fail; return false; }
-            for (const int row : ver.nonfinite_rows(n)) {
+            const std::vector<int> bad_rows = ver.nonfinite_rows(n);
+            for (const int row : bad_rows) {
                 const int slot = rows[row];
                 if (std::find(nonfinite_slots.begin(), nonfinite_slots.end(), slot) == nonfinite_slots.end())
                     nonfinite_slots.push_back(slot);
+            }
+            if (batch_nanscan && (!bad_rows.empty() || drive.d.nan_kind != 0)) {
+                // the window (rows, cut, positions), its non-finite logit rows, and the first non-finite pool row:
+                // ring k of a window of G groups is layer k / G, group k % G, whose rows start at 0 or the cut
+                const int G = ver.last_batch_groups(), cut = ver.last_batch_cut();
+                std::string line = "lamina batch nanscan: window " + std::to_string(batch_round - 1) + " rows [";
+                for (int t = 0; t < n; ++t) line += (t ? "," : "") + std::to_string(rows[t]);
+                line += "] positions [";
+                for (int t = 0; t < n; ++t) line += (t ? "," : "") + std::to_string(positions[t]);
+                line += "] groups " + std::to_string(G) + " cut " + std::to_string(cut) + "; non-finite logit rows [";
+                for (size_t i = 0; i < bad_rows.size(); ++i) line += (i ? "," : "") + std::to_string(bad_rows[i]);
+                line += "]; ";
+                if (drive.d.nan_kind == 0) {
+                    line += "no non-finite FFN input or CPU expert row in the pool (look after it: the GPU tier's rows, "
+                            "the main GPU's experts and combine, the head)";
+                } else {
+                    const int64_t ring = drive.nan_call - nan_calls0;
+                    const int grp = G == 2 ? (int) (ring % 2) : 0;
+                    const int row = (grp == 1 ? cut : 0) + drive.d.nan_token;
+                    line += "first non-finite pool row: layer " + std::to_string(drive.d.nan_layer) + " group " +
+                            std::to_string(grp) + " row " + std::to_string(row);
+                    if (row >= 0 && row < n)
+                        line += " (slot " + std::to_string(rows[row]) + ", position " + std::to_string(positions[row]) + ")";
+                    line += drive.d.nan_kind == 1 ? ": its FFN input, as the GPU's mixer and router made it"
+                                                  : ": CPU expert " + std::to_string(drive.d.nan_expert) + "'s output";
+                }
+                std::fprintf(stderr, "%s\n", line.c_str());
             }
             if (!nonfinite_slots.empty()) { e = "non-finite batch logits; refusing to continue poisoned state"; return false; }
             return true;
