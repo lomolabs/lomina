@@ -480,6 +480,7 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
     std::string tail;   // the last characters written (the newlines before a call)
     bool answered = false, close_retried = false, leaving = false, timed_out = false;
     NonfiniteRetryState nf(nonfinite_retry);
+    NonfiniteResume resume(nonfinite_resume);   // LAMINA_BATCH_NAN_RECOVER: a pass run again after its slot's fault
     json timings = nullptr;
     int recovery_count = 0, marker_names = 0;
     std::string reasoning_text;
@@ -600,12 +601,17 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
             if (truthy(jget(last, "expert_tiers"))) h["expert_tiers"] = last["expert_tiers"];
             h["nonfinite_failures"] = nf.failures;
             h["nonfinite_retries"] = nf.retries;
+            if (resume.enabled) h["nonfinite_resumes"] = resume.resumes;   // (LAMINA_BATCH_NAN_RECOVER only)
             history.push_back(h);
             while (history.size() > 500) history.pop_front();
             json& t = totals;
             t["requests"] = jint(t["requests"]) + 1;
             t["nonfinite_failures"] = jint(jget(t, "nonfinite_failures")) + nf.failures;
             t["nonfinite_retries"] = jint(jget(t, "nonfinite_retries")) + nf.retries;
+            if (resume.enabled) {
+                t["nonfinite_resumes"] = jint(jget(t, "nonfinite_resumes")) + resume.resumes;
+                t["nonfinite_resumes_verified"] = jint(jget(t, "nonfinite_resumes_verified")) + resume.verified;
+            }
             t["prompt_tokens"] = jint(t["prompt_tokens"]) + seen;
             t["reused"] = jint(t["reused"]) + jint(jget(last, "reused"));
             t["output_tokens"] = jint(t["output_tokens"]) + n;
@@ -631,6 +637,7 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
             if (!timings.is_object()) timings = json::object();
             timings["nonfinite_failures"] = nf.failures;
             timings["nonfinite_retries"] = nf.retries;
+            if (resume.enabled) timings["nonfinite_resumes"] = resume.resumes;
             last_timings = timings;
             last_timings["at"] = (int64_t) now_s();
             last_request_at = now_s();
@@ -732,11 +739,16 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
             const size_t segments_before = segments.size();
             std::optional<std::vector<int32_t>> recover_prompt;
             std::optional<int32_t> named_marker;
-            std::vector<int32_t> seg;
+            // (a pass run again after its slot's non-finite end, LAMINA_BATCH_NAN_RECOVER: its tokens so far, which
+            // the run again produces first and does not deliver again; empty otherwise)
+            std::vector<int32_t> seg = resume.pending() ? resume.expect : std::vector<int32_t>{};
+            const int64_t pass_from = n - (int64_t) seg.size();   // the reply's tokens before this pass
             bool wrap = false, nonfinite = false, nonfinite_fatal = false, opens = false;
+            bool pass_ended = false;      // the reply's own handling ended this pass (a stop, a budget, a client gone)
+            bool resume_differs = false;  // the pass run again produced a token other than the delivered one
             std::exception_ptr nonfinite_error;
             double last_out = mono_s();
-            auto on_token = [&](int32_t t) -> bool {
+            auto take_token = [&](int32_t t) -> bool {
                 ++n;
                 if (!first_engine_token_s) {
                     first_engine_token_s = py_round(mono_s() - waiting, 3);
@@ -834,6 +846,16 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
                 }
                 return true;
             };
+            auto on_token = [&](int32_t t) -> bool {
+                if (resume.pending()) {   // the pass run again, through the tokens it delivered before its fault
+                    if (resume.take(t)) return true;
+                    resume_differs = true;
+                    return false;
+                }
+                const bool go = take_token(t);
+                if (!go) pass_ended = true;
+                return go;
+            };
             auto on_beat = [&]() -> bool {
                 last_print = progress_line(last_print, st);
                 last_out = mono_s();
@@ -871,7 +893,7 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
                 }
             };
             try {
-                engine->generate(prompt, max_new - n, sampling, cancel, emb, on_token, on_beat);
+                engine->generate(prompt, max_new - pass_from, sampling, cancel, emb, on_token, on_beat);
             } catch (const EngineNonFinite& error) {
                 nonfinite = true;
                 nonfinite_fatal = error.engine_fatal;
@@ -895,6 +917,44 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
             }
             after_pass();
             if (leaving) break;
+            if (!cancel.is_set() && (resume_differs || resume.pending())) {
+                // LAMINA_BATCH_NAN_RECOVER: the pass run again did not give back what the client already read
+                finish = "error";
+                const std::string what = resume_differs ? "produced a token other than the one it had delivered"
+                                         : nonfinite      ? "became non-finite again"
+                                                          : "ended before it reproduced the delivered tokens";
+                say("[lamina] the reply run again after its batch slot's non-finite end " + what +
+                    " (LAMINA_BATCH_NAN_RECOVER): the request ends with an error");
+                throw EngineNonFinite("the model's output became non-finite (NaN) after the reply had started, and the "
+                                      "reply run again " + what + " - send the request again");
+            }
+            if (nonfinite && !cancel.is_set() && !nonfinite_fatal && n > 0 && resume.enabled) {
+                // LAMINA_BATCH_NAN_RECOVER: the engine ended this request's slot alone (the other slots went on) after
+                // it delivered tokens.  The pass runs again from its prompt when it comes out the same (greedy or
+                // seeded) and its tokens so far were all its own (no stop, budget or marker ended it); those come back
+                // first, are checked one for one and are not delivered again.
+                const double temperature =
+                    jget(sampling, "temperature").is_number() ? sampling["temperature"].get<double>() : 0.0;
+                const json& sd = jget(sampling, "seed");
+                const int64_t seed = is_int(sd) ? sd.get<int64_t>() : 0;
+                const bool whole = !pass_ended && n - pass_from == (int64_t) seg.size();
+                const int64_t delivered = (int64_t) seg.size();
+                if (whole && resume.begin(seg, NonfiniteResume::deterministic(temperature, seed))) {
+                    segments.resize(segments_before);   // the run again's DONE, not this one's, holds the pass
+                    say("[lamina] the engine ended this request's batch slot alone after non-finite logits; running the "
+                        "pass again from its prompt, its " + std::to_string(delivered) +
+                        " delivered tokens checked and not sent again (LAMINA_BATCH_NAN_RECOVER)");
+                    continue;
+                }
+                finish = "error";
+                const std::string why = resume.resumes >= NonfiniteResume::kMax ? "it already ran again once"
+                                        : !whole ? "the pass had ended on its own"
+                                                 : "its sampling is neither greedy nor seeded, so it cannot come out the same";
+                say("[lamina] non-finite logits after the reply started; not running it again: " + why +
+                    " (LAMINA_BATCH_NAN_RECOVER)");
+                throw EngineNonFinite("the model's output became non-finite (NaN) after the reply had started and it "
+                                      "cannot be run again (" + why + ") - send the request again");
+            }
             if (nonfinite && !cancel.is_set()) {
                 if (nonfinite_fatal || n > 0 || !nf.enabled) {
                     finish = "error";

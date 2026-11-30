@@ -12,6 +12,7 @@
 #include "log.hpp"
 #include "mcp.hpp"
 #include "net.hpp"
+#include "nonfinite_retry.hpp"
 #include "process.hpp"
 #include "prometheus.hpp"
 #include "replicas.hpp"
@@ -498,6 +499,15 @@ int run(int argc, char** argv) {
     Service svc(engine, *tok, tpl, default_model_name(cfg, tok->architecture), vision, sampling_defaults, fit);
     svc.offline = a.offline;
     svc.nonfinite_retry = nonfinite_retry;
+    {   // LAMINA_BATCH_NAN_RECOVER=1, in this process's environment or the config's "env" (the engine's own switch)
+        const json& env = jget(cfg, "env");
+        const json& v = env.is_object() ? jget(env, "LAMINA_BATCH_NAN_RECOVER") : env;
+        svc.nonfinite_resume = nan_recover_switch(std::getenv("LAMINA_BATCH_NAN_RECOVER")) ||
+                               (v.is_string() && v.get<std::string>() == "1") || (v.is_number_integer() && v.get<int64_t>() == 1);
+        if (svc.nonfinite_resume)
+            say("[lamina] LAMINA_BATCH_NAN_RECOVER=1: a request whose batch slot ends alone with non-finite logits runs "
+                "again from its prompt when its sampling is greedy or seeded, its delivered tokens checked, not sent again");
+    }
     if (!max_queue.is_null()) svc.max_queue = max_queue.get<int64_t>();
     if (!queue_timeout.is_null()) svc.queue_timeout_s = queue_timeout.get<double>();
     try {

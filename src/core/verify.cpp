@@ -111,6 +111,7 @@ Verifier::~Verifier() {
         if (h_seq2_) cudaFreeHost(h_seq2_);
     }
     for (const auto& e : slot_exec_) if (e.second.exec) cudaGraphExecDestroy(e.second.exec);
+    for (float* p : ple_hist_save_) if (p) cudaFree(p);
     if (batch_tail_) cudaFree(batch_tail_);
     if (arena_) cudaFree(arena_);
     if (xk_dev_) cudaFree(xk_dev_);
@@ -1982,6 +1983,66 @@ bool Verifier::commit_slot_prefixes(const int* keep, std::string& err) {
     }
     mrope_table_set(saved_mrope);
     last_batch_ = false;
+    return true;
+}
+
+bool Verifier::set_batch_recover(std::string& err) {
+    if (slots_.empty()) { err = "verify: LAMINA_BATCH_NAN_RECOVER needs the batch slots (init_slots) first"; return false; }
+    if (!ple_hist_save_.empty()) return true;
+    const size_t HS = (size_t) lamina::kernels::NG_HIST * (size_t) lamina::kernels::NG_HC_DIM;
+    ple_hist_save_.assign(slots_.size(), nullptr);
+    for (size_t b = 0; b < slots_.size(); ++b) {
+        if (!slots_[b]->ple.ready()) continue;
+        if (cudaMalloc((void**) &ple_hist_save_[b], HS * sizeof(float)) != cudaSuccess) {
+            (void) cudaGetLastError();
+            err = "verify: LAMINA_BATCH_NAN_RECOVER's PLE history copies do not fit";
+            return false;
+        }
+    }
+    return true;
+}
+
+bool Verifier::save_batch_state(const int* rows, int T, std::string& err) {
+    const size_t HS = (size_t) lamina::kernels::NG_HIST * (size_t) lamina::kernels::NG_HC_DIM;
+    for (int t = 0; t < T; ++t) {
+        if (t > 0 && rows[t] == rows[t - 1]) continue;
+        const int slot = rows[t];
+        if (slot < 0 || slot >= (int) ple_hist_save_.size() || ple_hist_save_[(size_t) slot] == nullptr) continue;
+        if (cudaMemcpyAsync(ple_hist_save_[(size_t) slot], slots_[(size_t) slot]->ple.hist, HS * sizeof(float),
+                            cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) {
+            err = "verify: the window's PLE histories could not be saved";
+            return false;
+        }
+    }
+    return true;
+}
+
+bool Verifier::restore_batch_state(std::string& err) {
+    using namespace lamina::kernels;
+    const ModelGeometry& g = *g_;
+    const QsaShapes s = qsa_shapes(g);
+    const int64_t TS = (s.idx_block - 1) * g.idx_key_dim;
+    const size_t HS = (size_t) NG_HIST * (size_t) NG_HC_DIM;
+    for (int t = 0; t < last_t_; ++t) {
+        if (t > 0 && batch_rows_[t] == batch_rows_[t - 1]) continue;
+        const int slot = batch_rows_[t];
+        SessionState& sx = *slots_[(size_t) slot];
+        if (slot < (int) ple_hist_save_.size() && ple_hist_save_[(size_t) slot] != nullptr &&
+            cudaMemcpyAsync(sx.ple.hist, ple_hist_save_[(size_t) slot], HS * sizeof(float), cudaMemcpyDeviceToDevice,
+                            cs_) != cudaSuccess) {
+            err = "verify: the window's PLE histories could not be restored";
+            return false;
+        }
+        // the indexer tail each QSA layer's append snapshotted before writing (the commit restores from it too)
+        for (int64_t qi = 0; qi < g.n_qsa_layers(); ++qi)
+            copy_from_mapped(sx.qsa_states[(size_t) qi].idx_tail,
+                             batch_tail_ + ((size_t) slot * g.n_qsa_layers() + qi) * TS, TS, cs_);
+    }
+    if (cudaStreamSynchronize(cs_) != cudaSuccess) {
+        err = "verify: the window's slots could not be restored";
+        return false;
+    }
+    last_batch_ = false;   // nothing of this window may be committed
     return true;
 }
 

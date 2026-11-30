@@ -110,6 +110,13 @@ struct FlashBatchOps {
     std::function<bool(const int*, std::string&)> commit;
     /// Slots whose own completed window rows were non-finite; an ordinary engine error leaves this empty.
     std::function<std::vector<int>()> nonfinite_slots;
+    /// Optional (LAMINA_BATCH_NAN_RECOVER=1; docs/FLASH_BATCH.md "Recovering from a non-finite batch window"): asked
+    /// once after a failed decode.  True: the window committed nothing, its non-finite slots (`nonfinite_slots`) are
+    /// the only poisoned ones, and every other slot's state is as before the window (the adapter replayed and
+    /// restored it).  The scheduler then ends only those slots (finish "nonfinite", not engine_fatal) and runs the
+    /// window again without them; a failure of that window, or of a window where every one of two or more slots was
+    /// non-finite, fails closed as before.  Unset or false: fail closed, as before.
+    std::function<bool()> nonfinite_recoverable;
     /// draft(slot, first_row, rows, old_pos, accepted_row, picks, max_drafts, proposals, n_proposals, error):
     /// at most max_drafts kept proposals in chain order; proposals holds FlashSlot::kMaxDrafts entries.
     std::function<bool(int, int, int, int64_t, int, const int32_t*, int, int32_t*, int&, std::string&)> draft;
@@ -259,6 +266,32 @@ class FlashBatchServe {
         }
         if (!terminal) serve_print("ERR %s engine_fatal=1\n", error.c_str());
     }
+    bool isolating_ = false;   // LAMINA_BATCH_NAN_RECOVER: the window again without the isolated slots (no second time)
+    // The slots of the failed window that `nonfinite_slots` names end alone ("nonfinite", not engine_fatal: the
+    // server's other requests go on); then the window runs again for the rest, which the adapter left as before it.
+    // Nothing to isolate, or every slot of a window of two or more: fail closed (a fault common to the window).
+    bool isolate(const int* count, std::string& err) {
+        const std::vector<int> bad = ops_.nonfinite_slots ? ops_.nonfinite_slots() : std::vector<int>{};
+        int in_window = 0, bad_in = 0;
+        for (int b = 0; b < (int) slots_.size(); ++b)
+            if (count[b]) {
+                ++in_window;
+                bad_in += std::find(bad.begin(), bad.end(), b) != bad.end() ? 1 : 0;
+            }
+        if (bad_in == 0 || (in_window >= 2 && bad_in == in_window)) return false;
+        const std::string why = err;
+        for (int b = 0; b < (int) slots_.size(); ++b)
+            if (count[b] && slots_[(size_t) b].active && std::find(bad.begin(), bad.end(), b) != bad.end()) {
+                finish(b, "nonfinite", why, false);
+                std::fprintf(stderr, "lamina batch: slot %d ended alone after non-finite logits its replays did not "
+                                     "clear; the other slots go on\n", b);
+            }
+        err.clear();
+        isolating_ = true;
+        const bool ok = step(err);
+        isolating_ = false;
+        return ok;
+    }
     bool step(std::string& err) {
         int rows[8], first[4]{}, count[4]{}, keep[4]{};
         int32_t tokens[8], picks[8]; int64_t positions[8]; int n = 0;
@@ -285,7 +318,11 @@ class FlashBatchServe {
             count[b] = n - first[b];
         }
         if (!n) return true;
-        if (!ops_.decode(rows, n, tokens, positions, slots_, picks, err)) return false;
+        if (!ops_.decode(rows, n, tokens, positions, slots_, picks, err)) {
+            // LAMINA_BATCH_NAN_RECOVER: only the non-finite slots end; the window runs again without them, once
+            if (!isolating_ && ops_.nonfinite_recoverable && ops_.nonfinite_recoverable()) return isolate(count, err);
+            return false;
+        }
         for (int b = 0; b < (int) slots_.size(); ++b) if (count[b]) {
             // The exact target's own pick after each kept row decides the next draft: a draft stays only while it
             // equals that pick, so the committed tokens are the ones target-only decoding produces.

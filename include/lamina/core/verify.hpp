@@ -98,6 +98,17 @@ public:
     /// each slot from a pinned block of its own and waits once for all slots instead of once per slot: the same kernels
     /// on the same stream in the same order.  Call after init_slots.  Unset: the per-slot waits, as before.
     bool set_batch_cycle(std::string& err);
+    /// LAMINA_BATCH_NAN_RECOVER=1 (opt-in; docs/FLASH_BATCH.md "Recovering from a non-finite batch window"): a batch
+    /// window writes two pieces of its slots' state in place before its commit - each slot's PLE history (the PLE
+    /// block advances it token by token) and each QSA layer's indexer tail (the append) - so a window that is to run
+    /// again first needs both back.  set_batch_recover takes a device copy of one PLE history per slot (after
+    /// init_slots); save_batch_state copies the window's slots' histories there, on the window's stream before its
+    /// graph (call before run_slot_rows); restore_batch_state puts back the histories and, from the window's own
+    /// snapshot (`batch_tail_`, which the commit restores from too), the indexer tails of the last window's slots, and
+    /// waits.  Everything else a window writes is rewritten before it is read again (docs).  Unset: never called.
+    bool set_batch_recover(std::string& err);
+    bool save_batch_state(const int* rows, int T, std::string& err);
+    bool restore_batch_state(std::string& err);
     void set_slot_sampling(int slot, const lamina::kernels::SamplerParams& sp,
                            const int32_t* history = nullptr, int history_len = 0);
 
@@ -236,6 +247,7 @@ private:
     uint64_t slot_tick_ = 0;   // least-recently-used order of the cached slot layouts
     GraphLog* graph_log_ = nullptr;   // LAMINA_BATCH_STATS (set_batch_stats)
     bool batch_cycle_ = false;        // LAMINA_BATCH_CYCLE (set_batch_cycle)
+    std::vector<float*> ple_hist_save_;   // LAMINA_BATCH_NAN_RECOVER (set_batch_recover): per slot, its PLE history
     int32_t* h_commit_cycle_ = nullptr;   // ... per slot: [n_keep, last row, pos_0 .. pos_{max_t-1}], pinned
     int last_groups_ = 1, last_cut_ = 0;
     std::vector<lamina::kernels::SamplerParams> slot_sampling_;

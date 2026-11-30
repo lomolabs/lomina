@@ -146,5 +146,101 @@ class PublicRetry(OutputDirectory):
         self.assertEqual(metrics["totals"]["nonfinite_retries"], 0)
 
 
+PARTIAL = "[[LAMINA_MOCK_NONFINITE_AFTER_ONE]]"   # one token ("PUBLIC"), then the slot ends alone ("nonfinite", not fatal)
+ANSWER = "PUBLIC partial answer"                  # the same reply run again from its prompt
+RECOVER = {"env": {"LAMINA_BATCH_NAN_RECOVER": "1"}}
+
+
+def stream_text(events):
+    """The streamed reply's text pieces in order (content and reasoning), without ids or times."""
+    out = []
+    for ev in events:
+        data = ev.get("data")
+        if not isinstance(data, dict):
+            continue
+        for choice in data.get("choices") or []:
+            delta = choice.get("delta") or {}
+            for key in ("reasoning_content", "content"):
+                if delta.get(key):
+                    out.append((key, delta[key]))
+    return out
+
+
+@unittest.skipUnless(os.environ.get("LAMINA_TEST_GGUF") and server_exe().is_file(), "built server/tokenizer required")
+class PublicResume(OutputDirectory):
+    """LAMINA_BATCH_NAN_RECOVER=1: a slot that ended alone after it delivered tokens runs its pass again; the
+    delivered tokens come back first, are checked and are not sent again (docs/FLASH_BATCH.md)."""
+
+    def server(self, *scripts, **config):
+        args = [a for s in scripts for a in ("--script", s)]
+        if config:
+            args += ["--config", config_file(**config)]
+        port, proc, log = mock_server(self, *args)
+        wait_ready(port, proc, "lamina-server", log)   # (before the next config_file overwrites the file)
+        return port
+
+    def metrics(self, port):
+        status, ctype, raw = call(port, "GET", "/metrics", None, {})
+        self.assertEqual(status, 200, raw)
+        return parse_body(ctype, raw)
+
+    def test_resumed_reply_equals_the_clean_one(self):
+        clean = self.server(ANSWER)
+        resumed = self.server(PARTIAL, ANSWER, PARTIAL, ANSWER, nonfinite_retry=False, **RECOVER)   # (one pair each)
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                body = chat(temperature=0, stream=stream)
+                bodies = []
+                for port in (clean, resumed):
+                    status, ctype, raw = call(port, "POST", "/v1/chat/completions", body, {})
+                    self.assertEqual(status, 200, raw)
+                    self.assertNotIn(b"non-finite", raw)
+                    bodies.append(parse_body(ctype, raw))
+                if stream:
+                    self.assertEqual(stream_text(bodies[0]), stream_text(bodies[1]))
+                    self.assertTrue(stream_text(bodies[1]))
+                else:
+                    self.assertEqual(bodies[0]["choices"][0]["message"], bodies[1]["choices"][0]["message"])
+                    self.assertEqual(bodies[0]["usage"]["completion_tokens"], bodies[1]["usage"]["completion_tokens"])
+        totals = self.metrics(resumed)["totals"]
+        self.assertEqual(totals["nonfinite_failures"], 2)
+        self.assertEqual(totals["nonfinite_resumes"], 2)
+        self.assertEqual(totals["nonfinite_resumes_verified"], 2)
+        self.assertEqual(totals["nonfinite_retries"], 0)
+
+    def test_a_different_token_ends_the_request_with_an_error(self):
+        port = self.server(PARTIAL, "Different words", **RECOVER)
+        status, _, raw = call(port, "POST", "/v1/chat/completions", chat(temperature=0), {})
+        self.assertEqual(status, 503, raw)
+        self.assertIn(b"other than the one it had delivered", raw)
+        request = self.metrics(port)["requests"][0]
+        self.assertEqual(request["finish"], "error")
+        self.assertEqual(request["nonfinite_resumes"], 1)
+
+    def test_unseeded_sampling_is_not_run_again_and_a_seed_is(self):
+        port = self.server(PARTIAL, PARTIAL, ANSWER, **RECOVER)
+        status, _, raw = call(port, "POST", "/v1/chat/completions", chat(temperature=0.7), {})
+        self.assertEqual(status, 503, raw)
+        self.assertIn(b"neither greedy nor seeded", raw)
+        status, _, raw = call(port, "POST", "/v1/chat/completions", chat(temperature=0.7, seed=7), {})
+        self.assertEqual(status, 200, raw)
+        metrics = self.metrics(port)
+        self.assertEqual(sorted(r["nonfinite_resumes"] for r in metrics["requests"]), [0, 1])
+        self.assertEqual(metrics["totals"]["nonfinite_resumes_verified"], 1)
+
+    def test_a_second_fault_in_the_request_ends_it(self):
+        port = self.server(PARTIAL, PARTIAL, ANSWER, **RECOVER)
+        status, _, raw = call(port, "POST", "/v1/chat/completions", chat(temperature=0), {})
+        self.assertEqual(status, 503, raw)
+        self.assertIn(b"cannot be run again (it already ran again once)", raw)
+
+    def test_without_the_switch_the_partial_fault_stays_an_error(self):
+        port = self.server(PARTIAL, ANSWER, nonfinite_retry=True)
+        status, _, raw = call(port, "POST", "/v1/chat/completions", chat(temperature=0), {})
+        self.assertEqual(status, 503, raw)
+        self.assertIn(b"non-finite batch logits", raw)
+        self.assertNotIn("nonfinite_resumes", self.metrics(port)["requests"][0])
+
+
 if __name__ == "__main__":
     unittest.main()
