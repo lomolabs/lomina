@@ -5,6 +5,9 @@
 //   engine_queue_fifo_test          LAMINA_QUEUE_FIFO=1: every scenario's admission order is asserted
 //   engine_queue_fifo_test --off    the switch unset: the same scenarios must finish (no order is asserted)
 //
+// S1 waiters arrive while an admission holds the control lines (the probe's miss); S2 slots full; S3 the front waiter's
+// deadline and a cancel; S4 a solo leg promoted; S5 a deadline and a cancel at the control lines; S6 the engine ends.
+//
 // The scripted engine records the order of the BGEN / GEN lines it receives (the true admission order) and, for each
 // request, the tag its prompt starts with. Holders keep their slot until the test ends them (BDONE); waiters end at
 // once after their admission. The server's "[lamina] admit:" lines are read back from stdout and checked too.
@@ -276,7 +279,7 @@ bool front_leaves(lamina::LaminaEngine& engine, bool fifo) {
     wait_admitted(from + 1);
     start(engine, holder1, 301, 1);
     wait_admitted(from + 2);
-    w[0].cancel.queue_deadline = lamina::mono() + 0.4;
+    w[0].cancel.queue_deadline = lamina::mono() + 1.5;
     for (int j = 0; j < 4; ++j) {
         start(engine, w[j], 3000 + j, 1);
         wait_until([&] { return engine.admission().second == j + 1; }, "a waiter for a slot");
@@ -315,6 +318,73 @@ bool solo_promotion(lamina::LaminaEngine& engine, bool fifo) {
     const std::vector<int> got = admitted_since(from), want = {400, 400, 401};
     std::printf("PUBLIC S4 solo promotion: admission %s\n", show(got).c_str());
     return !fifo || got == want;
+}
+
+// S5: requests that leave while they still wait for the control lines (a queue deadline, a cancel) give their places
+// up there too: the ones that arrived after them are not held behind them.
+bool leave_at_control_lines(lamina::LaminaEngine& engine, bool fifo) {
+    const size_t from = admitted_since(0).size();
+    Request holder0, holder1, w[4];
+    start(engine, holder0, 500, 1);
+    wait_admitted(from + 1);
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        gate_open[501] = false;
+    }
+    start(engine, holder1, 501, 1);
+    wait_admitted(from + 2);   // it holds the control lines
+    w[1].cancel.queue_deadline = lamina::mono() + 1.5;
+    for (int j = 0; j < 4; ++j) {
+        start(engine, w[j], 5000 + j, 1);
+        wait_until([&] { return engine.admission().first == j + 1; }, "a waiter at the control lines");
+    }
+    w[2].cancel.set();
+    w[1].t.join();
+    w[2].t.join();
+    assert(w[1].outcome == "expired");
+    assert(w[2].outcome == "cancel");
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        gate_open[501] = true;
+    }
+    cv.notify_all();
+    wait_until([&] { return engine.admission().second == 2; }, "two waiters for a slot");
+    end_slot(500);
+    wait_admitted(from + 4);
+    end_slot(501);
+    for (Request* r : {&holder0, &holder1, &w[0], &w[3]}) {
+        r->t.join();
+        assert(r->outcome == "ok");
+    }
+    const std::vector<int> got = admitted_since(from + 2), want = {5000, 5003};
+    std::printf("PUBLIC S5 leave at the control lines (deadline, cancel): admission %s\n", show(got).c_str());
+    return !fifo || got == want;
+}
+
+// S6 (last: the engine is gone after it): the engine ends while requests decode and wait for a slot; every request
+// ends with an error within seconds and none is left waiting.
+bool engine_ends(lamina::LaminaEngine& engine) {
+    Request holder0, holder1, w[3];
+    const size_t from = admitted_since(0).size();
+    start(engine, holder0, 600, 1);
+    wait_admitted(from + 1);
+    start(engine, holder1, 601, 1);
+    wait_admitted(from + 2);
+    for (int j = 0; j < 3; ++j) {
+        start(engine, w[j], 6000 + j, 1);
+        wait_until([&] { return engine.admission().second == j + 1; }, "a waiter for a slot");
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    lamina::program::serve_io().end_input();   // the engine's input ends: its loop returns, the engine has ended
+    bool all_failed = true;
+    for (Request* r : {&holder0, &holder1, &w[0], &w[1], &w[2]}) {
+        r->t.join();
+        all_failed = all_failed && r->outcome.rfind("error: ", 0) == 0;
+    }
+    const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    std::printf("PUBLIC S6 engine ended: 5 requests ended with an error in %.1f s (all errors: %d)\n", s, all_failed);
+    wait_until([&] { return engine.admission() == std::pair(0, 0); }, "nobody left waiting");
+    return all_failed && s < 10.0;
 }
 
 struct AdmitLine {
@@ -375,8 +445,10 @@ int main(int argc, char** argv) {
         ok = slots_full(engine, fifo) && ok;
         ok = front_leaves(engine, fifo) && ok;
         ok = solo_promotion(engine, fifo) && ok;
+        ok = leave_at_control_lines(engine, fifo) && ok;
         assert(engine.admission() == std::pair(0, 0));
         for (const auto& slot : engine.slots_view()) assert(slot["busy"] == false);
+        ok = engine_ends(engine) && ok;   // (both modes: nobody may hang)
         engine.close();
     }
     std::fflush(stdout);
@@ -421,7 +493,8 @@ int main(int argc, char** argv) {
         return 1;
     }
     std::puts(fifo ? "PASS engine_queue_fifo_test: LAMINA_QUEUE_FIFO=1 admits in arrival order (control lines busy, "
-                     "slots full, the front leaving, a solo leg promoted); one admit line per admission"
+                     "slots full, the front leaving, a solo leg promoted, leaving at the control lines); the engine's "
+                     "end ends every waiter; one admit line per admission"
                    : "PASS engine_queue_fifo_test --off: every scenario finished; one admit line per admission");
     return 0;
 }

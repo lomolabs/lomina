@@ -982,6 +982,9 @@ void LaminaEngine::generate_batched(const std::vector<int32_t>& ids, int64_t max
                         }
                         if (cancel.is_set()) return;
                         if (queue_fifo()) {   // not its turn yet, or no slot free: the control lines stay with the others
+                            // (#1012, as take_control's wait: the engine is gone and nobody starts it again)
+                            if (!alive() && !starting())
+                                throw EngineDied("the engine stopped while this request waited; it was not sent");
                             std::lock_guard<std::mutex> lk(slot_mu_);
                             if (!claimable()) continue;
                         }

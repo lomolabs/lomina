@@ -247,11 +247,12 @@ Why every token's arithmetic is unchanged:
   take the control lines claims the freed slot: the order is arbitrary (queue probe: 3 of 3 trials out of
   submission order on q6-dual).
 - With it, each request takes an arrival number as it reaches the engine (`generate_batched`), before it waits for the
-  control lines. That wait (`ctl_`, a timed mutex polled in 0.5 s slices by `take_control`) is not first come, first
-  served: requests that arrive while an admission reads its prompt win the lines in the order of their poll phase.
-  The first version (9f311ff4) numbered a request only after it held the lines, so that order became the queue's
-  (queue probe: 2 of 3 trials out of order, exactly the ones where three waiters arrived during a
-  holder's prompt read).
+  control lines. That wait (`ctl_`, a timed mutex polled in 0.5 s slices by `take_control`) has no order guarantee:
+  requests that arrive while an admission reads its prompt win the lines in whatever order the mutex wakes them (on
+  macOS libc++ the poll phase decides, engine_queue_fifo_test; the host's glibc order is not verified). The first
+  version (9f311ff4) numbered a request only after it held the lines, so that order became the queue's (queue probe:
+  2 of 3 trials out of order, exactly the ones where three waiters arrived during a holder's prompt
+  read).
 - From its arrival until it holds a slot or the solo path, a request is a contender (`SlotContenders`,
   `src/server/slot_queue.hpp`, under `slot_mu_`). Only the oldest contender may claim a free slot, and a claim is made
   only with the control lines held. A contender that may not claim yet, or finds no free slot, waits on `slot_cv_`
@@ -260,7 +261,9 @@ Why every token's arithmetic is unchanged:
 - A request goes solo (engine idle) only if no other request contends. A request that needs a slot again later (a
   solo leg stopped because another arrived, a slot the engine refused, #1994) contends with the number it came with,
   so it stays ahead of every later arrival and a decoding stream never waits behind a newcomer's prompt read. A
-  request that leaves at any point (cancel, queue deadline, engine error) gives its place up in a destructor.
+  request that leaves at any point (cancel, queue deadline, engine error, also while it waits for the control lines)
+  gives its place up in a destructor. A waiter that skips the control lines still checks once a second that the
+  engine is alive (#1012), as `take_control`'s wait does.
 - It takes precedence over `LAMINA_ADMIT_SHORT_FIRST`: with both, slots go in arrival order (a shorter request may
   still take the control lines first, finds it may not claim, and gives them back). A read that gave way (`BYIELD`,
   not on Flash-Next: `batch_prompt_yield=0`) keeps its slot and is not a contender.
@@ -277,9 +280,10 @@ Why every token's arithmetic is unchanged:
   client joins the line to its request. The bookkeeping behind it runs with the switch off too, and changes nothing.
 - Tests (CPU): `engine_queue_fifo_test` drives the real engine code against a scripted batch engine: waiters that
   arrive while an admission holds the control lines (the phase at which the lines come free swept over 6 rounds),
-  slots full, the front waiter's deadline and a cancel, a solo leg promoted when another request arrives; it checks
-  the BGEN order and one admit line per admission. Against 9f311ff4 its first scenario is out of order in 5 or 6 of 6
-  rounds; with this version in none (13 runs, 3 of them under ThreadSanitizer). `engine_queue_fifo_test --off` runs the
-  scenarios with the switch unset (no order asserted). `slot_queue_test` covers the order itself.
+  slots full, the front waiter's deadline and a cancel, a solo leg promoted when another request arrives, a deadline
+  and a cancel at the control lines, and the engine ending while requests wait; it checks the BGEN order and one admit
+  line per admission. Against 9f311ff4 its first scenario is out of order in 5 or 6 of 6 rounds; with this version in
+  none (macOS, clang: 10 runs, and 3 under ThreadSanitizer without a race report). `engine_queue_fifo_test --off` runs
+  the scenarios with the switch unset (no order asserted). `slot_queue_test` covers the order itself.
 - GPU test: the queue probe, read from the admit lines (claim order of every request in a trial, holders
   included) rather than from first-token order.
