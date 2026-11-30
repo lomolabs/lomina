@@ -60,8 +60,14 @@ public:
 
     /// Loads `rt_dir` (from tools/mtp_rt.py) and allocates the layer's K/V and buffers for up to `max_t` rows.
     /// Call before the VRAM expert tier is sized: this takes ~0.9 GB.
+    /// `weights` (--batch, LAMINA_BATCH_MTP_SHARE=1): another drafter of the same folder and geometry whose dense
+    /// weights and experts this one reads instead of loading its own copy (~0.8 GB of VRAM), and, once `weights` is
+    /// bound first, its draft head and the head's 2-bit copy (~0.13 GB; this drafter keeps its own scratch).  They are
+    /// read-only once built; `weights` must outlive this drafter.
     bool load(const std::string& rt_dir, const ModelGeometry& g, SessionState& ss, int max_t, std::string& err,
-              int64_t window = 32768);
+              int64_t window = 32768, const MtpDrafter* weights = nullptr);
+    /// Whether the dense weights and experts are another drafter's (load's `weights`).
+    bool shares_weights() const { return borrowed_; }
     /// The prompt's length: the prompt's K/V skip the cells the attention window can never reach again.
     void set_prompt_len(int64_t n) { prompt_len_ = n; }
     /// The draft chain stops after `n` drafts (0: max_t - 1).
@@ -152,6 +158,9 @@ private:
     std::vector<Tensor> tensors_;
     uint8_t* dense_ = nullptr;
     uint8_t* experts_ = nullptr;
+    bool borrowed_ = false;                           // dense_ and experts_ are another drafter's (load)
+    const MtpDrafter* weights_src_ = nullptr;         // that drafter, whose bound draft head this one reads too
+    bool borrowed_head_ = false;                      // dhead_, dvocab_ and proxy_ are weights_src_'s
     uint64_t blob_ = 0;                               // bytes per expert
     lamina::kernels::NativeExpertLayout nat_;         // gu_type >= 0: GGUF blocks (experts.txt); else the Q2_0 blobs
     void* state_arena_ = nullptr;

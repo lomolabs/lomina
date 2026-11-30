@@ -62,14 +62,14 @@ MtpDrafter::~MtpDrafter() {
     if (side_) cudaStreamDestroy(side_);
     if (sh_fork_) cudaEventDestroy(sh_fork_);
     if (sh_join_) cudaEventDestroy(sh_join_);
-    if (dense_) cudaFree(dense_);
-    if (experts_) cudaFree(experts_);
+    if (dense_ && !borrowed_) cudaFree(dense_);
+    if (experts_ && !borrowed_) cudaFree(experts_);
     if (state_arena_) cudaFree(state_arena_);
     if (arena_) cudaFree(arena_);
     if (head_logits_) cudaFree(head_logits_);
-    if (dhead_) cudaFree(dhead_);
-    if (dvocab_) cudaFree(dvocab_);
-    if (proxy_) cudaFree(proxy_);
+    if (dhead_ && !borrowed_head_) cudaFree(dhead_);
+    if (dvocab_ && !borrowed_head_) cudaFree(dvocab_);
+    if (proxy_ && !borrowed_head_) cudaFree(proxy_);
     if (proxy_scratch_) cudaFree(proxy_scratch_);
     void* hosts[] = {h_tok_, h_step_, h_pos_, h_row_, h_out_, h_prob_};
     for (void* h : hosts) if (h) cudaFreeHost(h);
@@ -90,14 +90,28 @@ const void* MtpDrafter::q8(const char* name) const {
 }
 
 bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, SessionState& ss, int max_t, std::string& err,
-                      int64_t window) {
+                      int64_t window, const MtpDrafter* weights) {
     g_ = &g;
     ss_ = &ss;
     max_t_ = max_t;
     rt_dir_ = rt_dir;
     if (max_t < 1 || max_t > lamina::kernels::kVerifyMaxT) { err = "mtp: max_t out of range"; return false; }
+    // ---- another drafter's weights (a batch slot's drafter): the same folder and geometry, read-only once loaded
+    if (weights != nullptr) {
+        if (weights->dense_ == nullptr || weights->experts_ == nullptr || weights->rt_dir_ != rt_dir || weights->g_ != &g) {
+            err = "mtp: the shared draft weights are not this folder's";
+            return false;
+        }
+        tensors_ = weights->tensors_;
+        blob_ = weights->blob_;
+        nat_ = weights->nat_;
+        dense_ = weights->dense_;
+        experts_ = weights->experts_;
+        borrowed_ = true;
+        weights_src_ = weights;
+    }
     // ---- the index and the dense weights
-    {
+    if (weights == nullptr) {
         std::ifstream idx(rt_dir + "/dense.txt");
         if (!idx) { err = "mtp: cannot open " + rt_dir + "/dense.txt (run tools/mtp_rt.py)"; return false; }
         std::string line;
@@ -129,7 +143,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     }
     // ---- the 512 routed experts, one blob each: raw GGUF blocks [gate | up | down] in the formats experts.txt names
     //      (the ggml type ids of gate/up and down), or without it the Q2_0 blob layout of cpu/expert.hpp
-    {
+    if (weights == nullptr) {
         blob_ = lamina::kernels::cpu::BLOB;
         if (std::ifstream fmt(rt_dir + "/experts.txt"); fmt) {
             int gu = -1, dn = -1;
@@ -279,6 +293,25 @@ bool MtpDrafter::bind_head(const NativeHead* head, std::string& err) {
     if (head == nullptr || !head->loaded()) {
         err = "mtp: the draft layer needs the native head (--native)";
         return false;
+    }
+    // the drafter whose weights this one reads, bound first: its draft head and 2-bit copy (read-only once built),
+    // with this drafter's own scratch
+    if (dhead_ == nullptr && weights_src_ != nullptr && weights_src_->dhead_ != nullptr) {
+        dhead_ = weights_src_->dhead_;
+        dvocab_ = weights_src_->dvocab_;
+        n_dvocab_ = weights_src_->n_dvocab_;
+        proxy_ = weights_src_->proxy_;
+        borrowed_head_ = true;
+        if (proxy_ != nullptr) {
+            const size_t sb = lamina::kernels::draft_proxy_scratch_bytes(n_dvocab_);
+            if (cudaMalloc(&proxy_scratch_, sb) != cudaSuccess) {
+                err = "mtp: the draft head's scratch does not fit";
+                return false;
+            }
+            cudaMemset(proxy_scratch_, 0, sb);
+            vram_ += sb;
+        }
+        return true;
     }
     // the draft head's token subset, when tools/draft_vocab.py wrote one
     if (dhead_ == nullptr) {

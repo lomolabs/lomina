@@ -2302,9 +2302,15 @@ int lamina::program::run(int argc, char** argv) {
     }
     std::vector<std::unique_ptr<lamina::core::MtpDrafter>> batch_mtp_owned;
     std::vector<lamina::core::MtpDrafter*> batch_mtp{&mtp};
+    // LAMINA_BATCH_MTP_SHARE=1: the other slots' drafters read slot 0's draft weights (dense and experts, read-only
+    // once loaded) instead of a copy each: ~0.8 GB of VRAM per slot for the expert cache.  Each keeps its own K/V,
+    // buffers, head copy and graphs; slot 0's drafter (`mtp`) outlives them.
+    const char* share_env = std::getenv("LAMINA_BATCH_MTP_SHARE");
+    const bool share_mtp = share_env != nullptr && share_env[0] != '\0' && share_env[0] != '0';
     for (int b = 1; b < o.batch; ++b) {
         auto draft = std::make_unique<lamina::core::MtpDrafter>();
-        if (!o.mtp.empty() && !draft->load(o.mtp, g, *batch_sessions[(size_t) b], o.max_window(), err, o.mtp_window)) {
+        if (!o.mtp.empty() && !draft->load(o.mtp, g, *batch_sessions[(size_t) b], o.max_window(), err, o.mtp_window,
+                                           share_mtp ? &mtp : nullptr)) {
             std::fprintf(stderr, "lamina: cannot allocate slot %d MTP state: %s\n", b, err.c_str()); return 1;
         }
         draft->set_max_drafts(1);
@@ -3886,7 +3892,8 @@ int lamina::program::run(int argc, char** argv) {
                     "mtp_accounted_bytes=%llu mtp_logits_bytes=%llu mtp_row_staging_bytes=%llu rope_shared=1 mtp_weights_duplicated=%d\n",
                     (unsigned long long) session_arenas, (unsigned long long) vision_bytes,
                     (unsigned long long) history_bytes, (unsigned long long) mtp_accounted,
-                    (unsigned long long) draft_logits, (unsigned long long) draft_staging, o.mtp.empty() ? 0 : 1);
+                    (unsigned long long) draft_logits, (unsigned long long) draft_staging,
+                    o.mtp.empty() || (o.batch > 1 && batch_mtp[1]->shares_weights()) ? 0 : 1);
         return serving.run();
     }
 
