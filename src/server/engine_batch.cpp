@@ -601,6 +601,7 @@ void LaminaEngine::generate_batched(const std::vector<int32_t>& ids, int64_t max
     std::string phase = "none";   // solo -> (admit -> slot); "none" once the engine has finished with this request
     bool stop_sent = false, admit_wait = false, admit_said = false, cont = false;
     int yields = 0, solo_again = 0, refused = 0;
+    size_t solo0 = 0;   // where the current solo leg's tokens start in `out`
     double admit_since = 0;
     auto mark_sent = [&] {
         cancel.queue_deadline.reset();
@@ -620,18 +621,37 @@ void LaminaEngine::generate_batched(const std::vector<int32_t>& ids, int64_t max
     };
     auto cleanup = [&] {
         // a consumer that left early (or an error): the engine and this server stay in step
+        bool solo_drained = false;
         try {
             if ((phase == "solo" || phase == "admit") && (gen_ != born || (!alive() && !fatal_closed_.load()))) phase = "none";   // #1012: gone
             if ((phase == "solo" || phase == "admit") && ctl_erred_) phase = "none";   // #1059: no DONE follows an ERR
             if (phase == "solo") {
                 send("STOP");
                 drain_control("DONE", born);
+                solo_drained = true;
             } else if (phase == "admit") {
                 const std::string line = drain_control("BADM", born);
                 const std::vector<std::string> f = split_ws(line);
                 if (starts_with(line, "BADM ") && f.size() > 2 && f[2] == "1") phase = "slot";
             }
         } catch (const EngineDied&) {
+        }
+        // LAMINA_BATCH_TURN_REUSE: a solo leg this server stopped reading - at a stop token, the usual end of a chat
+        // turn - leaves its stream in the engine's slot 0 just as a leg that ends by itself does (the engine keeps it
+        // for stop, length and cancel).  Record it as the normal end below does, so that pick_slot gives slot 0 back to
+        // the conversation's next turn; before, slot 0 was left recorded empty and the next lone turn went to another
+        // slot and read the whole conversation again.  A hint only: the engine decides from what it holds.
+        if (solo_drained && embeddings.empty() && out.size() > solo0 && turn_reuse_on(info())) {
+            const std::string finish = jstr(tl_last, "finish");
+            if (finish == "stop" || finish == "length" || finish == "cancel") {
+                std::lock_guard<std::mutex> lk(slot_mu_);
+                if (!slot_busy_->empty() && !(*slot_busy_)[0]) {
+                    std::vector<int32_t> h = prompt;
+                    h.insert(h.end(), out.begin() + (ptrdiff_t) solo0, out.end() - 1);
+                    (*slot_held_)[0] = std::move(h);
+                    slot_used_[0] = wall();
+                }
+            }
         }
         bool bdone_in = false;
         if (phase == "slot" && slot && !out.empty() && kEosIds.count(out.back()) && gen_ == born) {
@@ -708,6 +728,7 @@ void LaminaEngine::generate_batched(const std::vector<int32_t>& ids, int64_t max
             if (alone && left > 1) {
                 // with turn reuse, what the engine's slot 0 holds after this leg (below); until then it is this leg's
                 const size_t out0 = out.size();
+                solo0 = out0;
                 if (turn_reuse) {
                     std::lock_guard<std::mutex> lk(slot_mu_);
                     if (!slot_busy_->empty()) (*slot_held_)[0].clear();
