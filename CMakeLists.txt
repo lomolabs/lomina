@@ -238,6 +238,15 @@ if(LAMINA_ENABLE_CUDA)
                                     src/prefill/prefill.cpp src/prefill/split.cpp)
   target_include_directories(lamina_prefill PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
   target_link_libraries(lamina_prefill PUBLIC lamina_engine CUDA::cublas CUDA::cudart)
+  if(LAMINA_BUILD_TESTS)
+    # the K/V far stage (LAMINA_KV_FAR_STAGE): one layer's chunk through the stage (load, the prompt path's append and
+    # attention on the stage view, store) equals the all-VRAM state's in place: attention bitwise, arrays bytewise; the
+    # ranged copy writes exactly its cells' rows (77: skipped without CUDA virtual memory and host-NUMA chunks)
+    add_executable(kv_far_stage_test tests/core/kv_far_stage_test.cpp)
+    target_link_libraries(kv_far_stage_test PRIVATE lamina_prefill lamina_warnings)
+    add_test(NAME kv_far_stage_test COMMAND kv_far_stage_test)
+    set_tests_properties(kv_far_stage_test PROPERTIES LABELS gpu SKIP_RETURN_CODE 77 TIMEOUT 300)
+  endif()
 
   # the engine as a library: the lamina binary's main (src/program/main.cpp) and lamina-server's engine thread, which
   # speaks the --serve protocol through in-process channels (serve_io.hpp)

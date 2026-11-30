@@ -41,3 +41,36 @@ Tests: `kv_tier_test` (tests/core, GPU, exit 77 = skipped): byte readback across
 - Start-up maps thousands of 2 MiB host handles (~ 10 GB): time the first 4 x 262K start; if slow, one host handle per array is the fallback.
 - Decode: only selected far cells cross PCIe (PCIe 3.0 x16 on the P920). Contexts <= N: no cost. Long contexts: the newest cells (sliding part of the selection) are far, so per-row reads up to ~ 2 MB per layer; probe `kv_tier_probe.cu` measures scattered 256-B row read bandwidth.
 - Reset: `qsa_state_zero` memsets the host tier over PCIe (~ 2.5 GB per slot) and the slot reset synchronizes the main stream, so a new request stalls the batch for ~ 0.2 s (estimate). Bounded zeroing (previous occupant's high-water mark plus the verify window) is a possible follow-up only if a test shows the stall matters; it needs its own exactness argument.
+
+## Far stage (`LAMINA_KV_FAR_STAGE=1`)
+
+Status: default off; on in the q6-quad profile. Off = byte-identical (no buffer, no copy, the same loan).
+
+### Why
+
+The prompt path's attention (`qsa_prefill_attn`, a block per query and KV head) reads each query's 2,051 selected cells straight from the pools. With the tiers on, every selected far cell crosses PCIe once per query that selects it (~ 1 KB per cell and layer, ~ 26 MB per token over the 12 layers when the selection is all far). One run (near 4K) paid ~ 80 ns per far cell read, the PCIe 3.0 x16 read limit: 87,473-token TTFT 172.4 s against 31.6 s all in VRAM.
+
+### What it does
+
+- Switch: `LAMINA_KV_FAR_STAGE=1`, only with `LAMINA_KV_NEAR_CELLS`. Refused (exit 2) without the tiers, with `--prompt-split`, or with a value other than 1.
+- The prompt path's buffers get one more chunk-long buffer, the stage: a VRAM copy of one QSA layer's K/V arrays in the state's layout (`qsa_kv_array_bytes`: 264 MiB at 262,144 INT8 cells). It is part of the prompt loan (the expert cache's last slots while a chunk runs), so it costs no decode VRAM. The batched path leaves it out of a chunk's loan when the chunk ends inside the near tier (`Prefill::set_kv_stage`); `bytes_needed` always counts it.
+- A chunk `[p0, p0 + T)` with `p0 + T > N`, for each tiered QSA layer, in stream order on the prompt stream:
+  1. load: cells `[0, p0)` of the layer, state to stage (`qsa_kv_stage_copy`: whole pages in one copy per array; the near part is VRAM to VRAM);
+  2. each sub-chunk: the append writes into the stage view (`qsa_kv_stage_view`: the state with its K/V arrays at the stage's, the same page table), and `qsa_prefill_attn` reads the stage view;
+  3. store, after the last sub-chunk: cells `[p0, p0 + T)`, stage to state, exactly those cells' rows (a partial page row by row per KV head).
+- The next layer's load overwrites the stage. Indexer, selection, decode and the drafter are unchanged. A chunk that ends inside the near tier runs in place as before.
+
+### Exactness argument
+
+1. Same kernels, same launches: the append and the attention get a `QsaState` whose K/V pointers are the stage's; the page table (the identity of a tiered state), steps, ids, grid and shared memory are the same.
+2. Same bytes: the attention of a query at position q reads only selected ids <= q (`block_topk_kernel`, qsa_select.cu: the identity below the width, complete blocks below `n_bid`, the tail's `n_kv - n_bid * 4` cells). At that point the stage holds, for every cell < p0, a byte copy of the state's row (loaded after the previous chunk's last write, nothing writes the state in between), and for every cell in `[p0, q]` the row the append wrote this sub-chunk or an earlier one. The prompt append is store-only (prefill/kernels.cu `kv_append_kernel`; `kv_append_q4_rows`), so its bytes do not depend on the destination. So every load the attention makes returns the byte it would read in place, and every output is bit-identical.
+3. Same state afterwards: the store writes exactly the chunk's rows back; cells below p0 and from p0 + T on are not written; the in-place path would have written the same bytes to the same rows.
+4. Stale stage bytes (the previous layer's, or expert data from the loan) sit only in rows past the current position: never selected.
+5. No lifetime issue: everything is on the prompt stream, `Prefill::run` synchronizes it before returning, and the loan is given back after that.
+
+Test: `kv_far_stage_test` (tests/core, GPU, exit 77 = skipped): INT8 at 262,144 cells (chunk `[131070, 135169)`, across the scale arrays' VRAM edge), K8V4, Q4 and FP16 at 65,536 (chunk `[2050, 6149)`, across the near edge); poisoned stage, sentinel past the chunk; attention bitwise equal to the all-VRAM state in place, every array bytewise equal after the store; the ranged copy writes exactly its cells' rows.
+
+### Cost (to measure)
+
+- Load per layer and chunk: `(p0 - N) x 1,056 B` host to device; store: the chunk's far cells, device to host; both bulk copies. 87,473 tokens: ~ 2 GB in all; 205,497: ~ 7.5 GB; ~ 0.2 s and ~ 0.6 s at 12.5 GB/s, against 141 s and 396 s of scattered reads at near 4K.
+- Loan: +264 MiB (~ 63 expert slots lent during a chunk that reaches past N, refilled after it).

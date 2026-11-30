@@ -36,6 +36,7 @@
 #include <functional>
 #include <limits>
 #include <memory>
+#include <type_traits>
 namespace lamina::core {
 namespace {
 const std::string EMBEDDING_NAME = "token_embd.weight";
@@ -330,6 +331,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     st.kv_int8 = kv == KvFormat::Int8;
     std::vector<uint8_t*> a;
     st.kv_elastic = -1;
+    st.kv_tiered = false;
     if (g_kv_elastic) {
         // the elastic K/V: each array at a chunk boundary of the state's own range, the first cells mapped
         // (then the indexer's pooled keys: a row per idx_block cells, and the spare's past the last)
@@ -360,6 +362,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
             if (p == nullptr) return 0;
             a.push_back(p);
         }
+        st.kv_tiered = true;
         a.push_back((uint8_t*) c.take<float>((uint64_t) ((max_cells / s.idx_block) + 2) * s.idx_dim));
     } else {
         for (const uint64_t b : kv_row_bytes(kv, (uint64_t) s.head_dim))
@@ -528,6 +531,67 @@ uint64_t qsa_kv_cell_bytes(const ModelGeometry& g, KvFormat kv) {
     uint64_t n = 0;
     for (const uint64_t b : kv_row_bytes(kv, (uint64_t) g.head_dim)) n += b;
     return n * (uint64_t) g.n_head_kv;
+}
+
+// ---- the K/V stage (LAMINA_KV_FAR_STAGE): byte copies of whole rows at the state's own offsets, and a view
+std::vector<uint64_t> qsa_kv_array_bytes(const QsaState& st, const ModelGeometry& g) {
+    const QsaShapes s = qsa_shapes(g);
+    const uint64_t rows = (uint64_t) st.n_pages * (uint64_t) s.n_head_kv * (uint64_t) s.page_size;
+    std::vector<uint64_t> n;
+    for (const KvArray& a : qsa_kv_arrays(st, g)) n.push_back(rows * a.row_bytes);
+    return n;
+}
+bool qsa_kv_stage_copy(const QsaState& st, const ModelGeometry& g, uint8_t* const* stage, int64_t c0, int64_t c1,
+                       bool to_stage, void* stream) {
+    const QsaShapes s = qsa_shapes(g);
+    const int64_t ps = s.page_size, H = s.n_head_kv;
+    c0 = std::max<int64_t>(c0, 0);
+    c1 = std::min<int64_t>(c1, st.n_pages * ps);
+    if (c1 <= c0) return true;
+    // pages pg0 .. pg1 hold the cells; rows [r0, ps) of the first and [0, r1) of the last are theirs
+    const int64_t pg0 = c0 / ps, pg1 = (c1 - 1) / ps, r0 = c0 % ps, r1 = (c1 - 1) % ps + 1;
+    const int64_t w0 = r0 == 0 ? pg0 : pg0 + 1, w1 = r1 == ps ? pg1 + 1 : pg1;   // the whole pages [w0, w1)
+    cudaStream_t cs = (cudaStream_t) stream;
+    const std::vector<KvArray> arr = qsa_kv_arrays(st, g);
+    for (size_t i = 0; i < arr.size(); ++i) {
+        const size_t rb = (size_t) arr[i].row_bytes, page_b = (size_t) (H * ps) * rb;
+        uint8_t* const pool = (uint8_t*) arr[i].data;
+        uint8_t* const dst = to_stage ? stage[i] : pool;
+        const uint8_t* const src = to_stage ? pool : stage[i];
+        // rows [a, b) of page p, KV head by KV head: row (p * H + h) * ps + r
+        const auto rows = [&](int64_t p, int64_t a, int64_t b) {
+            for (int64_t h = 0; h < H; ++h) {
+                const size_t off = (size_t) ((p * H + h) * ps + a) * rb;
+                if (cudaMemcpyAsync(dst + off, src + off, (size_t) (b - a) * rb, cudaMemcpyDeviceToDevice, cs) !=
+                    cudaSuccess)
+                    return false;
+            }
+            return true;
+        };
+        if (pg0 == pg1 && w1 <= w0) {   // one partial page
+            if (!rows(pg0, r0, r1)) return false;
+            continue;
+        }
+        if (r0 != 0 && !rows(pg0, r0, ps)) return false;
+        if (w1 > w0 && cudaMemcpyAsync(dst + (size_t) w0 * page_b, src + (size_t) w0 * page_b,
+                                       (size_t) (w1 - w0) * page_b, cudaMemcpyDeviceToDevice, cs) != cudaSuccess)
+            return false;
+        if (r1 != ps && !rows(pg1, 0, r1)) return false;
+    }
+    return true;
+}
+QsaState qsa_kv_stage_view(const QsaState& st, uint8_t* const* stage) {
+    QsaState v = st;
+    size_t i = 0;
+    // qsa_kv_arrays' order: the present arrays of k_pool, v_pool, k_q, v_q, k_scale, v_scale, k_q4, v_q4, k_q4s, v_q4s
+    const auto put = [&](auto*& f) {
+        if (f != nullptr) f = reinterpret_cast<std::remove_reference_t<decltype(f)>>(stage[i++]);
+    };
+    put(v.k_pool); put(v.v_pool); put(v.k_q); put(v.v_q); put(v.k_scale); put(v.v_scale);
+    put(v.k_q4); put(v.v_q4); put(v.k_q4s); put(v.v_q4s);
+    v.kv_tiered = false;
+    v.kv_elastic = -1;
+    return v;
 }
 
 uint64_t qsa_state_prompt_bytes(const ModelGeometry& g, int64_t max_cells, int64_t first_page, bool indexer,

@@ -87,14 +87,29 @@ struct Bufs {
     uint8_t* xq = nullptr;        // a dense projection's input rounded to q8_1 for MMQ
     uint8_t* local = nullptr;     // this GPU's expert runner
     uint64_t local_bytes = 0;
+    uint8_t* kv_stage[4] = {};    // LAMINA_KV_FAR_STAGE: one layer's K/V arrays (core::qsa_kv_arrays order), or none
 };
 
 bool g_hc_q8 = false;   // set_hc_q8
+bool g_kv_far_stage = false;   // set_kv_far_stage
+
+// LAMINA_KV_FAR_STAGE: the bytes of the stage's arrays (n = 0: no stage: off, or the session's states are not tiered)
+struct StageSizes {
+    uint64_t bytes[4] = {};
+    int n = 0;
+};
+StageSizes stage_sizes(const core::ModelGeometry& g, const core::SessionState& ss) {
+    StageSizes z;
+    if (!g_kv_far_stage || ss.qsa_states == nullptr || g.n_qsa_layers() <= 0 || !ss.qsa_states[0].kv_tiered) return z;
+    for (const uint64_t b : core::qsa_kv_array_bytes(ss.qsa_states[0], g))
+        if (z.n < 4) z.bytes[z.n++] = b;
+    return z;
+}
 
 // Chunks of T tokens: the chunk-long buffers, the sub-chunk ones, then the union of the steps a layer takes one after
 // the other on the stream.  (Staging copies run ahead on a copy stream only while the routed experts run, after the
 // host has waited for the stream, and the stream waits for them before the next step.)
-Bufs layout(Alloc& a, int64_t T, int64_t cap, int64_t max_blocks, bool offload, int helpers) {
+Bufs layout(Alloc& a, int64_t T, int64_t cap, int64_t max_blocks, bool offload, int helpers, const StageSizes& kv_stage) {
     const size_t t = (size_t) T, p = (size_t) std::min(T, SUB);
     Bufs b;
     b.w16 = a.take<uint16_t>((size_t) W16);
@@ -111,6 +126,8 @@ Bufs layout(Alloc& a, int64_t T, int64_t cap, int64_t max_blocks, bool offload, 
     b.ple_emb = a.take<float>(t * N);
     b.sums = offload ? a.take<uint16_t>(t * N) : nullptr;   // read by the next layer's sub-chunks
     for (int h = 0; h < helpers; ++h) b.hsums[h] = a.take<uint16_t>(t * N);
+    // the K/V stage: a chunk-long buffer (a layer's sub-chunks append to it and read it), none without the switch
+    for (int i = 0; i < kv_stage.n; ++i) b.kv_stage[i] = a.take<uint8_t>((size_t) kv_stage.bytes[i]);
     b.mixed_bf = a.take<uint16_t>(p * N);
     b.bo = a.take<float>(p * N);
     b.inj_a = a.take<float>(p * HC);
@@ -223,6 +240,10 @@ struct Prefill::Impl {
     int pacing = 0;
     std::vector<cudaEvent_t> pace_ev;
     uint64_t pace_at = 0;
+    // LAMINA_KV_FAR_STAGE: the stage's sizes for this session (none: off), and whether the next binding carves it
+    StageSizes stage;
+    bool stage_on = true;
+    StageSizes stage_now() const { return stage_on ? stage : StageSizes{}; }
 };
 
 Prefill::Prefill() : impl_(new Impl) {}
@@ -256,6 +277,7 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
     m.s = lamina::kernels::qsa_shapes(g);
     m.cap = lamina::kernels::qsa_selection_width(lamina::kernels::kTopkMaxCells, m.s);
     m.max_blocks = ss.qsa_states[0].max_cells / m.s.idx_block + 2;
+    m.stage = stage_sizes(g, ss);
     m.ev_in.assign((size_t) ((max_chunk + SUB - 1) / SUB), nullptr);
     m.ev_piece.assign(m.ev_in.size(), nullptr);
     m.ev_written.assign(m.ev_in.size(), nullptr);
@@ -295,6 +317,9 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
 }
 
 void set_hc_q8(bool on) { g_hc_q8 = on; }
+void set_kv_far_stage(bool on) { g_kv_far_stage = on; }
+bool kv_far_stage() { return g_kv_far_stage; }
+void Prefill::set_kv_stage(bool on) { impl_->stage_on = on; }
 
 void Prefill::set_order(std::vector<int32_t> order) { impl_->order = std::move(order); }
 void Prefill::set_shift(double fraction) { impl_->shift = std::min(1.0, std::max(0.0, fraction)); }
@@ -346,14 +371,14 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
     const lamina::kernels::QsaShapes s = lamina::kernels::qsa_shapes(g);
     Alloc a;
     layout(a, chunk, lamina::kernels::qsa_selection_width(lamina::kernels::kTopkMaxCells, s),
-           ss.qsa_states[0].max_cells / s.idx_block + 2, offload, std::min(helpers, kMaxHelpers));
+           ss.qsa_states[0].max_cells / s.idx_block + 2, offload, std::min(helpers, kMaxHelpers), stage_sizes(g, ss));
     return a.used;
 }
 
 uint64_t Prefill::bytes_for(int64_t chunk) const {
     const Impl& m = *impl_;
     Alloc a;
-    layout(a, chunk, m.cap, m.max_blocks, m.offload != nullptr, (int) m.helpers.size());   // as bind carves them
+    layout(a, chunk, m.cap, m.max_blocks, m.offload != nullptr, (int) m.helpers.size(), m.stage_now());   // as bind carves them
     return a.used + (m.offload == nullptr ? m.local.prefetch_area(chunk, nullptr) : 0);
 }
 
@@ -380,7 +405,7 @@ bool Prefill::bind(void* region, uint64_t bytes, int64_t chunk, std::string& err
     Alloc a;
     a.base = (uint8_t*) region;
     a.cap = bytes;
-    m.b = layout(a, chunk, m.cap, m.max_blocks, m.offload != nullptr, (int) m.helpers.size());
+    m.b = layout(a, chunk, m.cap, m.max_blocks, m.offload != nullptr, (int) m.helpers.size(), m.stage_now());
     if (!a.ok) {
         err = "prefill: device buffers for a chunk of " + std::to_string(chunk) + " tokens do not fit";
         return false;
@@ -829,7 +854,18 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                                               *wikn = need(v, "indexer.k_norm.weight", err);
                         if (!wq || !wk || !wv || !wo || !wik || !wiq || !wqn || !wkn || !wiqn || !wikn) return false;
                         const int32_t* steps = b.steps + t0 * SC;
+                        // LAMINA_KV_FAR_STAGE: a tiered layer's chunk with cells past the near tier runs on the stage,
+                        // a VRAM copy of the layer's K/V: at the layer's first sub-chunk its cells before the chunk are
+                        // copied in, each sub-chunk appends and attends there, and after the last one the chunk's
+                        // cells go back (docs/KV_TIERS.md).  Off, or a chunk in the near tier: the state's own arrays.
+                        const bool staged = b.kv_stage[0] != nullptr && st.kv_tiered && p0 + T > core::qsa_kv_tier_near();
+                        const core::QsaState staged_view = staged ? core::qsa_kv_stage_view(st, b.kv_stage) : core::QsaState{};
+                        const core::QsaState& kvs = staged ? staged_view : st;
                         mark(kPsQsaProj);
+                        if (staged && t0 == 0 && !core::qsa_kv_stage_copy(st, g, b.kv_stage, 0, p0, true, m.cs)) {
+                            err = "prefill: the K/V stage could not be loaded";
+                            return false;
+                        }
                         if (!native_proj(wk, mixed_h, b.Kc, P, v.name("attn_k.weight"), err)) return false;
                         if (!native_proj(wv, mixed_h, b.Vc, P, v.name("attn_v.weight"), err)) return false;
                         if (!native_proj(wq, mixed_h, b.Qf, P, v.name("attn_q.weight"), err)) return false;
@@ -837,7 +873,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                         if (!bf16_proj(m.gemm, wiq, b.mixed_bf, b.q_idx, P, v.name("indexer.q_proj.weight"), err)) return false;
                         rms_rows(b.Kc, (const float*) wkn->data, P * 2, 256, 256, EPS, m.cs);
                         rope(b.Kc, P, 2, 256, 512, pp, lamina::kernels::rope_scaling(), m.cs);
-                        append_kv(st, b.Kc, b.Vc, P, pp, s, m.cs);
+                        append_kv(kvs, b.Kc, b.Vc, P, pp, s, m.cs);
                         split_q(b.Qf, b.q, P, m.cs);
                         rms_rows(b.q, (const float*) wqn->data, P * 24, 256, 256, EPS, m.cs);
                         rope(b.q, P, 24, 256, 6144, pp, lamina::kernels::rope_scaling(), m.cs);
@@ -863,9 +899,13 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                             lamina::kernels::qsa_block_topk(b.sel_scores, steps + q0 * SC, nb, m.max_blocks, m.cap, s,
                                                             b.sel_ids + q0 * m.cap, m.cs);
                         }
-                        const lamina::kernels::QsaAttnPools pools = core::qsa_attn_pools(st);
+                        const lamina::kernels::QsaAttnPools pools = core::qsa_attn_pools(kvs);
                         mark(kPsQsaAttn);
                         lamina::kernels::qsa_prefill_attn(b.q, pools, b.sel_ids, steps, m.cap, s, b.attn, P, m.cs);
+                        if (staged && t0 + P == T && !core::qsa_kv_stage_copy(st, g, b.kv_stage, p0, p0 + T, false, m.cs)) {
+                            err = "prefill: the K/V stage could not be stored";
+                            return false;
+                        }
                         mark(kPsQsaOut);
                         gate_attn(b.attn, b.Qf, b.attn_h, P, m.cs);
                         if (!native_proj(wo, b.attn_h, b.bo, P, v.name("attn_output.weight"), err)) return false;

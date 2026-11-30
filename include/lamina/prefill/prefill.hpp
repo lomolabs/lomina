@@ -29,6 +29,13 @@ namespace lamina::prefill {
 /// --hc-q8: the hyper-connection matrices have no BF16 copy, and a chunk's buffers hold a layer's in BF16 (26 MiB).
 /// Before any sizing.
 void set_hc_q8(bool on);
+/// LAMINA_KV_FAR_STAGE=1 (docs/KV_TIERS.md): a session whose QSA states are tiered
+/// (LAMINA_KV_NEAR_CELLS) gets one more chunk-long buffer, a VRAM copy of one layer's K/V arrays (core::qsa_kv_array_bytes
+/// of the session's first QSA state; 264 MiB at 262,144 INT8 cells).  A chunk with cells past the near tier then runs
+/// each QSA layer on it: the layer's cells before the chunk are copied in, the chunk's K/V appended and attended there,
+/// and the chunk's cells copied back.  The same kernels over the same bytes.  Before any sizing.
+void set_kv_far_stage(bool on);
+bool kv_far_stage();
 
 /// The sections `Prefill::profile` times, in the order a layer runs them.
 enum PrefillSection {
@@ -92,6 +99,10 @@ public:
     void set_helpers(const std::vector<ExpertRunner*>& helpers);
     /// The same with the area its experts are prefetched into (without a second GPU), for the residency as it is now.
     uint64_t bytes_for(int64_t chunk) const;
+    /// LAMINA_KV_FAR_STAGE: whether the next bytes_for and bind carve the K/V stage (default: yes, when it is on and
+    /// the session is tiered).  A prompt chunk with no cell past the near tier never uses it, so a caller that knows that
+    /// leaves it out and lends fewer cache slots; bytes_needed always counts it (the worst case).
+    void set_kv_stage(bool on);
     /// The buffers for chunks of up to `chunk` tokens, carved from `region` (`bytes` long: lent expert-cache
     /// slots; what is left over takes prefetched experts), or with a null region from its own allocation (made once,
     /// for the longest chunk).  Before the first chunk of every prompt that uses a region, and of the next one.

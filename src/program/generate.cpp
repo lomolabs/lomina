@@ -1991,6 +1991,31 @@ int lamina::program::run(int argc, char** argv) {
         std::fprintf(stderr, "lamina: K/V tiers on: cells below %lld in VRAM, the rest in host memory on node %d; "
                      "the drafter's K/V %s\n", (long long) std::atoll(nv), node, draft ? "tiered too" : "in VRAM");
     }
+    // ---- the K/V far stage (LAMINA_KV_FAR_STAGE=1; docs/KV_TIERS.md): with the K/V tiers, the
+    // prompt path runs each QSA layer of a chunk that reaches past the near tier on a VRAM copy of that layer's K/V (one
+    // layer's arrays, a chunk-long prompt buffer: lent by the expert cache with the others while a prompt runs), so the
+    // host tier crosses PCIe in two bulk copies a layer and chunk instead of once per query that selects a cell.  The same
+    // kernels over the same bytes.  Only with the tiers; not with --prompt-split.  Unset: off, nothing changes.
+    if (const char* fs = std::getenv("LAMINA_KV_FAR_STAGE"); fs != nullptr && fs[0] != '\0' && std::string(fs) != "0") {
+        if (std::string(fs) != "1") {
+            std::fprintf(stderr, "lamina: LAMINA_KV_FAR_STAGE=%s refused: 1 or unset\n", fs);
+            return 2;
+        }
+        if (lamina::core::qsa_kv_tier_near() <= 0) {
+            std::fprintf(stderr, "lamina: LAMINA_KV_FAR_STAGE refused: it stages the host tier of LAMINA_KV_NEAR_CELLS, "
+                                 "which is off\n");
+            return 2;
+        }
+        if (o.prompt_split > 0) {
+            std::fprintf(stderr, "lamina: LAMINA_KV_FAR_STAGE refused: not with --prompt-split\n");
+            return 2;
+        }
+        lamina::prefill::set_kv_far_stage(true);
+        std::fprintf(stderr, "lamina: K/V far stage on: a prompt chunk past cell %lld reads and writes each QSA layer's "
+                     "K/V in a %.1f MiB VRAM copy of that layer\n", (long long) lamina::core::qsa_kv_tier_near(),
+                     (double) lamina::core::qsa_kv_cell_bytes(g, lamina::core::qsa_kv_format()) *
+                         (double) ((o.max_context + 3) / 4 * 4) / 1048576.0);
+    }
 
     void* sbuf = nullptr;
     if (cudaMalloc(&sbuf, lamina::core::session_bytes(g, o.max_context)) != cudaSuccess) {
@@ -3930,6 +3955,8 @@ int lamina::program::run(int argc, char** argv) {
             prefill.embd_rows = requests[(size_t) b]->image_file.empty() ? nullptr : image_rows[(size_t) b].data();
             if (!drive.join_adapt()) { e = "batch adaptive refill failed"; return false; }
             tier.apply_pending(true); for (TierSlot& t : tiers) t.adapt.apply_pending(true);
+            // LAMINA_KV_FAR_STAGE: a chunk within the near tier never uses the K/V stage, so its loan leaves it out
+            prefill.set_kv_stage(from + n > lamina::core::qsa_kv_tier_near());
             if (!pbuf.take(n, e)) return false;
             if (kvg.on && pbuf.lend && pbuf.loan.first >= 0 && pbuf.loan.first < kvg.top && kvg.lo < kvg.top) {
                 e = "the prompt path's loan reached the slots the elastic K/V took (a bug: unset LAMINA_BATCH_KV_GROW)";

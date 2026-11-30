@@ -61,6 +61,9 @@ struct QsaState {
     /// The elastic K/V (qsa_set_kv_elastic): this state's pools are in a VMM range mapped only as far as the context
     /// needs - its index in layer.cpp's registry; -1: carved from the arena as before.
     int32_t kv_elastic = -1;
+    /// The K/V tiers (qsa_set_kv_tiers): this state's K/V arrays are in ranges of their own, cells past the near tier in
+    /// host memory (set by qsa_state_init; false: in the arena or elastic)
+    bool kv_tiered = false;
 
     float* idx_tail = nullptr;       ///< (idx_block - 1, idx_dim): the raw tail of the block being filled
     float* idx_dead = nullptr;       ///< (idx_dim,): the spare slot's key, CONSTANT for the sequence
@@ -134,6 +137,21 @@ struct KvArray {
 std::vector<KvArray> qsa_kv_arrays(const QsaState& st, const ModelGeometry& g);
 /// A cell's bytes in the K/V pools of format `kv` (every array, every KV head).
 uint64_t qsa_kv_cell_bytes(const ModelGeometry& g, KvFormat kv);
+/// THE K/V STAGE (LAMINA_KV_FAR_STAGE; docs/KV_TIERS.md): a VRAM copy of ONE tiered layer's K/V
+/// arrays that the prompt path appends to and attends over, so a chunk's host-tier cells cross PCIe in two bulk copies
+/// instead of once per query that selects them.  The stage has the state's layout: one array per qsa_kv_arrays entry,
+/// in that order, of the bytes below.  The page table stays the state's (the identity of a tiered state).
+/// Bytes of each of the state's K/V arrays, in qsa_kv_arrays order.
+std::vector<uint64_t> qsa_kv_array_bytes(const QsaState& st, const ModelGeometry& g);
+/// Copies the rows of cells [c0, c1) (clamped to the state) of every K/V array between the state and `stage`, at the
+/// same offsets: `to_stage` from the state into the stage, else back.  Only those cells' rows are written: whole pages
+/// in one copy per array, a partial page's rows per KV head.  Device-to-device copies on `stream`; false: a copy could
+/// not be queued.
+bool qsa_kv_stage_copy(const QsaState& st, const ModelGeometry& g, uint8_t* const* stage, int64_t c0, int64_t c1,
+                       bool to_stage, void* stream);
+/// The state with its K/V arrays at `stage`'s (in qsa_kv_arrays order), everything else (page table, indexer, rotary
+/// tables, steps) its own: what `qsa_attn_pools` and the prompt path's append take.  A view: never zeroed or freed.
+QsaState qsa_kv_stage_view(const QsaState& st, uint8_t* const* stage);
 
 /// THE ELASTIC K/V (--kv-grow; vmm.hpp; after Niko1221/Strata 0.1.40).  A state's K/V pools and its indexer's pooled
 /// keys get addresses for every cell of the context but physical memory only for the first `init_cells`, and so do the
