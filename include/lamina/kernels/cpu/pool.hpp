@@ -212,6 +212,13 @@ public:
     /// the split's stealing absorbed).
     uint64_t numa_parts() const { return numa_parts_.load(std::memory_order_relaxed); }
     uint64_t numa_stolen() const { return numa_stolen_.load(std::memory_order_relaxed); }
+    /// LAMINA_POOL_DOWN_SPLIT=K (2..4; opt-in, default 1: as before): the fused layer cuts each expert's down rows into
+    /// K times as many parts as its gate/up rows, so the phase's last parts (down parts) are shorter and the threads
+    /// finish closer together.  The same rows, the same kernel per row, the same h: only the ranges [r0, r1) that one
+    /// claim covers change, as they already change with every layer's expert count.  Set before the first layer
+    /// (the constructor reads the variable; this setter is for the tests).
+    void set_down_split(int k) { down_split_ = k < 1 ? 1 : k > 4 ? 4 : k; }
+    int down_split() const { return down_split_; }
     /// LAMINA_BATCH_STATS=1 (diagnostics only, set once before the first layer; core/batch_stats.hpp): every thread's
     /// time inside its drains (busy), a fused down part's wait for its expert's h (spin), and the host's phases (from
     /// opening one to closing it), in nanoseconds since the start.  Off (the default): no clock is read and these stay 0.
@@ -308,6 +315,7 @@ private:
     };
     std::unique_ptr<FusedState[]> fstate_;
     int fn_ = 0, fa_ = 1, fb_ = 1;   // experts, gate/up parts and down parts per expert
+    int down_split_ = 1;             // LAMINA_POOL_DOWN_SPLIT (set_down_split): fb_ = down_split_ * fa_
     void native_gu_part(int e, int r0, int r1);
     void native_quant_part(int e);
     void native_down_part(int e, int r0, int r1);

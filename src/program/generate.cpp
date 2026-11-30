@@ -2778,6 +2778,9 @@ int lamina::program::run(int argc, char** argv) {
     std::fprintf(stderr, "lamina: %d pool workers on logical processors %s%s, the host thread on %d%s\n",
                  pool.workers(), on.c_str(), pool.waits_in_mwaitx() ? " (parked in MWAITX)" : "", placement.host(),
                  pool.host_works() ? " (draining too)" : "");
+    if (pool.down_split() > 1)   // LAMINA_POOL_DOWN_SPLIT (pool.hpp set_down_split)
+        std::fprintf(stderr, "lamina: LAMINA_POOL_DOWN_SPLIT=%d: the fused layer's down parts %d times finer than its "
+                     "gate/up parts (the same rows and bytes)\n", pool.down_split(), pool.down_split());
 
     mem_mark("the expert cache");
     std::vector<int64_t> produced;

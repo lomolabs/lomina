@@ -295,6 +295,9 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, std::vector<int
     n_ = n_workers > 0 ? n_workers : (int) cores.size();
     if (n_ < 1) n_ = 1;
     state_.store(kClosed | (uint64_t) n_, std::memory_order_relaxed);   // epoch 0, closed, everyone parked
+    // LAMINA_POOL_DOWN_SPLIT=K (opt-in, 2..4): the fused layer's down parts K times finer (set_down_split)
+    if (const char* v = std::getenv("LAMINA_POOL_DOWN_SPLIT"); v != nullptr && v[0] >= '2' && v[0] <= '4' && v[1] == '\0')
+        down_split_ = v[0] - '0';
     scratch_.resize((size_t) n_);
     split_.resize((size_t) kMaxSplit);
     split_multi_.resize((size_t) kMaxSplitMulti);
@@ -606,7 +609,8 @@ void ExpertPool::run_fused_native(const NativeFmt& f, ExpertJobMulti* jobs, int 
     const int threads = n_ + (host_works_ ? 1 : 0);
     // about three parts per thread over the layer's experts in each half, as the two-phase path cuts them
     fa_ = (std::max)(1, (3 * threads + n - 1) / n);
-    fb_ = fa_;
+    // (LAMINA_POOL_DOWN_SPLIT: the down rows in more, shorter parts; the rows each computes are unchanged)
+    fb_ = fa_ * down_split_;
     for (int e = 0; e < n; ++e) {   // every worker is parked (the previous phase closed): published by open_phase
         fstate_[(size_t) e].gu_done.store(0, std::memory_order_relaxed);
         fstate_[(size_t) e].ready.store(0, std::memory_order_relaxed);

@@ -132,6 +132,32 @@ With `LAMINA_KQ_PREFETCH=1` the AVX2 expert kernels (`kq_avx2.cpp`: Q6_K, Q4_K a
 
 It is read on first use, like `LAMINA_KQ_PREFETCH`. A prefetch is only a hint: the loads, the dots and their order do not change. `kq_parity` checks the kernels bit for bit at 0, 4096 and 16384 bytes, and checks the variable's rule. The pool's rate per busy thread (`LAMINA_BATCH_STATS=1`) shows whether a distance helps under the pool's own load.
 
+## Finer down parts in the fused pool (`LAMINA_POOL_DOWN_SPLIT=K`)
+
+Default off (1). With `LAMINA_POOL_FUSED=1` and K = 2, 3 or 4, `run_fused_native` cuts each expert's down rows into K times as many parts as its gate/up rows (`fb = K * fa`; `fa = ceil(3 * threads / n)` as before). Nothing else changes: the queue order (each node's gate/up parts, then its down parts), the stealing, and which h each down part reads. The engine prints one line at start when it is on.
+
+**Why.** A fused ring ends with down parts. Each thread stops when it finds no part left, and the ring ends when the last running part ends, so the threads' idle at the end is about half a down part each.
+
+`LAMINA_BATCH_STATS`'s pool counters, for 4 slots on near4k + stage + multi (build `4261750c`), where the sampled four-slot runs show busy 93% and spin about 4.2 ms/w:
+- 7% of the 16 threads' phase time is idle, about 2.4 ms/w of wall time.
+- `spin` is the time down parts wait for their expert's h, **summed over the 16 draining threads**: 4.4 ms/w is 0.27 ms of wall time, under 1% of the pool. It is the dependency at the switch from gate/up to down parts: a thread claims a down part of an expert whose last gate/up part is still running, and no other part of its queue is ready.
+
+A model of the ring (a small simulation, not shipped: Poisson(7) CPU experts per ring, half per node, 8 threads per node, the host 25 us late after submit2, stolen parts at 0.72 of the local rate) reproduces those counters: busy 93.3%, spin 3.9 ms/w, steal 16%. Its results:
+
+| Change | Pool, ms/w |
+|---|---|
+| Down parts twice as fine | -0.66 to -0.84 (2% of the pool) |
+| Down parts 3 or 4 times as fine | No further gain |
+| A thread with an unready down part runs a part of the other queue first | +0.5 (worse: the down part finishes later, and the extra part is remote) |
+
+Steal (16-18%) is the balancer for each ring's random split of experts between the nodes; only placement could reduce it.
+
+**Exactness.** Every down row is computed by the same kernel from the same quantized h; the down kernels (`kq256_rows`, the `tq`/IQ rows, ggml's `vec_dot`) loop row by row. Today's cut already changes with every layer's expert count (fb from 1 to 48), and the T0 hashes are independent of it.
+
+`numa_test` ("fused layer, finer down parts = as before") checks the bytes. It runs x2 and x4 with the two node queues and x3 with one, on 40 layers of 12 experts and 18 layers of 1, 2 and 5 experts. The formats are UD-Q6_K_XL's (Q6_K gate/up, Q8_0 down: the AVX2 rows with the prefetch), with 1-3 tokens per expert. They are compared with the plain single queue, bit for bit.
+
+Build and run (host): `cmake --build <build> --target numa_test && <build>/numa_test`. The GPU arm is an earlier run's switch set plus `LAMINA_POOL_DOWN_SPLIT=2`. Compare ms per CPU expert and `pool busy` on the same cases. Case-to-case variance is larger than the expected gain: the temperature-0 four-slot run (busy 87%, spin 10.2) against the sampled four-slot runs (93%, 4.2).
+
 ## Finding a non-finite batch row (`LAMINA_BATCH_NANSCAN=1`)
 
 Diagnostics only, default off. With it unset nothing is read or printed.

@@ -3,7 +3,9 @@
 //   2. on a two-node Linux host: pages preferred to each node land there, and every processor has a node;
 //   3. the pool's fused layer with the two node queues gives the same bytes as the single queue, layer after layer
 //      (UD-Q6_K_XL's formats and widths: Q6_K gate/up, Q8_0 down, 2560 x 640; 1-3 tokens per expert), and the queues
-//      drain (a down part waits only for gate/up parts already claimed in its own queue).
+//      drain (a down part waits only for gate/up parts already claimed in its own queue);
+//   4. LAMINA_POOL_DOWN_SPLIT (set_down_split): down parts 2, 3 or 4 times finer give the same bytes, with the two
+//      node queues and with one.
 //
 //     numa_test
 #include "lamina/kernels/cpu/expert.hpp"
@@ -120,6 +122,21 @@ int check_fused_queues() {
         }
         pool.run_fused_native(f, jobs.data(), N);
     };
+    auto layer_n = [&](cpu::ExpertPool& pool, int round, int count, std::vector<float>& out) {
+        out.assign((size_t) count * cpu::MAXT * cpu::H, 0.f);
+        std::vector<cpu::ExpertJobMulti> jobs((size_t) count);
+        for (int e = 0; e < count; ++e) {
+            // experts from both nodes' ranges: every other one from the end
+            const int blob = e % 2 == 0 ? e / 2 : N - 1 - e / 2;
+            jobs[(size_t) e].blob = blobs.data() + (size_t) blob * f.bytes;
+            jobs[(size_t) e].nt = 1 + (e + round) % 3;
+            for (int t = 0; t < jobs[(size_t) e].nt; ++t) {
+                jobs[(size_t) e].nact[t] = acts[(size_t) ((e + t + round) % cpu::MAXT)].data();
+                jobs[(size_t) e].out[t] = out.data() + ((size_t) e * cpu::MAXT + t) * cpu::H;
+            }
+        }
+        pool.run_fused_native(f, jobs.data(), count);
+    };
     const int workers = 7;
     cpu::ExpertPool single(workers, /*pin=*/false, /*host_works=*/true);
     cpu::ExpertPool split(workers, /*pin=*/false, /*host_works=*/true);
@@ -133,15 +150,36 @@ int check_fused_queues() {
     cpu::ExpertPool timed(workers, /*pin=*/false, /*host_works=*/true);
     timed.set_numa({{blobs.data(), cut, 0}, {cut, blobs.data() + blobs.size(), 1}}, nodes, 0);
     timed.set_stats(true);
-    int bad = 0, bad_timed = 0;
-    std::vector<float> a, b, c;
+    // LAMINA_POOL_DOWN_SPLIT: finer down parts, with the node queues (x2, x4) and without (x3)
+    cpu::ExpertPool finer2(workers, /*pin=*/false, /*host_works=*/true), finer4(workers, false, true),
+        finer3_single(workers, false, true);
+    finer2.set_numa({{blobs.data(), cut, 0}, {cut, blobs.data() + blobs.size(), 1}}, nodes, 0);
+    finer4.set_numa({{blobs.data(), cut, 0}, {cut, blobs.data() + blobs.size(), 1}}, nodes, 0);
+    finer2.set_down_split(2);
+    finer4.set_down_split(4);
+    finer3_single.set_down_split(3);
+    int bad = 0, bad_timed = 0, bad_finer = 0;
+    std::vector<float> a, b, c, d;
+    // N = 12 experts as before, then layers of 1, 2 and 5 experts (few experts: many parts per expert)
     for (int round = 0; round < 40; ++round) {
         layer(single, round, a);
         layer(split, round, b);
         layer(timed, round, c);
         bad += std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) != 0;
         bad_timed += std::memcmp(b.data(), c.data(), b.size() * sizeof(float)) != 0;
+        for (cpu::ExpertPool* p : {&finer2, &finer4, &finer3_single}) {
+            layer(*p, round, d);
+            bad_finer += std::memcmp(a.data(), d.data(), a.size() * sizeof(float)) != 0;
+        }
     }
+    for (const int few : {1, 2, 5})
+        for (int round = 0; round < 6; ++round) {
+            layer_n(single, round, few, a);
+            for (cpu::ExpertPool* p : {&finer2, &finer4, &finer3_single}) {
+                layer_n(*p, round, few, d);
+                bad_finer += std::memcmp(a.data(), d.data(), a.size() * sizeof(float)) != 0;
+            }
+        }
     const bool counted = split.numa_parts() > 0 && single.numa_parts() == 0;
     std::printf("  %-48s %s (40 layers; %llu parts, %llu stolen)\n", "fused layer: two node queues = one queue",
                 bad == 0 && counted ? "yes" : "*** NO ***", (unsigned long long) split.numa_parts(),
@@ -153,8 +191,10 @@ int check_fused_queues() {
     std::printf("  %-48s %s (busy %.0f%% of %d threads' phases, spin %.3f ms)\n",
                 "fused layer timed (LAMINA_BATCH_STATS) = untimed", timed_ok ? "yes" : "*** NO ***",
                 phases > 0 ? 100.0 * busy / phases : 0.0, timed.draining_threads(), (double) timed.spin_ns() / 1e6);
+    std::printf("  %-48s %s (x2 and x4 with the node queues, x3 without; 40 layers of 12 experts, 18 of 1-5)\n",
+                "fused layer, finer down parts = as before", bad_finer == 0 ? "yes" : "*** NO ***");
     cpu::set_native_exact_swiglu(false);
-    return bad == 0 && counted && timed_ok ? 0 : 1;
+    return bad == 0 && counted && timed_ok && bad_finer == 0 ? 0 : 1;
 #endif
 }
 
