@@ -121,3 +121,16 @@ Test: `kv_tier_test` (GPU) adds the following.
   - After noted writes, `session_zero_bounded` leaves every K/V byte zero and the mark at 0.
   - A write the note does not cover stays in the host tier.
   - `session_zero` zeroes everything and resets the mark.
+
+## Selection counters (`LAMINA_KV_SEL_STATS=1`)
+
+Status: diagnostics only, default off, in no profile. Off = byte-identical (no buffer, no copy node, no counting).
+
+- Why: the decode attention reads each row's 2,051 selected cells; with the tiers the far ones cross PCIe (~4.8 ms per single-stream window at 87K, near 4,096, in one run). Which reductions pay depends on what the selections are: how many far cells per row, how much the two rows of a window share, how much consecutive windows share, and where the cells lie (old cells: a bigger `[0, N)`; recent cells: a ring of the newest W).
+- With the switch (batch serve, after `init_slots`, before any window graph is captured; refused after): every window graph copies each QSA layer's selections of its rows, after that layer's attention, into a pinned host buffer `[qsa layer][row][cap]` (`verify.cpp`, the QSA branch). After the window has synchronized, `Verifier::run` hands them with the rows' slots and positions to `SelStats` (`core/sel_stats.hpp`, CPU only). At BDONE, `ops.report` prints two lines per request (BDONE itself unchanged):
+  - `lamina batch: slot B sel_stats near=N rows=R layers=12 sel_per_row far_per_row far_share pair_overlap pair_far_overlap win_far_union prev_windows prev_far_hit abs=... cells=... dist=...` (shares of the selected cells; `win_far_union` = far cells of the union of a window's rows over the sum over its rows; `prev_far_hit` = the window's first row's far cells found in the previous window's union, consecutive windows only);
+  - `lamina batch: slot B sel_stats_layers far,<4K,<32K,d<1K,d<4K,d<16K,d<64K,d>=64K per row: L0=... L11=...` (cells per row and layer).
+- Histograms: `abs` [ids < 4,096, then deciles of id/(p+1)]; `cells` [< 4K, < 16K, < 32K, < 64K, < 128K, >= 128K]; `dist` [p - id < 1K, < 4K, < 16K, < 64K, >= 64K]. `near`: LAMINA_KV_NEAR_CELLS (0 without the tiers: every id counts as far).
+- Exactness: the copy reads `sel_` after the attention that consumed it and before the next QSA layer's top-k (which forks from the same stream later) rewrites it; it writes only the counters' own pinned buffer. No kernel, launch, input or output changes. Cost: one D2H copy node per QSA layer and group (<= 8 x 2,051 x 4 B = 66 KB) and ~ 0.2-0.5 ms of host counting per window, so a counters arm's tok/s is not a throughput figure.
+- Caveats: a request that ends inside its admission window (no BDONE) is printed with the slot's next BDONE; a window replayed by LAMINA_BATCH_NAN_RECOVER is counted twice.
+- Test: `sel_stats_test` (CPU): hand-checked counts, the previous-window rule, 120 random windows against a std::set reference, the printed lines, and a mock decode whose tokens depend on the selections it reads giving the same token stream with the counters on and off (the buffers' bytes untouched). The engine wiring is checked on the GPU host by the T0 hashes with the switch on and off.

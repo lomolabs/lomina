@@ -113,6 +113,7 @@ Verifier::~Verifier() {
     for (const auto& e : slot_exec_) if (e.second.exec) cudaGraphExecDestroy(e.second.exec);
     for (float* p : ple_hist_save_) if (p) cudaFree(p);
     if (h_stage_) cudaFreeHost(h_stage_);
+    if (h_sel_) cudaFreeHost(h_sel_);
     if (batch_tail_) cudaFree(batch_tail_);
     if (arena_) cudaFree(arena_);
     if (xk_dev_) cudaFree(xk_dev_);
@@ -440,6 +441,23 @@ bool Verifier::set_stage_scan(std::string& err) {
     if (captured)
         std::fprintf(stderr, "lamina verify: LAMINA_BATCH_NANSCAN=2 set after a graph was captured: that graph has no "
                              "stage checks\n");
+    return true;
+}
+
+bool Verifier::set_sel_stats(int64_t near, std::string& err) {
+    if (g_ == nullptr || cap_ <= 0 || max_t_ <= 0) { err = "verify: LAMINA_KV_SEL_STATS needs init first"; return false; }
+    if (h_sel_ != nullptr) return true;
+    bool captured = !slot_exec_.empty();
+    for (cudaGraphExec_t e : exec_) captured = captured || e != nullptr;
+    if (captured) { err = "verify: LAMINA_KV_SEL_STATS set after a window graph was captured"; return false; }
+    const size_t bytes = (size_t) g_->n_qsa_layers() * (size_t) max_t_ * (size_t) cap_ * sizeof(int32_t);
+    if (cudaHostAlloc((void**) &h_sel_, bytes, cudaHostAllocDefault) != cudaSuccess) {
+        h_sel_ = nullptr;
+        err = "verify: LAMINA_KV_SEL_STATS's pinned selection copies could not be allocated";
+        return false;
+    }
+    std::memset(h_sel_, 0, bytes);
+    sel_stats_ = std::make_unique<SelStats>(std::max<int>(1, (int) slots_.size()), (int) g_->n_qsa_layers(), near, cap_);
     return true;
 }
 
@@ -1015,6 +1033,14 @@ bool Verifier::record_window(int T, cudaStream_t origin, std::string& err) {
                         b - a, cs, qfull_ + a * NH * 2 * HD);
                 });
                 smark(attn32_ + tb * NH * HD, NH * HD, NH * HD, tb, n, l, kStageAttn, cs);
+                // LAMINA_KV_SEL_STATS: the group's selections of this layer to the host, after the attention read them
+                if (h_sel_ != nullptr &&
+                    cudaMemcpyAsync(h_sel_ + ((size_t) qi * (size_t) max_t_ + (size_t) tb) * (size_t) cap_,
+                                    sel_ + (size_t) tb * cap_, (size_t) n * (size_t) cap_ * sizeof(int32_t),
+                                    cudaMemcpyDeviceToHost, cs) != cudaSuccess) {
+                    err = "verify: the selection counters' copy could not be queued";
+                    return false;
+                }
                 quant(attn32_ + tb * NH * HD, NH * HD);
                 proj(wo, bo_ + tb * N, NH * HD, N, cs);
                 smark(bo_ + tb * N, N, N, tb, n, l, kStageMix, cs);
@@ -1723,6 +1749,15 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         if (cudaStreamSynchronize(cs_) != cudaSuccess) { err = "verify: the head sampling failed"; return false; }
     }
     for (int t = 0; t < T; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
+    if (sel_stats_ != nullptr) {   // LAMINA_KV_SEL_STATS: the window's selections, counted (the graph has finished)
+        int rows[lamina::kernels::kVerifyMaxT];
+        int64_t at[lamina::kernels::kVerifyMaxT];
+        for (int t = 0; t < T; ++t) {
+            rows[t] = batch_mode_ ? batch_rows_[t] : 0;
+            at[t] = batch_mode_ ? batch_pos_[t] : pos0 + t;
+        }
+        sel_stats_->add_window(T, rows, at, h_sel_, max_t_);
+    }
     if (stamps_ != nullptr && G == 1) {
         const int64_t NL = g.n_layers;
         h_stamps_.resize((size_t) (NL + 1) * kStamps);

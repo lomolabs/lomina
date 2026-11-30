@@ -3734,6 +3734,21 @@ int lamina::program::run(int argc, char** argv) {
         if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.max_window(), err) ||
             !ver.init_slots(batch_sessions, err)) { std::fprintf(stderr, "lamina batch: %s\n", err.c_str()); return 1; }
         hook_verifier(ver);
+        // LAMINA_KV_SEL_STATS=1 (diagnostics only; docs/KV_TIERS.md "Selection counters"): the window graphs also copy
+        // each QSA layer's selections to the host, counted per slot and layer and printed when a request ends (two
+        // stderr lines beside BDONE, which is unchanged).  No kernel, input or output changes.  Unset: nothing.
+        if (const char* sv = std::getenv("LAMINA_KV_SEL_STATS"); sv != nullptr && sv[0] != '\0' && std::string(sv) != "0") {
+            if (std::string(sv) != "1") {
+                std::fprintf(stderr, "lamina batch: LAMINA_KV_SEL_STATS=%s refused: 1 or unset\n", sv);
+                return 2;
+            }
+            if (!ver.set_sel_stats(lamina::core::qsa_kv_tier_near(), err)) {
+                std::fprintf(stderr, "lamina batch: %s\n", err.c_str());
+                return 1;
+            }
+            std::fprintf(stderr, "lamina batch: selection counters on (far: ids at or past cell %lld)\n",
+                         (long long) lamina::core::qsa_kv_tier_near());
+        }
         ver.set_split(false); // slot groups are state boundaries, never speculative split groups
         // LAMINA_BATCH_SPLIT=1 (opt-in): a window of exactly two slots runs as two token groups cut at the slot
         // boundary, so the CPU takes one slot's experts while the GPU runs the other slot's mixer and router (the
@@ -3913,6 +3928,8 @@ int lamina::program::run(int argc, char** argv) {
                           (long long) x.routed, (long long) x.hits, (long long) x.lookups);
             std::string out(line);
             if (nan_fallback) out += " nan_fallbacks=" + std::to_string(nan_fallbacks);   // (LAMINA_BATCH_NAN_FALLBACK)
+            if (lamina::core::SelStats* sst = ver.sel_stats())   // LAMINA_KV_SEL_STATS=1: this request's selections
+                std::fputs(lamina::core::SelStats::lines(b, sst->take(b), sst->near()).c_str(), stderr);
             if (bstats) {   // LAMINA_BATCH_STATS=1: the windows since the last request's end (the BDONE line is unchanged)
                 const std::string s = bstats->take_lines();
                 if (!s.empty()) {

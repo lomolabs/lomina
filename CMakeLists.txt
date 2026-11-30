@@ -725,6 +725,13 @@ if(LAMINA_BUILD_TESTS)
   target_link_libraries(batch_stats_test PRIVATE lamina_warnings)
   add_test(NAME batch_stats_test COMMAND batch_stats_test)
   set_tests_properties(batch_stats_test PROPERTIES LABELS cpu)
+  # LAMINA_KV_SEL_STATS's bookkeeping (core/sel_stats.hpp), header only: counts against a std::set reference, and a
+  # mock decode whose tokens depend on the selections gives the same stream with the counters on and off
+  add_executable(sel_stats_test tests/core/sel_stats_test.cpp)
+  target_include_directories(sel_stats_test PRIVATE include)
+  target_link_libraries(sel_stats_test PRIVATE lamina_warnings)
+  add_test(NAME sel_stats_test COMMAND sel_stats_test)
+  set_tests_properties(sel_stats_test PROPERTIES LABELS cpu)
   # LAMINA_BATCH_NANSCAN's finiteness checks (core/nan_scan.hpp), header only
   add_executable(nan_scan_test tests/core/nan_scan_test.cpp)
   target_include_directories(nan_scan_test PRIVATE include)

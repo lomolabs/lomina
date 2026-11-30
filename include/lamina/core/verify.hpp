@@ -31,6 +31,7 @@
 
 #include "lamina/core/expert_source.hpp"
 #include "lamina/core/layer.hpp"
+#include "lamina/core/sel_stats.hpp"
 #include "lamina/core/session.hpp"
 #include "lamina/core/split_head.hpp"
 #include "lamina/kernels/sampler.hpp"
@@ -113,6 +114,13 @@ public:
     /// infinity, per layer and row, in mapped words cleared before each window.  Call before the first window (the
     /// graphs are captured with it).  stage_report: the first layer with a mark, each of its rows' stages.
     bool set_stage_scan(std::string& err);
+    /// LAMINA_KV_SEL_STATS=1 (diagnostics only; docs/KV_TIERS.md "Selection counters"): every window graph also copies
+    /// each QSA layer's selections (the ids the attention reads, after the attention) into pinned host memory, and after
+    /// the window `sel_stats()` counts them per slot and layer (core/sel_stats.hpp); `near`: LAMINA_KV_NEAR_CELLS (0
+    /// without the tiers).  Copies out of a buffer the window has finished with: no kernel, input or output changes.
+    /// After init_slots, before the first window (refused once a graph was captured, which would have no copies).
+    bool set_sel_stats(int64_t near, std::string& err);
+    SelStats* sel_stats() { return sel_stats_.get(); }
     std::string stage_report(int T) const;
     bool save_batch_state(const int* rows, int T, std::string& err);
     bool restore_batch_state(std::string& err);
@@ -264,6 +272,8 @@ private:
     bool batch_cycle_ = false;        // LAMINA_BATCH_CYCLE (set_batch_cycle)
     std::vector<float*> ple_hist_save_;   // LAMINA_BATCH_NAN_RECOVER (set_batch_recover): per slot, its PLE history
     uint32_t* h_stage_ = nullptr; uint32_t* m_stage_ = nullptr;   // LAMINA_BATCH_NANSCAN=2 (set_stage_scan): [layer][row]
+    int32_t* h_sel_ = nullptr;                 // LAMINA_KV_SEL_STATS (set_sel_stats): pinned [qsa layer][max_t row][cap]
+    std::unique_ptr<SelStats> sel_stats_;
     int32_t* h_commit_cycle_ = nullptr;   // ... per slot: [n_keep, last row, pos_0 .. pos_{max_t-1}], pinned
     int last_groups_ = 1, last_cut_ = 0;
     std::vector<lamina::kernels::SamplerParams> slot_sampling_;
