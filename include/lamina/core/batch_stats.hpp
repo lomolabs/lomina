@@ -158,7 +158,7 @@ private:
             "other=%.3f ms/w | gap=%.3f ms (%lld) commit=%.3f draft=%.3f ms/w | rings/w=%.1f cpu_experts/w=%.1f "
             "cpu_entries/expert=%.3f cpu_nt=%s | vram_groups/w=%.1f vram_entries/group=%.3f vram_nt=%s | "
             "tier_groups/w=%.1f tier_entries/group=%.3f tier_nt=%s | pcie_groups/w=%.1f | pool busy=%.1f%% "
-            "spin=%.3f ms/w steal=%.1f%% %.1f GB/s\n",
+            "spin=%.3f ms/w steal=%.1f%% %.1f GB/s (%.2f GB/s per busy thread)\n",
             (long long) seq_, s, (long long) b.windows, per((double) b.rows, w), 100.0 * per((double) b.split, w),
             per(b.window_ms, w), per(b.pool_ms, w), per(b.wait_ms, w), per(b.window_ms - b.pool_ms - b.wait_ms, w),
             per(b.gap_ms, (double) b.gaps), (long long) b.gaps, per(b.commit_ms, (double) b.commits),
@@ -171,7 +171,8 @@ private:
             per((double) b.hist.entries(kDevTier), (double) b.hist.groups(kDevTier)), hist_text(b.hist, kDevTier).c_str(),
             per((double) b.hist.groups(kDevPcie), w), 100.0 * per(b.busy_ms, b.thread_phase_ms),
             per(b.spin_ms, w), 100.0 * per((double) b.stolen, (double) b.parts),
-            per((double) b.bytes / 1e6, b.pool_ms));   // bytes per ms of pool time = GB/s
+            per((double) b.bytes / 1e6, b.pool_ms),    // bytes per ms of pool time = GB/s
+            per((double) b.bytes / 1e6, b.busy_ms));   // ... per ms a thread spent draining
         return line;
     }
     BatchBucket b_[kMaxSlots + 1];

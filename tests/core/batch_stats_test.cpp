@@ -36,7 +36,7 @@ bool whole_lines(const std::string& s) {
         const std::string line = s.substr(at, nl - at);
         if (line.rfind("lamina batch stats #", 0) != 0) return false;
         if (line.find(" s=") != std::string::npos && line.size() < 4) return false;
-        if (line.find(" s=") != std::string::npos && line.compare(line.size() - 4, 4, "GB/s") != 0) return false;
+        if (line.find(" s=") != std::string::npos && line.compare(line.size() - 12, 12, "busy thread)") != 0) return false;
         at = nl + 1;
     }
     return true;
@@ -120,7 +120,7 @@ int main() {
         check(has(s, "vram_groups/w=300.0 vram_entries/group=1.333 vram_nt=400/200/0/0/0/0/0/0"),
               "entries per GPU expert");
         check(has(s, "tier_groups/w=1.0 tier_entries/group=3.000"), "the GPU tier's entries");
-        check(has(s, "pool busy=75.0% spin=0.200 ms/w steal=10.0% 88.6 GB/s"), "the pool's utilisation and rate");
+        check(has(s, "pool busy=75.0% spin=0.200 ms/w steal=10.0% 88.6 GB/s (7.38 GB/s per busy thread)"), "the pool's utilisation and rate");
         check(has(s, "s=2: windows=1 rows/w=4.00"), "the two-slot line");
         check(has(s, "layouts: s4 T8 cut4 n=2 47.00ms; s2 T4 cut2 n=1 31.00ms"), "the layout table, most frequent first");
         check(whole_lines(s), "every line whole");

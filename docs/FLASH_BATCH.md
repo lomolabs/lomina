@@ -73,7 +73,7 @@ One line per active-slot count `s` that ran a window since the previous print:
 | `pool busy` | the draining threads' time inside their drains over (threads x phase time) |
 | `spin` | ms a window that fused down parts waited for their expert's h |
 | `steal` | NUMA-split parts taken from the other node's queue |
-| `GB/s` | expert bytes the pool computed per ms of pool time |
+| `GB/s`, `per busy thread` | expert bytes the pool computed per ms of pool time, and per ms a thread spent draining |
 
 A `layouts` line lists the most frequent window layouts as `s<slots> T<rows> cut<first row of group B>` with their count and mean window ms. A `graphs` line gives the slot-layout graph cache since start: windows, misses (each captures a graph), re-captures (misses of a layout held before), evictions, captures (including the single-stream graphs), mean capture ms, cached layouts, layouts seen, and the least free VRAM right after a capture. Each capture also prints its own `lamina batch stats: the N-token capture took ...` line.
 
