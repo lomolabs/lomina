@@ -215,6 +215,14 @@ if(LAMINA_ENABLE_CUDA)
                               COMPILE_DEFINITIONS "LAMINA_CUDA_ARCHS=\"${_lamina_archs}\"")
   target_include_directories(lamina_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(lamina_engine PUBLIC lamina_core lamina_kernels lamina_kernels_cpu CUDA::cudart ${CMAKE_DL_LIBS})
+  if(LAMINA_BUILD_TESTS)
+    # the elastic K/V's per-slot pool subsets (LAMINA_BATCH_KV_GROW): one slot grows and shrinks, the other keeps its
+    # cells and bytes; needs a GPU with CUDA virtual memory (77: skipped without one)
+    add_executable(kv_elastic_subset_test tests/core/kv_elastic_subset_test.cpp)
+    target_link_libraries(kv_elastic_subset_test PRIVATE lamina_engine lamina_warnings)
+    add_test(NAME kv_elastic_subset_test COMMAND kv_elastic_subset_test)
+    set_tests_properties(kv_elastic_subset_test PROPERTIES LABELS gpu SKIP_RETURN_CODE 77 TIMEOUT 60)
+  endif()
 
   # `lamina generate` (P2.S6).  The FIRST user-facing program: everything under it is a component, and this is
   # what composes them into a token.  No tokenizer - the prompt arrives as ids - because Gate C1 compares logits

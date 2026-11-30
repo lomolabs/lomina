@@ -172,41 +172,73 @@ void qsa_set_kv_elastic(bool enabled, int64_t init_cells) {
     if (init_cells > 0) g_kv_elastic_init = init_cells;
 }
 bool qsa_kv_elastic() { return g_kv_elastic; }
-int64_t qsa_kv_elastic_cells() {
+namespace {
+// every pool (nullptr) or exactly the listed ones
+template <class F> void each_pool(const std::vector<int32_t>* pools, F f) {
+    if (pools == nullptr) {
+        for (auto& p : g_pools) f(*p);
+        return;
+    }
+    for (const int32_t i : *pools)
+        if (i >= 0 && (size_t) i < g_pools.size()) f(*g_pools[(size_t) i]);
+}
+int64_t cells_of(const std::vector<int32_t>* pools) {
     int64_t cells = std::numeric_limits<int64_t>::max();
-    for (const auto& p : g_pools) cells = std::min<int64_t>(cells, pool_pages_mapped(*p) * p->page_size);
+    each_pool(pools, [&](const ElasticPool& p) { cells = std::min<int64_t>(cells, pool_pages_mapped(p) * p.page_size); });
     return cells;
 }
-int64_t qsa_kv_elastic_need(int64_t cells) {
+int64_t need_of(int64_t cells, const std::vector<int32_t>* pools) {
     const uint64_t G = vmm_granularity();
     int64_t n = 0;
-    for (const auto& p : g_pools) {
-        const int64_t pages = pool_pages(*p, cells);
-        for (size_t a = 0; a < p->off.size(); ++a) {
-            const int64_t c0 = (int64_t) (p->off[a] / G), c1 = c0 + pool_chunks(*p, a, pages);
-            for (int64_t c = c0; c < c1; ++c) n += !p->range.mapped(c);
+    each_pool(pools, [&](const ElasticPool& p) {
+        const int64_t pages = pool_pages(p, cells);
+        for (size_t a = 0; a < p.off.size(); ++a) {
+            const int64_t c0 = (int64_t) (p.off[a] / G), c1 = c0 + pool_chunks(p, a, pages);
+            for (int64_t c = c0; c < c1; ++c) n += !p.range.mapped(c);
         }
-    }
+    });
     return n;
 }
-bool qsa_kv_elastic_grow(int64_t cells, const std::function<VmmChunk()>& take) {
-    for (auto& p : g_pools)
-        if (!pool_grow(*p, cells, take)) return false;
-    return cudaDeviceSynchronize() == cudaSuccess;
+bool grow_of(int64_t cells, const std::function<VmmChunk()>& take, const std::vector<int32_t>* pools) {
+    bool ok = true;
+    each_pool(pools, [&](ElasticPool& p) { ok = ok && pool_grow(p, cells, take); });
+    return ok && cudaDeviceSynchronize() == cudaSuccess;
+}
+int64_t shrink_of(int64_t cells, const std::function<void(VmmChunk)>& give, const std::vector<int32_t>* pools) {
+    const uint64_t G = vmm_granularity();
+    int64_t n = 0;
+    each_pool(pools, [&](ElasticPool& p) {
+        const int64_t pages = pool_pages(p, cells);
+        for (size_t a = 0; a < p.off.size(); ++a) {
+            const int64_t c0 = (int64_t) (p.off[a] / G), c1 = c0 + pool_chunks(p, a, pages);
+            const int64_t end = a + 1 < p.off.size() ? (int64_t) (p.off[a + 1] / G) : p.range.chunks();
+            for (int64_t c = c1; c < end; ++c)
+                if (const VmmChunk h = p.range.unmap(c)) { give(h); ++n; }
+        }
+    });
+    return n;
+}
+}  // namespace
+
+int64_t qsa_kv_elastic_cells() { return cells_of(nullptr); }
+int64_t qsa_kv_elastic_cells(const std::vector<int32_t>& pools) { return cells_of(&pools); }
+int64_t qsa_kv_elastic_need(int64_t cells) { return need_of(cells, nullptr); }
+int64_t qsa_kv_elastic_need(int64_t cells, const std::vector<int32_t>& pools) { return need_of(cells, &pools); }
+bool qsa_kv_elastic_grow(int64_t cells, const std::function<VmmChunk()>& take) { return grow_of(cells, take, nullptr); }
+bool qsa_kv_elastic_grow(int64_t cells, const std::function<VmmChunk()>& take, const std::vector<int32_t>& pools) {
+    return grow_of(cells, take, &pools);
 }
 int64_t qsa_kv_elastic_shrink(int64_t cells, const std::function<void(VmmChunk)>& give) {
-    const uint64_t G = vmm_granularity();
-    int64_t n = 0;
-    for (auto& p : g_pools) {
-        const int64_t pages = pool_pages(*p, cells);
-        for (size_t a = 0; a < p->off.size(); ++a) {
-            const int64_t c0 = (int64_t) (p->off[a] / G), c1 = c0 + pool_chunks(*p, a, pages);
-            const int64_t end = a + 1 < p->off.size() ? (int64_t) (p->off[a + 1] / G) : p->range.chunks();
-            for (int64_t c = c1; c < end; ++c)
-                if (const VmmChunk h = p->range.unmap(c)) { give(h); ++n; }
-        }
-    }
-    return n;
+    return shrink_of(cells, give, nullptr);
+}
+int64_t qsa_kv_elastic_shrink(int64_t cells, const std::function<void(VmmChunk)>& give, const std::vector<int32_t>& pools) {
+    return shrink_of(cells, give, &pools);
+}
+std::vector<int32_t> qsa_kv_elastic_rope_pools() {
+    std::vector<int32_t> r;
+    for (size_t i = 0; i < g_pools.size(); ++i)
+        if (g_pools[i]->fill) r.push_back((int32_t) i);
+    return r;
 }
 uint64_t qsa_kv_elastic_mapped_bytes() {
     uint64_t n = 0;

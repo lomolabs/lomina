@@ -151,6 +151,15 @@ int64_t qsa_kv_elastic_need(int64_t cells);
 bool qsa_kv_elastic_grow(int64_t cells, const std::function<VmmChunk()>& take);
 /// Unmaps the chunks past `cells` cells, each handed to `give`.  Returns how many.
 int64_t qsa_kv_elastic_shrink(int64_t cells, const std::function<void(VmmChunk)>& give);
+/// The same four for a subset of the elastic pools (indices as `QsaState::kv_elastic` holds them): one batch slot's
+/// session and drafter grow and shrink on their own, the other slots' cells stay mapped (LAMINA_BATCH_KV_GROW).  The
+/// subset is exactly the pools listed (an empty one: none; the rotary tables' pool is in no state's index).
+int64_t qsa_kv_elastic_cells(const std::vector<int32_t>& pools);
+int64_t qsa_kv_elastic_need(int64_t cells, const std::vector<int32_t>& pools);
+bool qsa_kv_elastic_grow(int64_t cells, const std::function<VmmChunk()>& take, const std::vector<int32_t>& pools);
+int64_t qsa_kv_elastic_shrink(int64_t cells, const std::function<void(VmmChunk)>& give, const std::vector<int32_t>& pools);
+/// The pools that hold the rotary tables (filled as mapped, shared by the states that borrow them).
+std::vector<int32_t> qsa_kv_elastic_rope_pools();
 /// Physical bytes the elastic pools hold, and what all of them would at the full context.
 uint64_t qsa_kv_elastic_mapped_bytes();
 uint64_t qsa_kv_elastic_full_bytes();
