@@ -23,7 +23,7 @@ struct Out {
     int64_t bucket_gaps = 0;
 };
 
-Out run(bool yield_on, bool mark_after_yield) {
+Out run(bool yield_on, bool mark_after_yield, int windows = 1) {
     struct Channel {
         std::mutex m; std::condition_variable cv; std::deque<std::string> input;
         bool ended = false; size_t pushed = 0, reads = 0;
@@ -79,6 +79,7 @@ Out run(bool yield_on, bool mark_after_yield) {
         return true;
     };
     ops.prefill_yield.ms = yield_on ? 1e-9 : 0;
+    ops.prefill_yield.windows = windows;   // LAMINA_PREFILL_YIELD_WINDOWS: the later windows' gaps are decode gaps
     ops.prefill_yield.prefill = [&](int, int64_t, int64_t, const std::function<bool()>& wanted,
                                     const std::function<bool(std::string&)>& yield, std::string& e) {
         gap.prompt();   // ops.prefill's own mark, at the chunk's start
@@ -106,12 +107,13 @@ Out run(bool yield_on, bool mark_after_yield) {
 }  // namespace
 
 int main() {
-    const Out fixed = run(true, true), unfixed = run(true, false), plain = run(false, true);
-    assert(fixed.rc == 0 && unfixed.rc == 0 && plain.rc == 0);
-    assert(fixed.wrong == 0 && plain.wrong == 0);                  // no counted gap holds prompt work
+    const Out fixed = run(true, true), unfixed = run(true, false), plain = run(false, true), multi = run(true, true, 3);
+    assert(fixed.rc == 0 && unfixed.rc == 0 && plain.rc == 0 && multi.rc == 0);
+    assert(fixed.wrong == 0 && plain.wrong == 0 && multi.wrong == 0);   // no counted gap holds prompt work
+    assert(multi.counted > 0 && multi.bucket_gaps == multi.counted);   // a safe point's later windows: real decode gaps
     assert(fixed.counted > 0 && fixed.bucket_gaps == fixed.counted);   // decode gaps outside reads still count
     assert(unfixed.wrong > 0);   // without the mark after a window inside a chunk, prompt work would be filed as gaps
     std::printf("PASS yield + batch stats: %d decode gaps counted, none over prompt work (without the adapter's mark "
-                "%d of %d would have been); without yields %d, none over prompt work\n",
-                fixed.counted, unfixed.wrong, unfixed.counted, plain.counted);
+                "%d of %d would have been); without yields %d, with 3 windows a safe point %d, none over prompt work\n",
+                fixed.counted, unfixed.wrong, unfixed.counted, plain.counted, multi.counted);
 }

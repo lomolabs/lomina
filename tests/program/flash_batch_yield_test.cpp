@@ -34,6 +34,8 @@ struct Cfg {
     int64_t slot0_max_new = -1; // >= 0: slot 0's own (a slot that ends inside a window)
     int fail_window = -1;       // >= 0: that window fails (an engine error)
     bool cancel_long = false;   // BSTOP 3 while its second chunk is read
+    int windows = 1;            // ops.prefill_yield.windows (LAMINA_PREFILL_YIELD_WINDOWS)
+    double share = 0;           // ops.prefill_yield.share (LAMINA_PREFILL_YIELD_SHARE)
 };
 
 struct Res {
@@ -44,6 +46,7 @@ struct Res {
     std::vector<std::pair<int64_t, int64_t>> long_chunks; // slot 3's prefill calls
     int windows = 0, windows_in_long = 0, max_points_without_window = 0, plain_calls = 0, yield_calls = 0;
     bool reader_in_window = false;
+    bool empty_window = false;   // a window with no row (a safe point's later window after every slot ended)
 };
 
 std::vector<std::string> words(const std::string& line) {
@@ -96,6 +99,7 @@ Res run_case(const Cfg& cfg) {
     ops.prefill = [&](int b, int64_t from, int64_t n, std::string&) { ++res.plain_calls; read(b, from, n); return true; };
     ops.decode = [&](const int* rows, int n, const int32_t* tok, const int64_t* pos, const std::vector<FlashSlot>&,
                      int32_t* out, std::string& e) {
+        if (n <= 0) res.empty_window = true;
         if (res.windows++ == cfg.fail_window) { e = "fixture engine error"; return false; }
         if (reading == 3) { ++res.windows_in_long; points_since = 0; }
         for (auto& p : pending) p.clear();
@@ -122,6 +126,8 @@ Res run_case(const Cfg& cfg) {
         return true;
     };
     ops.prefill_yield.ms = cfg.yield_on ? cfg.yield_ms : 0;
+    ops.prefill_yield.windows = cfg.windows;
+    ops.prefill_yield.share = cfg.share;
     if (cfg.bind_yield)
         ops.prefill_yield.prefill = [&](int b, int64_t from, int64_t n, const std::function<bool()>& wanted,
                                         const std::function<bool(std::string&)>& yield, std::string& e) {
@@ -261,10 +267,45 @@ void switch_gates_scenario() {
 
 }  // namespace
 
+// LAMINA_PREFILL_YIELD_WINDOWS / _SHARE: more windows at a due safe point, the same chunks and per-slot streams
+void multi_window_scenario() {
+    Cfg off; off.peer_max_new = 400;
+    Cfg one = off; one.yield_on = true;
+    Cfg three = one; three.windows = 3;
+    Cfg capped = one; capped.windows = 8; capped.share = 1e-9;   // the share stops every later window at once
+    Cfg wide = one; wide.windows = 3; wide.share = 0.999;        // the windows stay under the share: all three run
+    const Res a = run_case(off), b1 = run_case(one), b3 = run_case(three), bc = run_case(capped), bw = run_case(wide);
+    const std::vector<std::pair<int64_t, int64_t>> want = {{0, 8}, {8, 8}, {16, 8}, {24, 5}};
+    for (const Res* r : {&a, &b1, &b3, &bc, &bw}) {
+        assert(r->rc == 0 && r->long_chunks == want && !r->reader_in_window && !r->empty_window);
+        for (int s = 0; s < 4; ++s) assert(r->fed[s] == a.fed[s] && r->lines[s] == a.lines[s]);
+    }
+    assert(b1.windows_in_long == 4 * 3 && b3.windows_in_long == 4 * 3 * 3);
+    assert(bc.windows_in_long == 4 * 3 && bw.windows_in_long == 4 * 3 * 3);
+    std::printf("PASS prefill yield windows: 1/3 windows a due safe point give %d/%d windows inside the long read; a "
+                "share already reached stops the later ones (%d), one not reached lets them run (%d); the same chunks and "
+                "per-slot streams in all five\n", b1.windows_in_long, b3.windows_in_long, bc.windows_in_long,
+                bw.windows_in_long);
+}
+
+// A safe point's later windows stop once no slot decodes: no window without rows, the streams unchanged
+void windows_end_with_slots_scenario() {
+    Cfg off; off.peer_max_new = 30;
+    Cfg many = off; many.yield_on = true; many.windows = 64;
+    const Res a = run_case(off), b = run_case(many);
+    assert(a.rc == 0 && b.rc == 0 && !b.empty_window && !b.reader_in_window);
+    for (int s = 0; s < 4; ++s) assert(a.fed[s] == b.fed[s] && a.lines[s] == b.lines[s]);
+    assert(b.yield_calls > 0 && b.windows < 4 * 4 * 3 * 64);
+    std::printf("PASS prefill yield windows: 64 a safe point stop when the decoding slots end (%d windows in all, none "
+                "empty), the same streams\n", b.windows);
+}
+
 int main() {
     same_streams_scenario();
     slot_ends_inside_window_scenario();
     cancel_scenario();
     failure_scenario();
     switch_gates_scenario();
+    multi_window_scenario();
+    windows_end_with_slots_scenario();
 }

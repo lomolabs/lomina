@@ -157,8 +157,14 @@ struct FlashBatchOps {
     /// `yield(error)`, which runs one window of the decoding slots once their last window is `ms` old or older.
     /// false from `yield`: that window failed, and the read fails as after a failed window between chunks.  The chunk
     /// boundaries stay where the scheduler cuts them.  Unset or ms <= 0 (default): `prefill` alone, as before it.
+    /// LAMINA_PREFILL_YIELD_WINDOWS=N (default 1): at a safe point where a window is due, up to N windows back to back,
+    /// the later ones only while a slot still decodes; LAMINA_PREFILL_YIELD_SHARE=p (0 < p < 1, default 0: off): the
+    /// later ones also only while this chunk's windows took less than p of its time so far.  The first due window
+    /// always runs (the gap bound); the others are the same windows run sooner.  Scheduling only.
     struct Yield {
         double ms = 0;
+        int windows = 1;
+        double share = 0;
         std::function<bool(int, int64_t, int64_t, const std::function<bool()>&, const std::function<bool(std::string&)>&,
                            std::string&)> prefill;
         bool on() const { return ms > 0 && (bool) prefill; }
@@ -406,18 +412,31 @@ class FlashBatchServe {
         return true;
     }
     // One prompt chunk of slot b, [p0, p0 + n): with FlashBatchOps::prefill_yield, decode windows inside it (counted
-    // in `yields`), else the plain prefill.  Either way the chunk is the one the caller cut.
-    bool read_chunk(int b, int64_t p0, int64_t n, int& yields, std::string& err) {
+    // in `yields`, their wall time added to `yield_ms`), else the plain prefill.  Either way the chunk is the one the
+    // caller cut.
+    bool read_chunk(int b, int64_t p0, int64_t n, int& yields, double& yield_ms, std::string& err) {
         if (!ops_.prefill_yield.on()) return ops_.prefill(b, p0, n, err);
         const std::function<bool()> wanted = [this] {
             return std::any_of(slots_.begin(), slots_.end(), [](const FlashSlot& o) { return o.active; });
         };
-        const std::function<bool(std::string&)> yield = [this, &yields](std::string& e) {
-            if (ms(windowed_) < ops_.prefill_yield.ms) return true;
-            ++yields;
-            return step(e);   // the reading slot is not active: only the decoding slots' rows
+        const Clock::time_point chunk_t0 = Clock::now();
+        double chunk_ms = 0;   // this chunk's windows so far
+        const std::function<bool(std::string&)> yield = [&](std::string& e) {
+            const FlashBatchOps::Yield& y = ops_.prefill_yield;
+            if (ms(windowed_) < y.ms) return true;
+            for (int k = 0; k < std::max(1, y.windows); ++k) {
+                // the later windows of a safe point: while a slot decodes, and under the share when one is set
+                if (k > 0 && (!wanted() || (y.share > 0 && chunk_ms >= y.share * ms(chunk_t0)))) break;
+                const Clock::time_point w0 = Clock::now();
+                ++yields;
+                if (!step(e)) return false;   // the reading slot is not active: only the decoding slots' rows
+                chunk_ms += ms(w0);
+            }
+            return true;
         };
-        return ops_.prefill_yield.prefill(b, p0, n, wanted, yield, err);
+        const bool ok = ops_.prefill_yield.prefill(b, p0, n, wanted, yield, err);
+        yield_ms += chunk_ms;
+        return ok;
     }
     bool request(const InputLine& queued, std::string& err) {
         const std::string& line = queued.text;
@@ -511,11 +530,12 @@ class FlashBatchServe {
                                                                             ops_.turn.tail_role_token) : 0;
         int64_t p0 = reuse;
         int yields = 0;
+        double yield_ms = 0;
         while (p0 < total) {
             if (cancelled(b, s, true)) break;
             int64_t n = std::min(chunk_, total - p0);
             if (cut > p0 && cut < p0 + n) n = cut - p0;
-            if (!read_chunk(b, p0, n, yields, err)) return false;
+            if (!read_chunk(b, p0, n, yields, yield_ms, err)) return false;
             p0 += n;
             if (p0 == cut) save_turn(b, cut);
             const double elapsed = ms(s.started);
@@ -524,8 +544,8 @@ class FlashBatchServe {
             if (!step(err)) return false; // every decoding slot runs between bounded prompt chunks
         }
         if (yields > 0)
-            std::fprintf(stderr, "lamina batch: slot %d read %lld prompt tokens with %d decode windows inside its chunks\n",
-                         b, (long long) (p0 - reuse), yields);
+            std::fprintf(stderr, "lamina batch: slot %d read %lld prompt tokens with %d decode windows inside its chunks "
+                                 "(%.0f ms of them)\n", b, (long long) (p0 - reuse), yields, yield_ms);
         s.prompt_ms = ms(s.started); s.decoded = s.scheduled = Clock::now();
         if (cancelled(b, s, true) || s.request.max_new == 0) {
             serve_print("DONE 0 %zu %.3f 0 %s 0 0 %lld 0 0\n", s.request.prompt.size(), s.prompt_ms,

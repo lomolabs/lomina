@@ -4343,6 +4343,21 @@ int lamina::program::run(int argc, char** argv) {
                 std::fprintf(stderr, "lamina batch: LAMINA_PREFILL_YIELD_MS %s; prompt chunks run whole\n", why);
             } else {
                 ops.prefill_yield.ms = q;
+                // LAMINA_PREFILL_YIELD_WINDOWS=N (1 to 64, default 1): up to N windows at a safe point where one is due;
+                // LAMINA_PREFILL_YIELD_SHARE=p (0 < p < 1): the second and later only while the chunk's windows took
+                // less than p of its time so far.  Scheduling only: the same windows, run sooner (FlashBatchOps::Yield).
+                if (const char* wv = std::getenv("LAMINA_PREFILL_YIELD_WINDOWS"); wv != nullptr && wv[0] != '\0') {
+                    char* wend = nullptr;
+                    const long w = std::strtol(wv, &wend, 10);
+                    if (wend != wv && *wend == '\0' && w >= 1 && w <= 64) ops.prefill_yield.windows = (int) w;
+                    else std::fprintf(stderr, "lamina batch: LAMINA_PREFILL_YIELD_WINDOWS takes 1 to 64; 1\n");
+                }
+                if (const char* pv = std::getenv("LAMINA_PREFILL_YIELD_SHARE"); pv != nullptr && pv[0] != '\0') {
+                    char* pend = nullptr;
+                    const double p = std::strtod(pv, &pend);
+                    if (pend != pv && *pend == '\0' && std::isfinite(p) && p > 0 && p < 1) ops.prefill_yield.share = p;
+                    else std::fprintf(stderr, "lamina batch: LAMINA_PREFILL_YIELD_SHARE takes 0 < p < 1; off\n");
+                }
                 ops.prefill_yield.prefill = [&, plain = ops.prefill](int b, int64_t from, int64_t n,
                                                                     const std::function<bool()>& wanted,
                                                                     const std::function<bool(std::string&)>& yield,
@@ -4363,6 +4378,16 @@ int lamina::program::run(int argc, char** argv) {
                 };
                 std::fprintf(stderr, "lamina batch: prefill yield on: while slots decode, a prompt chunk gives them a window "
                                      "every %.0f ms at its layer and sub-chunk boundaries (LAMINA_PREFILL_YIELD_MS)\n", q);
+                if (ops.prefill_yield.share > 0 && ops.prefill_yield.windows == 1)
+                    std::fprintf(stderr, "lamina batch: LAMINA_PREFILL_YIELD_SHARE bounds the later windows of a safe point: "
+                                         "none with LAMINA_PREFILL_YIELD_WINDOWS=1\n");
+                if (ops.prefill_yield.windows > 1)
+                    std::fprintf(stderr, "lamina batch: prefill yield: up to %d windows each time%s (LAMINA_PREFILL_YIELD_WINDOWS%s)\n",
+                                 ops.prefill_yield.windows,
+                                 ops.prefill_yield.share > 0
+                                     ? (", while they take under " + std::to_string((int) std::lround(100 * ops.prefill_yield.share)) +
+                                        "% of the chunk").c_str() : "",
+                                 ops.prefill_yield.share > 0 ? ", LAMINA_PREFILL_YIELD_SHARE" : "");
             }
         }
         // LAMINA_BATCH_CYCLE=1: the batch MTP adapter in two halves (FlashBatchOps::draft_begin/draft_end), the second
