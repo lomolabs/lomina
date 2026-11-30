@@ -741,8 +741,10 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
         };
         int64_t qsa_index = 0, gdn_index = 0;   // from L0: the session state holds the layers from L0 on
         for (int64_t l = L0; l < L1; ++l) {
-            if (l > L0 && !between_point()) return false;   // the layer before (its experts queued) waited for
-            if (tm) tm_layers.push_back({tm_ev(m.cs)});
+            // the point before a layer: here, or with between.after_copies once its copies ahead are queued (below)
+            const bool copies_first = between.after_copies;
+            if (l > L0 && !copies_first && !between_point()) return false;   // the layer before (its experts queued) waited for
+            if (tm) tm_layers.push_back({copies_first ? nullptr : tm_ev(m.cs)});
             if (on_progress)
                 on_progress(((double) c0 + (double) T * (double) (l - L0) / (double) (L1 - L0)) / (double) n);
             const core::LayerView v(*m.wt, l);
@@ -780,6 +782,10 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
             if (!streamer->prefetch_begin(l, T, m.ex1, err)) return false;
             if (tm && streamer == &m.local && m.local.copy_stream() != nullptr)   // the layer's copies ahead landed
                 tm_layers.back().copies = tm_ev(m.local.copy_stream());
+            if (copies_first) {   // LAMINA_PREFILL_YIELD_COPY_FIRST: the copies go on through the window
+                if (l > L0 && !between_point()) return false;
+                if (tm) tm_layers.back().start = tm_ev(m.cs);
+            }
             mark(kPsPle);
             // ---- the PLE block at layer 1: the key and value projections, then the decode path's per-token
             // arithmetic (the conv reads the previous tokens' normalized rows)

@@ -210,6 +210,9 @@ public:
     struct Between {
         std::function<bool()> wanted;
         std::function<bool(std::string& err)> run;
+        /// LAMINA_PREFILL_YIELD_COPY_FIRST=1: the point before a layer comes after the layer's copies ahead are queued
+        /// (prefetch_begin), so they land during the window instead of after it.  The same copies, earlier.
+        bool after_copies = false;
     } between;
 
     /// The vision path: HOST rows (n_embd floats) indexed by absolute position, read in place of the token

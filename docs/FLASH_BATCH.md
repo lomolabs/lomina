@@ -35,6 +35,7 @@ Default off; 500 in the q6-quad profile. Without the switch a decoding slot wait
   - how late each layer's copies ahead landed after its experts began.
 
   Nothing scheduled, read or computed changes; unset, no event, clock or line.
+- `LAMINA_PREFILL_YIELD_COPY_FIRST=1` (timing only): the safe point before a layer comes after the layer's copies ahead are queued (`ExpertRunner::prefetch_begin`, `Prefill::Between::after_copies`). They then land during a window there instead of after it. Without it the point waits for the previous layer's experts, runs the window, and only then queues the next layer's copies. The copies are the same blobs into the same places, decided from the same frozen residency; only their start moves. It pays only where copies ahead land late, as `copies ahead late` in the timing line shows.
 - Exactness: each window is the same `step()` as one alone. It covers the same active slots, the same fair share and drafts, and the lent experts on the CPU (`--expert-math exact`). `Drive::frozen` holds for all of them, and the reading slot's M-RoPE table is set once after the last. The K/V stage (`LAMINA_KV_FAR_STAGE`) is the prompt path's buffer in the loan: no window reads it, and the frozen tiers write nothing into it, however many windows run. `LAMINA_BATCH_STATS` counts the gaps between one safe point's windows as decode gaps: no prompt work ran between them. After the last, the chunk's work is marked again.
 
 Why the outputs stay the same:

@@ -4407,11 +4407,21 @@ int lamina::program::run(int argc, char** argv) {
                     if (pend != pv && *pend == '\0' && std::isfinite(p) && p > 0 && p < 1) ops.prefill_yield.share = p;
                     else std::fprintf(stderr, "lamina batch: LAMINA_PREFILL_YIELD_SHARE takes 0 < p < 1; off\n");
                 }
+                // LAMINA_PREFILL_YIELD_COPY_FIRST=1: a layer's copies ahead are queued before the window at its start, so
+                // they land during it (Prefill::Between::after_copies).  Timing only: the same copies, earlier.
+                static const bool yield_copies_first = [] {
+                    const char* v = std::getenv("LAMINA_PREFILL_YIELD_COPY_FIRST");
+                    return v != nullptr && v[0] == '1' && v[1] == '\0';
+                }();
+                if (yield_copies_first)
+                    std::fprintf(stderr, "lamina batch: prefill yield: a layer's copies ahead go out before the window at "
+                                         "its start (LAMINA_PREFILL_YIELD_COPY_FIRST=1)\n");
                 ops.prefill_yield.prefill = [&, plain = ops.prefill](int b, int64_t from, int64_t n,
                                                                     const std::function<bool()>& wanted,
                                                                     const std::function<bool(std::string&)>& yield,
                                                                     std::string& e) {
                     prefill.between.wanted = wanted;
+                    prefill.between.after_copies = yield_copies_first;
                     prefill.between.run = [&, b](std::string& ye) {
                         drive.frozen = true;
                         const bool ok = yield(ye);
