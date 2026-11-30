@@ -1,3 +1,6 @@
+#ifdef NDEBUG
+#undef NDEBUG // test checks must remain active in Release builds
+#endif
 // CTest's default Release build defines NDEBUG. Keep the checks and serve.run()
 // active there; the latter is the production scheduler invocation under test.
 #ifdef NDEBUG

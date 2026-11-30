@@ -280,6 +280,14 @@ double engine_silence_s(const json& cfg) {
     return v.get<double>();
 }
 
+bool nonfinite_retry_config(const json& cfg) {
+    if (!cfg.contains("nonfinite_retry")) return true;
+    const json& value = cfg["nonfinite_retry"];
+    if (!value.is_boolean())
+        throw ConfigError("\"nonfinite_retry\" must be true or false, not " + py_repr_value(value));
+    return value.get<bool>();
+}
+
 std::vector<std::string> engine_args(const json& cfg) {
     std::vector<std::string> args = args_of(cfg);
     // #1322: a "vision" section without --vision in the args advertised images and then refused every picture

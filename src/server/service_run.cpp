@@ -3,6 +3,8 @@
 #include "vision.hpp"
 #include "keepawake.hpp"
 #include "service.hpp"
+#include "nonfinite_retry.hpp"
+#include <exception>
 
 #include <algorithm>
 #include <cctype>
@@ -475,7 +477,8 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
         force.reset();
     }
     std::string tail;   // the last characters written (the newlines before a call)
-    bool answered = false, close_retried = false, nf_retried = false, leaving = false, timed_out = false;
+    bool answered = false, close_retried = false, leaving = false, timed_out = false;
+    NonfiniteRetryState nf(nonfinite_retry);
     json timings = nullptr;
     int recovery_count = 0, marker_names = 0;
     std::string reasoning_text;
@@ -594,10 +597,14 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
                       {"file_blobs", jget(last, "file_blobs")}, {"file_mb", jget(last, "file_mb")},
                       {"drafts_offered", jget(last, "drafts_offered")}, {"drafts_accepted", jget(last, "drafts_accepted")}};
             if (truthy(jget(last, "expert_tiers"))) h["expert_tiers"] = last["expert_tiers"];
+            h["nonfinite_failures"] = nf.failures;
+            h["nonfinite_retries"] = nf.retries;
             history.push_back(h);
             while (history.size() > 500) history.pop_front();
             json& t = totals;
             t["requests"] = jint(t["requests"]) + 1;
+            t["nonfinite_failures"] = jint(jget(t, "nonfinite_failures")) + nf.failures;
+            t["nonfinite_retries"] = jint(jget(t, "nonfinite_retries")) + nf.retries;
             t["prompt_tokens"] = jint(t["prompt_tokens"]) + seen;
             t["reused"] = jint(t["reused"]) + jint(jget(last, "reused"));
             t["output_tokens"] = jint(t["output_tokens"]) + n;
@@ -620,6 +627,11 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
                     last_timings = nullptr;
                 }
             }
+            if (!timings.is_object()) timings = json::object();
+            timings["nonfinite_failures"] = nf.failures;
+            timings["nonfinite_retries"] = nf.retries;
+            last_timings = timings;
+            last_timings["at"] = (int64_t) now_s();
             last_request_at = now_s();
             const double now = now_s();
             const double el = now - started;
@@ -721,6 +733,7 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
             std::optional<int32_t> named_marker;
             std::vector<int32_t> seg;
             bool wrap = false, nonfinite = false, opens = false;
+            std::exception_ptr nonfinite_error;
             double last_out = mono_s();
             auto on_token = [&](int32_t t) -> bool {
                 ++n;
@@ -860,6 +873,8 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
                 engine->generate(prompt, max_new - n, sampling, cancel, emb, on_token, on_beat);
             } catch (const EngineNonFinite&) {
                 nonfinite = true;
+                nf.failed();
+                nonfinite_error = std::current_exception();
             } catch (const EngineSilent& e) {   // #481: the STOP was never acknowledged: the engine was given up
                 finish = "error";
                 say_died(e);
@@ -880,8 +895,7 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
             if (leaving) break;
             if (nonfinite && !cancel.is_set()) {
                 // #879: the engine emitted none of the poisoned window's tokens and reads its next prompt from token 0
-                if (n == 0 && !nf_retried) {
-                    nf_retried = true;
+                if (nf.retry_before_first(n)) {
                     segments.resize(segments_before);   // the retry's DONE, not this one's, says what was reused
                     say("[lamina] the engine's logits became non-finite before the first token (#879); it dropped its "
                         "cached state: sending the request again once");
@@ -889,6 +903,10 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
                 }
                 if (n == 0) {
                     finish = "error";
+                    if (!nf.enabled) {
+                        say("[lamina] non-finite logits before the first token (#879); nonfinite_retry is false: preserving the engine error");
+                        std::rethrow_exception(nonfinite_error);
+                    }
                     say("[lamina] the engine's logits became non-finite again on the retry (#879): the request ends "
                         "with an error");
                     throw EngineNonFinite("the model's output became non-finite (NaN) twice in a row (#879); the engine "

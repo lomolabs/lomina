@@ -55,6 +55,7 @@ public:
 
     // ---- configuration (main sets these)
     std::vector<std::string> aliases;
+    bool nonfinite_retry = true;           ///< retry once before the first token after non-finite logits (#879)
     bool answer_room = true, reasoning_close_retry = false, literal_markers = true, codex_compaction_cache = false,
          codex_thread_titles = false;
     int64_t short_opening_tokens = 0;

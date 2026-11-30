@@ -465,7 +465,8 @@ Service::Service(std::shared_ptr<Engine> engine_, const Tokenizer& tok_, std::sh
     started_at = now_s();
     instance_id = random_hex(32);
     totals = {{"since", started_at}, {"requests", 0}, {"prompt_tokens", 0}, {"reused", 0}, {"output_tokens", 0},
-              {"prompt_ms", 0.0}, {"decode_ms", 0.0}, {"drafts_offered", 0}, {"drafts_accepted", 0}};
+              {"prompt_ms", 0.0}, {"decode_ms", 0.0}, {"drafts_offered", 0}, {"drafts_accepted", 0},
+              {"nonfinite_failures", 0}, {"nonfinite_retries", 0}};
     host_names = {"localhost", "127.0.0.1", "::1"};
 }
 

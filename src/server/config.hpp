@@ -40,6 +40,8 @@ std::vector<int> engine_gpus(const json& cfg);
 std::optional<std::vector<std::string>> effort_end_args(const json& cfg, const Tokenizer& tok);
 /// #481: seconds the engine may print nothing during a request (0: no limit); ConfigError for a bad value
 double engine_silence_s(const json& cfg);
+/// Automatic retry after non-finite logits before the first token; absent=true, explicit values must be boolean.
+bool nonfinite_retry_config(const json& cfg);
 /// the engine's arguments: the config's, with what "vision", "parallel" and "expert_profile_save" ask for
 std::vector<std::string> engine_args(const json& cfg);
 /// the model file of the engine's arguments (--native), relative ones the config's cwd's

@@ -296,6 +296,7 @@ public:
 
 private:
     std::vector<std::vector<int32_t>> scripts_;
+    std::vector<bool> nonfinite_scripts_; // exact [[LAMINA_MOCK_NONFINITE]] script, mock engine only
     double delay_;
     bool cycle_;
     size_t turns_ = 0;

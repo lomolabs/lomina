@@ -322,8 +322,10 @@ int run(int argc, char** argv) {
         usage_error("--shutdown-timeout must be in 0..300 seconds");
     if (!a.config.empty()) a.config = u8_str(std::filesystem::absolute(u8_path(a.config)));   // before the change to its cwd
     json cfg = json::object();
+    bool nonfinite_retry = true;
     try {
         if (!a.config.empty()) cfg = read_config(a.config);
+        nonfinite_retry = nonfinite_retry_config(cfg); // refuse invalid types before tokenizer/model loading
     } catch (const ConfigError& e) {
         say_err(std::string("[lamina] ") + e.what());
         return 1;
@@ -495,6 +497,7 @@ int run(int argc, char** argv) {
     const bool fit = a.fit || (!a.no_fit && jget(cfg, "fit_max_tokens") != false);
     Service svc(engine, *tok, tpl, default_model_name(cfg, tok->architecture), vision, sampling_defaults, fit);
     svc.offline = a.offline;
+    svc.nonfinite_retry = nonfinite_retry;
     if (!max_queue.is_null()) svc.max_queue = max_queue.get<int64_t>();
     if (!queue_timeout.is_null()) svc.queue_timeout_s = queue_timeout.get<double>();
     try {
