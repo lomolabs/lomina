@@ -287,3 +287,30 @@ Why every token's arithmetic is unchanged:
   the scenarios with the switch unset (no order asserted). `slot_queue_test` covers the order itself.
 - GPU test: the queue probe, read from the admit lines (claim order of every request in a trial, holders
   included) rather than from first-token order.
+
+## A non-finite fault on concurrent lanes, and `LAMINA_BATCH_CONCURRENT_MIN_ROWS`
+
+**The fault.** A test run (build `d175f877`, near32k + multi, 3 streams at T0) reproduced a non-finite fault. `LAMINA_BATCH_NANSCAN` placed it the same way every time:
+- the first QSA layer, layer 3;
+- group B's first row (window row = the cut);
+- windows of three one-row slot runs, cut 1: group A holds one row, group B two slots of one row each;
+- positions 567 to 1,683.
+
+Bisection:
+
+| `LAMINA_BATCH_CONCURRENT` | `LAMINA_BATCH_SPLIT_MULTI` | Result |
+|---|---|---|
+| off | on | 5 clean runs |
+| on | off | 5 clean runs. A three-slot window is not split then, so these runs had little concurrent exposure, and the two-slot case is not cleared |
+| on | on | faults |
+
+A replay of a faulting window once came out finite and wrong, so the fault can also leave values finite (docs/FLASH_BATCH.md, "Recovering from a non-finite batch window"). The mechanism is not found yet. The per-row, per-group and per-lane buffers in the table above were checked again, and so were the top-k barrier state, which these positions never use (one chunk a query), and the attention scratch's sizing.
+
+**The interim gate.** `LAMINA_BATCH_CONCURRENT_MIN_ROWS=R` (opt-in, 2..8; unset or 1: as before) records a split window on two lanes only when every slot run in it holds at least R rows (`batch_runs_at_least`). Otherwise both groups go on A's lane, as without `LAMINA_BATCH_CONCURRENT`.
+- The decision depends on the layout alone, the window graph's key. `record_window` and the host's ring words in `run()` make it from the same rows, so it is the same every time.
+- A window on one lane computes the same values as on two: the arms with `LAMINA_BATCH_CONCURRENT` off gave the reference hashes.
+- With R = 2, every layout of the observed fault class (a one-row slot run in either group) runs on one lane.
+- A spec-2 window whose slots all carry a draft (2 rows or more each) keeps both lanes.
+- A profile at --spec 1 then never runs concurrently: its cost is "multi on, concurrent off".
+
+Test: `batch_runs_at_least` in `tests/program/flash_batch_test.cpp`.

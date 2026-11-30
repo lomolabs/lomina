@@ -42,6 +42,19 @@ inline int batch_split_groups(const int* slots, int n, bool on, int* cut) {
 /// scratch of its own (docs/CONCURRENCY.md).  Only a batch window split at its slot boundary, with the switch on: the
 /// halves of one sequence (--spec-split, not a batch window) depend on each other and stay on one stream.
 inline bool batch_concurrent_groups(bool batch_mode, int groups, bool on) { return on && batch_mode && groups == 2; }
+/// LAMINA_BATCH_CONCURRENT_MIN_ROWS=R (opt-in, 2..8; unset or 1: every split window, as before): whether every slot run
+/// of a window's `slots` holds at least `min_rows` rows.  A window with a shorter run records both groups on one lane,
+/// as without LAMINA_BATCH_CONCURRENT: the non-finite fault in docs/CONCURRENCY.md came only from concurrent windows with
+/// one-row slot runs.  Decided by the layout alone, which is the window graph's key, so it is the same every time.
+inline bool batch_runs_at_least(const int* slots, int n, int min_rows) {
+    if (min_rows <= 1) return true;
+    for (int t = 0; t < n;) {
+        const int a = t++;
+        while (t < n && slots[t] == slots[a]) ++t;
+        if (t - a < min_rows) return false;
+    }
+    return true;
+}
 /// The doorbell word that ring k of a window of `groups` token groups is rung on.  Ring k is layer k / groups, token
 /// group k % groups: that group's router writes k + 1 there, and the host, which serves the rings in order
 /// k = 0, 1, ..., waits until the word holds at least that.  One word, unless the two groups run concurrently

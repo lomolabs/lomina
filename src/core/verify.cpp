@@ -475,6 +475,13 @@ bool Verifier::set_batch_concurrent(std::string& err) {
     concurrent_ = true;
     std::fprintf(stderr, "lamina verify: concurrent split windows: the second token group's lane takes %.1f KiB\n",
                  (double) count.used / 1024.0);
+    // LAMINA_BATCH_CONCURRENT_MIN_ROWS=R (2..8): only windows whose slot runs all hold R rows or more run concurrently
+    if (const char* v = std::getenv("LAMINA_BATCH_CONCURRENT_MIN_ROWS"); v != nullptr && v[0] >= '2' && v[0] <= '8' &&
+                                                                         v[1] == '\0') {
+        conc_min_rows_ = v[0] - '0';
+        std::fprintf(stderr, "lamina verify: LAMINA_BATCH_CONCURRENT_MIN_ROWS=%d: a split window with a slot run of "
+                             "fewer rows runs its two groups on one lane\n", conc_min_rows_);
+    }
     return true;
 }
 
@@ -535,7 +542,9 @@ bool Verifier::record_window(int T, cudaStream_t origin, std::string& err) {
     const int tb_[2] = {0, cut}, te_[2] = {G == 2 ? cut : T, T};
     groups_[T] = G;
     // LAMINA_BATCH_CONCURRENT: group B on a lane of its own; otherwise both groups on A's, the members, as before
-    const bool conc = batch_concurrent_groups(batch_mode_, G, concurrent_);
+    // (LAMINA_BATCH_CONCURRENT_MIN_ROWS: and only when every slot run holds that many rows; run() decides the same)
+    const bool conc = batch_concurrent_groups(batch_mode_, G, concurrent_) &&
+                      batch_runs_at_least(batch_rows_, T, conc_min_rows_);
     Lane lane_a;
     lane_a.cs = origin; lane_a.side = side_; lane_a.shs = shs_; lane_a.kst = kst_; lane_a.cps = cps_;
     for (int t = 0; t < kMaxGpuTiers; ++t) lane_a.g2s[t] = g2s_[t];
@@ -1453,7 +1462,8 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     // groups' routers then ring in either order.  The rings are still served in the recorded order, k = 0, 1, ...: so
     // the flags the host raises (the CPU's rows, the PCIe share's plan) still only grow, and a group's mapped rows and
     // plan block are written only after its own router rang (docs/CONCURRENCY.md)
-    const bool conc = batch_concurrent_groups(batch_mode_, G, concurrent_);
+    const bool conc = batch_concurrent_groups(batch_mode_, G, concurrent_) &&
+                      batch_runs_at_least(batch_rows_, T, conc_min_rows_);   // (as record_window decided)
     volatile uint32_t* const seq_words[2] = {h_seq_, conc ? h_seq2_ : h_seq_};
     // per GPU tier, a pool whose tier rows came after the CPU's: the host time until they were in
     const volatile uint32_t* late_flag[kMaxGpuTiers] = {};

@@ -351,6 +351,7 @@ private:
         int topk_bank = 0;                            // the QSA top-k's barrier state (qsa_block_topk)
     };
     bool concurrent_ = false;
+    int conc_min_rows_ = 1;   // LAMINA_BATCH_CONCURRENT_MIN_ROWS (set_batch_concurrent; batch_runs_at_least)
     Lane lane_b_;
     void* lane_b_arena_ = nullptr;
     uint32_t* h_seq2_ = nullptr;                      // group B's doorbell word (host; lane_b_.seq its device alias)

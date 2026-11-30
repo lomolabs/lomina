@@ -813,6 +813,14 @@ void concurrent_ring_scenario() {
     assert(!batch_concurrent_groups(false, 2, true));
     assert(!batch_concurrent_groups(true, 1, true));
     assert(!batch_concurrent_groups(true, 2, false));
+    {   // LAMINA_BATCH_CONCURRENT_MIN_ROWS: every slot run at least that long
+        using lamina::core::batch_runs_at_least;
+        const int one_row[3] = {0, 1, 3}, two_rows[6] = {0, 0, 1, 1, 3, 3}, mixed[5] = {0, 0, 1, 2, 2};
+        assert(batch_runs_at_least(one_row, 3, 1) && batch_runs_at_least(one_row, 3, 0));   // off: every window
+        assert(!batch_runs_at_least(one_row, 3, 2));                                         // the fault run's layout
+        assert(batch_runs_at_least(two_rows, 6, 2) && !batch_runs_at_least(two_rows, 6, 3));
+        assert(!batch_runs_at_least(mixed, 5, 2));                                           // one one-row run
+    }
     for (int64_t k = 0; k < 16; ++k) {
         assert(batch_ring_word(k, 2, false) == 0);   // off: the one word, as before the switch
         assert(batch_ring_word(k, 1, false) == 0 && batch_ring_word(k, 1, true) == 0);
