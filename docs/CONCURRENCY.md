@@ -240,3 +240,19 @@ Why every token's arithmetic is unchanged:
    stream with the lane's barrier bank; the wait for the other group's last top-k (`topk_done_`) is made before each
    of them (the same event again, harmless), and the group's own `topk_done_` is recorded after its last one. The
    order stays A(l: its runs) -> B(l: its runs) -> A(l+1), so no two grid-barrier top-k kernels overlap.
+
+## First come, first served slot admission (`LAMINA_QUEUE_FIFO=1`)
+
+- Without it, requests waiting for a batch slot (all slots busy; `max_queue` > 0) wake on `slot_cv_` and the first to
+  take the control lines claims the freed slot: the order is arbitrary (queue probe: 3 of 3 trials out of
+  submission order on q6-dual).
+- With it, a request that finds no claimable slot takes a ticket (`slot_queue_`, under `slot_mu_`). Only the oldest
+  ticket may claim a free slot; a request that finds no queue claims at once. Claiming drops the ticket and wakes the
+  others, so the next ticket can take a second free slot at once. A request that leaves while waiting (cancel, queue
+  deadline, engine error) drops its ticket in a destructor. A request that gave way (yield) and comes back takes a new
+  ticket at the back, as before ("the others waiting then go first").
+- Which slot the oldest ticket gets is unchanged (`pick_slot`: the slot holding its conversation, else an empty one,
+  else the least recently used). Output is unaffected: only the order of admission changes.
+- Not ordered: the solo path when the engine is idle, and the control-line order (`LAMINA_ADMIT_SHORT_FIRST`).
+- Test: the queue probe (holders fill every slot, four waiters at +0/1.5/3/4.5 s, an extra request gets 429;
+  FIFO = first-token order equals submission order in every trial).

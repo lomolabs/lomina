@@ -263,6 +263,10 @@ private:
     std::condition_variable slot_cv_;
     int waiting_ = 0, admitting_ = 0;
     std::list<WaitEntry*> wait_lens_;
+    // LAMINA_QUEUE_FIFO=1: requests waiting for a batch slot take a ticket; only the oldest ticket may
+    // claim a free slot (a request that finds no queue claims at once). Off: the first waiter to wake takes it.
+    std::list<uint64_t> slot_queue_;
+    uint64_t slot_ticket_ = 0;
     int64_t ctl_epoch_ = 0;
     std::timed_mutex ctl_;                 ///< one admission or solo request on the control lines at a time
     std::shared_ptr<LineChannel> ctl_lines_;
