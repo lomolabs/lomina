@@ -508,6 +508,7 @@ bool Verifier::set_batch_concurrent(std::string& err) {
         b.grs = (float*) m.take<uint8_t>(lamina::kernels::fused_gr_scratch_bytes());
         b.hit_scratch = m.take<uint8_t>(lamina::kernels::native_expert_scratch_bytes((int64_t) (T * K), g.n_ff, rotated));
         b.ring_count = m.take<unsigned>(2);
+        if (xk_dev_ != nullptr) b.xk = m.take<uint8_t>(T * (N / 256) * 292);   // as xk_dev_ (batch_exact_rows)
     };
     Bump count;
     carve(count);
@@ -624,7 +625,7 @@ bool Verifier::record_window(int T, cudaStream_t origin, std::string& err) {
     for (int t = 0; t < kMaxGpuTiers; ++t) lane_a.g2s[t] = g2s_[t];
     lane_a.bfork = bfork_; lane_a.bjoin = bjoin_; lane_a.pfork = pfork_; lane_a.pjoin = pjoin_; lane_a.iproj = iproj_;
     lane_a.kjoin = kjoin_; lane_a.cpfork = cpfork_; lane_a.g2fork = g2fork_;
-    lane_a.xq = xq_; lane_a.xil = xil_; lane_a.grs = grs_; lane_a.hit_scratch = hit_scratch_;
+    lane_a.xq = xq_; lane_a.xil = xil_; lane_a.grs = grs_; lane_a.hit_scratch = hit_scratch_; lane_a.xk = xk_dev_;
     lane_a.ring_count = ring_count_; lane_a.seq = m_seq_; lane_a.topk_bank = 0;
     const Lane* const lanes[2] = {&lane_a, conc ? &lane_b_ : &lane_a};
     // the doorbell words, by batch_ring_word (A's lane rings m_seq_, B's its own)
@@ -1196,6 +1197,12 @@ bool Verifier::record_window(int T, cudaStream_t origin, std::string& err) {
         float* hit_out = hit_out_ + (size_t) tb * K * N;
         const auto& lay = lamina::kernels::cpu::expert_layout();
         bool xk_ready = false;   // --expert-math exact: this group's Q8_K rows quantized for the hits
+        // ... and where, `row` bytes a row: in its lane's buffer (B's own when the groups run concurrently), since the
+        // other lane may be at a layer of the other format (batch_exact_rows)
+        auto xk_rows = [&](int64_t row) {
+            const BatchExactRows xr = batch_exact_rows(grp, tb, n, row, conc);
+            return lanes[xr.lane]->xk + xr.first;
+        };
         auto grouped = [&](const Plan& p, const unsigned long long* gp, const int32_t* gs, const int32_t* gn) {
             // the layer's GGUF formats (i-quant gate/up, Q2_0 / IQ4_NL down)
             const auto& f = lay.fmt[(size_t) l];
@@ -1211,15 +1218,13 @@ bool Verifier::record_window(int T, cudaStream_t origin, std::string& err) {
             int64_t xs = (int64_t) (N / 32) * 36;
             if (L.gu_act == 15) {
                 xs = (int64_t) (N / 256) * 292;
-                xa = xk_dev_ + (size_t) tb * (size_t) xs;
-                if (!xk_ready) quantize_q8_K(mixed_ + (size_t) tb * N, xk_dev_ + (size_t) tb * (size_t) xs,
-                                             (int64_t) n * N, cs);
+                xa = xk_rows(xs);
+                if (!xk_ready) quantize_q8_K(mixed_ + (size_t) tb * N, xk_rows(xs), (int64_t) n * N, cs);
                 xk_ready = true;
             } else if (L.gu_act == 8) {
                 xs = (int64_t) (N / 32) * 34;
-                xa = xk_dev_ + (size_t) tb * (size_t) xs;
-                if (!xk_ready) native_quantize_q8_0(mixed_ + (size_t) tb * N, (int64_t) n * N,
-                    xk_dev_ + (size_t) tb * (size_t) xs, cs);
+                xa = xk_rows(xs);
+                if (!xk_ready) native_quantize_q8_0(mixed_ + (size_t) tb * N, (int64_t) n * N, xk_rows(xs), cs);
                 xk_ready = true;
             }
             native_expert_grouped(L, gp, gs, gn, p.dst, p.tok, cap, cap, xa, xs, ln.hit_scratch, hit_out, cs);

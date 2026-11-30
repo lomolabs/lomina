@@ -822,6 +822,27 @@ void concurrent_ring_scenario() {
         assert(batch_runs_at_least(two_rows, 6, 2) && !batch_runs_at_least(two_rows, 6, 3));
         assert(!batch_runs_at_least(mixed, 5, 2));                                           // one one-row run
     }
+    {   // --expert-math exact: the two groups' expert input rows share no byte while the lanes run side by side, A at
+        // one layer and B at another, of either format (UD-Q6_K_XL: Q6_K or Q8_0 gate/up, Q8_K or Q8_0 rows)
+        using lamina::core::batch_exact_rows;
+        const int64_t q8k = 2560 / 256 * 292, q80 = 2560 / 32 * 34, fmt_rows[2] = {q8k, q80}, cap = 8 * q8k;
+        bool one_buffer_overlaps = false;
+        for (int T = 2; T <= 8; ++T)
+            for (int cut = 1; cut < T; ++cut)
+                for (int64_t ra : fmt_rows)
+                    for (int64_t rb : fmt_rows) {
+                        const auto a = batch_exact_rows(0, 0, cut, ra, true), b = batch_exact_rows(1, cut, T - cut, rb, true);
+                        assert(a.lane == 0 && b.lane == 1 && a.last <= cap && b.last <= cap);
+                        assert(a.lane != b.lane || a.last <= b.first || b.last <= a.first);
+                        // one lane: both groups in stream order in the one buffer, at the offsets they always had
+                        const auto a1 = batch_exact_rows(0, 0, cut, ra, false), b1 = batch_exact_rows(1, cut, T - cut, rb, false);
+                        assert(a1.lane == 0 && b1.lane == 0 && b1.first == (int64_t) cut * rb && b1.last <= cap);
+                        one_buffer_overlaps = one_buffer_overlaps || (a1.last > b1.first && b1.last > a1.first);
+                    }
+        // what B's own buffer removes (a layer-2 fault seen in testing): A's Q8_K rows over the head of B's first Q8_0 row
+        assert(one_buffer_overlaps);
+        assert(batch_exact_rows(0, 0, 1, q8k, false).last > batch_exact_rows(1, 1, 1, q80, false).first);
+    }
     for (int64_t k = 0; k < 16; ++k) {
         assert(batch_ring_word(k, 2, false) == 0);   // off: the one word, as before the switch
         assert(batch_ring_word(k, 1, false) == 0 && batch_ring_word(k, 1, true) == 0);

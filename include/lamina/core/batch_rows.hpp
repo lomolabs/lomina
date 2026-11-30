@@ -64,4 +64,15 @@ inline bool batch_runs_at_least(const int* slots, int n, int min_rows) {
 inline int batch_ring_word(int64_t k, int groups, bool concurrent) {
     return concurrent && groups == 2 ? (int) (k % 2) : 0;
 }
+/// --expert-math exact: where token group `grp` (rows [tb, tb + n)) puts the activation rows its GPU experts read,
+/// `row` bytes a row in the layer's format (Q8_K: n_embd / 256 * 292, Q8_0: n_embd / 32 * 34): bytes [first, last) of
+/// lane `lane`'s buffer.  One buffer (the window's, lane 0) while both groups run on one stream, in order.  With the
+/// groups on two lanes (`concurrent`), group B's rows go to B's own buffer (lane 1): the lanes run different layers at
+/// once (A's layer l + 1 beside B's layer l), and tb * row follows each layer's format, so in one buffer A's rows of a
+/// Q8_K layer (to cut * 2920 bytes at n_embd 2560) would cover the head of B's first row of a Q8_0 layer (from
+/// cut * 2720) while B's experts still read it.
+struct BatchExactRows { int lane; int64_t first, last; };
+inline BatchExactRows batch_exact_rows(int grp, int tb, int n, int64_t row, bool concurrent) {
+    return {concurrent && grp == 1 ? 1 : 0, (int64_t) tb * row, (int64_t) (tb + n) * row};
+}
 } // namespace lamina::core

@@ -372,6 +372,7 @@ private:
         uint8_t* xil = nullptr;                       // their interleaved copy
         float* grs = nullptr;                         // the hyper-connection reads' scratch (zeroed: block counters)
         void* hit_scratch = nullptr;                  // the grouped experts' activations
+        uint8_t* xk = nullptr;                        // --expert-math exact: their input rows (batch_exact_rows)
         unsigned* ring_count = nullptr;               // the router's block counter (zeroed)
         uint32_t* seq = nullptr;                      // the doorbell word its routers ring (device alias)
         int topk_bank = 0;                            // the QSA top-k's barrier state (qsa_block_topk)
