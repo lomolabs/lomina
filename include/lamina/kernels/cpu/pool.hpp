@@ -37,6 +37,7 @@
 
 #include "lamina/kernels/cpu/expert.hpp"
 #include "lamina/kernels/cpu/native_expert.hpp"
+#include "lamina/kernels/cpu/numa.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -201,6 +202,17 @@ public:
     /// between.  The same bytes as `run_split_multi_native`.  (After Hardin22/Strata-DualGPU 11b1f25.)
     void run_fused_native(const NativeFmt& f, ExpertJobMulti* jobs, int n, void (*first)(void*) = nullptr,
                           void* ctx = nullptr);
+    /// LAMINA_ARENA_NUMA_SPLIT (numa.hpp): the arena's node ranges (sorted by address) and each thread's node, set once
+    /// before the first layer.  With them the fused layer (run_fused_native) queues each node's experts apart, in the
+    /// same gate/up-then-down order, and a thread drains its own node's queue before the other's: the same parts with
+    /// the same arithmetic, read from local memory where the split allows.  Two nodes only; empty ranges turn it off.
+    void set_numa(std::vector<BlobNodeRange> ranges, std::vector<int> worker_nodes, int host_node);
+    bool numa_on() const { return !numa_ranges_.empty(); }
+    /// Fused-layer parts run with the NUMA split, and those a thread took from the other node's queue (the imbalance
+    /// the split's stealing absorbed).
+    uint64_t numa_parts() const { return numa_parts_.load(std::memory_order_relaxed); }
+    uint64_t numa_stolen() const { return numa_stolen_.load(std::memory_order_relaxed); }
+
     /// The native runs' phases, accumulated ms: gate/up rows, the intermediate quantization, down rows.
     double ms_multi_gu = 0, ms_multi_q = 0, ms_multi_down = 0;
     int64_t multi_bytes = 0;
@@ -289,6 +301,20 @@ private:
     void native_gu_part(int e, int r0, int r1);
     void native_quant_part(int e);
     void native_down_part(int e, int r0, int r1);
+    // the fused layer's task `i` of the queue holding experts ford_[off, off + n): gate/up parts, then down parts
+    void fused_task(int off, int n, uint32_t i);
+    void drain_fused_numa(int id);
+    // the NUMA split (set_numa): ranges, threads' nodes, and the current fused phase's two queues
+    std::vector<BlobNodeRange> numa_ranges_;
+    std::vector<int> worker_node_;
+    int host_node_ = 0;
+    bool fnuma_ = false;
+    int fq_n_[2] = {0, 0}, fq_off_[2] = {0, 0};
+    uint32_t fq_len_[2] = {0, 0};
+    std::vector<int> ford_;   // the experts in queue order: node 0's, then node 1's (kMaxSplitMulti, no allocation per layer)
+    struct alignas(64) Head { std::atomic<uint32_t> v{0}; };
+    Head fhead_[2];
+    std::atomic<uint64_t> numa_parts_{0}, numa_stolen_{0};
 };
 #ifdef _MSC_VER
 #pragma warning(pop)

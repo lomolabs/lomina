@@ -299,6 +299,7 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, std::vector<int
     split_.resize((size_t) kMaxSplit);
     split_multi_.resize((size_t) kMaxSplitMulti);
     fstate_.reset(new FusedState[(size_t) kMaxSplitMulti]);
+    ford_.resize((size_t) kMaxSplitMulti);
     threads_.reserve((size_t) n_);
     for (int i = 0; i < n_; ++i) {
         const int core = pin ? (i < (int) cores.size() ? cores[(size_t) i] : -1) : -1;
@@ -395,6 +396,11 @@ void ExpertPool::close_phase() {
 }
 
 void ExpertPool::drain(int id, ExpertScratch& scratch) {
+    if (mode_ == 7 && fnuma_) {
+        (void) scratch;
+        drain_fused_numa(id);
+        return;
+    }
     (void) id;
 #if !LAMINA_X86
     (void) scratch;
@@ -579,11 +585,74 @@ void ExpertPool::run_fused_native(const NativeFmt& f, ExpertJobMulti* jobs, int 
         fstate_[(size_t) e].gu_done.store(0, std::memory_order_relaxed);
         fstate_[(size_t) e].ready.store(0, std::memory_order_relaxed);
     }
+    fnuma_ = !numa_ranges_.empty();
+    if (fnuma_) {   // node 1's experts after node 0's (and the unplaced ones), each queue in expert order
+        int8_t node[kMaxSplitMulti];
+        int k = 0;
+        for (int e = 0; e < n; ++e) {
+            node[e] = (int8_t) (node_of(numa_ranges_, jobs[e].blob) == 1 ? 1 : 0);
+            if (node[e] == 0) ford_[(size_t) k++] = e;
+        }
+        fq_n_[0] = k;
+        for (int e = 0; e < n; ++e)
+            if (node[e] == 1) ford_[(size_t) k++] = e;
+        fq_n_[1] = n - fq_n_[0];
+        fq_off_[0] = 0;
+        fq_off_[1] = fq_n_[0];
+        for (int q = 0; q < 2; ++q) {
+            fq_len_[q] = (uint32_t) (fq_n_[q] * (fa_ + fb_));
+            fhead_[q].v.store(0, std::memory_order_relaxed);
+        }
+    }
     run_phase(7, n * fa_ + n * fb_, first, ctx);
+    fnuma_ = false;
     ms_multi_gu += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     multi_bytes += (int64_t) n * (int64_t) f.bytes;
     mode_ = 0;
     ms_drain_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+}
+
+void ExpertPool::set_numa(std::vector<BlobNodeRange> ranges, std::vector<int> worker_nodes, int host_node) {
+    std::sort(ranges.begin(), ranges.end(), [](const BlobNodeRange& a, const BlobNodeRange& b) { return a.lo < b.lo; });
+    numa_ranges_ = std::move(ranges);
+    worker_node_ = std::move(worker_nodes);
+    host_node_ = host_node;
+}
+
+void ExpertPool::fused_task(int off, int n, uint32_t i) {
+    const int na = n * fa_;
+    if ((int) i < na) {
+        const int e = ford_[(size_t) (off + (int) i / fa_)], part = (int) i % fa_, ff = (int) nfmt_->n_ff;
+        native_gu_part(e, ff * part / fa_, ff * (part + 1) / fa_);
+        if (fstate_[(size_t) e].gu_done.fetch_add(1, std::memory_order_acq_rel) + 1 == fa_) {
+            native_quant_part(e);
+            fstate_[(size_t) e].ready.store(1, std::memory_order_release);
+        }
+    } else {
+        const int j = (int) i - na, e = ford_[(size_t) (off + j / fb_)], part = j % fb_, he = (int) nfmt_->n_embd;
+        // every gate/up part of `e` is earlier in this queue, so it has been claimed and is running: the wait ends
+        while (fstate_[(size_t) e].ready.load(std::memory_order_acquire) == 0) cpu_relax();
+        native_down_part(e, he * part / fb_, he * (part + 1) / fb_);
+    }
+}
+
+void ExpertPool::drain_fused_numa(int id) {
+    const int node = id < 0 ? host_node_ : (id < (int) worker_node_.size() ? worker_node_[(size_t) id] : 0);
+    const int own = node == 1 ? 1 : 0;
+    uint64_t parts = 0, stolen = 0;
+    for (int pass = 0; pass < 2; ++pass) {   // the own node's queue, then the other's
+        const int q = pass == 0 ? own : 1 - own;
+        for (;;) {
+            const uint32_t i = fhead_[q].v.fetch_add(1, std::memory_order_relaxed);
+            if (i >= fq_len_[q]) break;
+            fused_task(fq_off_[q], fq_n_[q], i);
+            ++parts;
+            stolen += (uint64_t) pass;
+            done_.fetch_add(1, std::memory_order_release);
+        }
+    }
+    if (parts != 0) numa_parts_.fetch_add(parts, std::memory_order_relaxed);
+    if (stolen != 0) numa_stolen_.fetch_add(stolen, std::memory_order_relaxed);
 }
 
 void ExpertPool::run(ExpertJob* jobs, int n) {

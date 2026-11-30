@@ -742,6 +742,36 @@ bool ArenaExpertSource::open(int64_t n_layers, int64_t n_expert, int threads, st
                 else
                     std::fprintf(stderr, "lamina: expert arena of %.1f GiB advised to 2 MiB huge pages\n", (double) total / (1ull << 30));
             }
+            // LAMINA_ARENA_NUMA_SPLIT=1 (opt-in, two-node hosts; numa.hpp): before anything touches the arena, each
+            // layer's first half of experts prefers node 0 and the rest node 1, on whole 2 MiB pages (the layers start
+            // on them), overriding the process's interleave for these pages only.  The pool's fused layer then gives
+            // each thread its own node's experts first.  Where a bind is refused the arena keeps the process policy.
+            const char* split_env = std::getenv("LAMINA_ARENA_NUMA_SPLIT");
+            if (split_env != nullptr && std::strcmp(split_env, "1") == 0) {
+                if (lamina::kernels::cpu::numa_nodes() != 2) {
+                    std::fprintf(stderr, "lamina: LAMINA_ARENA_NUMA_SPLIT needs two NUMA nodes (%d here): the arena keeps the process policy\n",
+                                 lamina::kernels::cpu::numa_nodes());
+                } else {
+                    bool ok = true;
+                    for (int64_t l = 0; l < n_layers && ok; ++l) {
+                        uint8_t* lo = base + at[(size_t) l];
+                        const uint64_t size = (l + 1 < n_layers ? at[(size_t) l + 1] : total) - at[(size_t) l];
+                        const uint64_t half = (uint64_t) (kept[(size_t) l] / 2) * lay.blob_bytes(l);
+                        const uint64_t cut = std::min(size, (half + kAlign - 1) / kAlign * kAlign);
+                        ok = (cut == 0 || lamina::kernels::cpu::numa_prefer(lo, (size_t) cut, 0)) &&
+                             (cut == size || lamina::kernels::cpu::numa_prefer(lo + cut, (size_t) (size - cut), 1));
+                        if (cut > 0) numa_ranges_.push_back({lo, lo + cut, 0});
+                        if (cut < size) numa_ranges_.push_back({lo + cut, lo + size, 1});
+                    }
+                    if (!ok) {
+                        numa_ranges_.clear();
+                        std::fprintf(stderr, "lamina: the kernel refused the arena's NUMA binding: it keeps the process policy\n");
+                    } else {
+                        std::fprintf(stderr, "lamina: expert arena split over 2 NUMA nodes (%zu ranges, each layer half on each)\n",
+                                     numa_ranges_.size());
+                    }
+                }
+            }
             for (int64_t l = 0; l < n_layers; ++l) layer_base_.push_back(base + at[(size_t) l]);
         }
     }
@@ -927,6 +957,7 @@ bool ArenaExpertSource::open(int64_t n_layers, int64_t n_expert, int threads, st
 void ArenaExpertSource::close() {
     for (uint8_t* p : blocks_) cudaFreeHost(p);
     blocks_.clear();
+    numa_ranges_.clear();
 #if !defined(_WIN32)
     for (const auto& r : registered_) (void) cudaHostUnregister(r.first);
     registered_.clear();

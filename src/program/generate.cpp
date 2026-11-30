@@ -2385,6 +2385,30 @@ int lamina::program::run(int argc, char** argv) {
     lamina::kernels::cpu::ExpertPool pool(o.pool_workers, /*pin=*/true, /*host_works=*/true,
                                           placement.workers());
     const lamina::kernels::cpu::HostPin host_pin(placement.host());   // the core the workers leave it
+    // LAMINA_ARENA_NUMA_SPLIT=1: the arena's node ranges (ArenaExpertSource::open bound them before loading) and each
+    // thread's node go to the pool, whose fused layer then gives each thread its own node's experts first.  The pages'
+    // actual nodes are sampled once: a refused or overflowed preference shows here rather than as a slow decode.
+    if (srcp == &arena_src && !arena_src.numa_ranges().empty()) {
+        namespace kc = lamina::kernels::cpu;
+        std::vector<int> nodes;
+        int per[2] = {0, 0};
+        for (int i = 0; i < pool.workers(); ++i) {
+            const int cpu = i < (int) placement.workers().size() ? placement.workers()[(size_t) i] : -1;
+            nodes.push_back(kc::cpu_numa_node(cpu));
+            if (nodes.back() == 0 || nodes.back() == 1) ++per[nodes.back()];
+        }
+        const int host_node = kc::cpu_numa_node(placement.host());
+        int64_t sampled = 0, on_node = 0;
+        for (const kc::BlobNodeRange& r : arena_src.numa_ranges())
+            for (const uint8_t* p : {r.lo, r.lo + (r.hi - r.lo) / 2, r.hi - 4096}) {
+                ++sampled;
+                on_node += kc::numa_node_of(p) == r.node;
+            }
+        pool.set_numa(arena_src.numa_ranges(), std::move(nodes), host_node);
+        std::fprintf(stderr, "lamina: NUMA split: %d pool workers on node 0, %d on node 1, the host thread on node %d; "
+                             "%lld of %lld sampled arena pages on their node\n",
+                     per[0], per[1], host_node, (long long) on_node, (long long) sampled);
+    }
     std::fprintf(stderr, "lamina: session is up; locating the head\n");
     const lamina::core::WeightRef* wo = wt.find("output.weight");
     if (wo == nullptr) { std::fprintf(stderr, "lamina: output.weight is missing\n"); return 1; }

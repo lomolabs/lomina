@@ -253,6 +253,9 @@ public:
     bool read_file_blob(int64_t layer, int64_t expert, uint8_t* dst, std::string& err) const;
     /// The bytes the arena left out (set_vram_only).
     uint64_t vram_only_bytes() const { return vram_only_bytes_; }
+    /// LAMINA_ARENA_NUMA_SPLIT=1 on a two-node host: each layer's experts bound half to each node before the first
+    /// touch (numa.hpp), as address ranges sorted by address; empty otherwise (the pages follow the process policy).
+    const std::vector<lamina::kernels::cpu::BlobNodeRange>& numa_ranges() const { return numa_ranges_; }
     /// --arena-place (off by default: for RAM whose regions read at different rates, as unpaired DIMMs make):
     /// times each blob's place in the pinned blocks (every physical core reading it; the slow ones again), then swaps
     /// the experts on no GPU out of the slow places with GPU-resident ones in fast places of the same size, in any
@@ -284,6 +287,7 @@ private:
     /// first: ~16 s for 55 GiB).  The layers past the first refused registration are locked resident instead.
     void* anon_ = nullptr;
     uint64_t anon_bytes_ = 0;
+    std::vector<lamina::kernels::cpu::BlobNodeRange> numa_ranges_;
     std::vector<std::pair<uint8_t*, uint64_t>> registered_;
     uint8_t* anon_lock_ = nullptr;
     uint64_t anon_lock_bytes_ = 0;
