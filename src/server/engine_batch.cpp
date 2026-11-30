@@ -53,6 +53,27 @@ int64_t admit_short_first() {
 /// the consumer stopped reading (a stop token, a stop string, a client that left): the request ends early
 struct ConsumerLeft {};
 
+/// What of `prompt` a slot that holds `h` (the tokens its sessions were fed) serves: all of h when the prompt continues
+/// it (the engine resumes it, LAMINA_BATCH_SLOT_RESUME), else its turn checkpoint - the last <|im_start|> in h, when the
+/// prompt agrees with h up to it (#2518); with the engine's turn reuse (`turn_token`) the prompt must have that token
+/// there too, as the engine checks (its drafter's cell before it is paired with it); 0: nothing.  A hint: the engine
+/// decides from what it holds itself (a --tail-role-token turn moves its checkpoint one turn earlier).
+size_t held_serves(const std::vector<int32_t>& h, const std::vector<int32_t>& prompt, bool turn_token) {
+    if (h.empty()) return 0;
+    if (h.size() < prompt.size() && std::equal(h.begin(), h.end(), prompt.begin())) return h.size();
+    const auto rit = std::find(h.rbegin(), h.rend(), kTurnId);
+    const size_t k = rit == h.rend() ? 0 : (size_t) (h.rend() - rit) - 1;
+    return k > 0 && k < prompt.size() && std::equal(h.begin(), h.begin() + (ptrdiff_t) k + (turn_token ? 1 : 0), prompt.begin())
+               ? k : 0;
+}
+
+/// LAMINA_BATCH_TURN_REUSE: the engine keeps turn checkpoints per slot (it says so: INFO turn_reuse=N), or this server
+/// was started with LAMINA_BATCH_TURN_REUSE=1.  Without it the slot choice and the held tokens are as before it.
+bool turn_reuse_on(const json& info) {
+    const char* v = std::getenv("LAMINA_BATCH_TURN_REUSE");
+    return truthy(jget(info, "turn_reuse")) || (v != nullptr && std::string(v) == "1");
+}
+
 thread_local json tl_last = json::object();
 thread_local uint64_t tl_dones = 0;
 
@@ -511,16 +532,10 @@ std::optional<int> LaminaEngine::pick_slot(const std::vector<int32_t>& prompt) {
     for (const int b : slot_order_)
         if (!(*slot_busy_)[(size_t) b]) free.push_back(b);
     if (free.empty()) return std::nullopt;
-    auto held_prefix = [&](int b) -> size_t {
-        // what of the prompt the slot's cache serves: its whole held stream when this prompt continues it, else its turn
-        // checkpoint (the last <|im_start|>: the chat's next turn agrees with it up to there, #2518)
-        const std::vector<int32_t>& h = (*slot_held_)[(size_t) b];
-        if (h.empty()) return 0;
-        if (h.size() < prompt.size() && std::equal(h.begin(), h.end(), prompt.begin())) return h.size();
-        const auto rit = std::find(h.rbegin(), h.rend(), kTurnId);
-        const size_t k = rit == h.rend() ? 0 : (size_t) (h.rend() - rit) - 1;
-        return k > 0 && k < prompt.size() && std::equal(h.begin(), h.begin() + (ptrdiff_t) k, prompt.begin()) ? k : 0;
-    };
+    // what of the prompt the slot's cache serves: its whole held stream when this prompt continues it, else its turn
+    // checkpoint (held_serves)
+    const bool turn_token = turn_reuse_on(info());
+    auto held_prefix = [&](int b) -> size_t { return held_serves((*slot_held_)[(size_t) b], prompt, turn_token); };
     int best = free[0];
     for (const int b : free)
         if (held_prefix(b) > held_prefix(best)) best = b;
@@ -675,12 +690,28 @@ void LaminaEngine::generate_batched(const std::vector<int32_t>& ids, int64_t max
                 holding = true;
                 born = gen_;
             }
+            // LAMINA_BATCH_TURN_REUSE (turn_reuse_on): every slot keeps its conversation's turn checkpoints, and the solo
+            // path always runs in the engine's slot 0.  A lone request is admitted into the slot pick_slot chooses
+            // instead when that is another one: the slot that serves its conversation, or a free one while slot 0 holds
+            // another conversation - which then stays for its own next turn.  (A lone slot decodes with the whole
+            // eight-row window, as the solo path does.)  Off: every lone request goes solo, as before.
+            const bool turn_reuse = turn_reuse_on(info());
             bool alone;
             {
                 std::lock_guard<std::mutex> lk(slot_mu_);
                 alone = std::none_of(slot_busy_->begin(), slot_busy_->end(), [](bool b) { return b; }) && waiting_ == 0;
+                if (alone && left > 1 && turn_reuse && embeddings.empty() && !slot_busy_->empty()) {
+                    const std::optional<int> pick = pick_slot(prompt);
+                    alone = !pick || *pick == 0;
+                }
             }
             if (alone && left > 1) {
+                // with turn reuse, what the engine's slot 0 holds after this leg (below); until then it is this leg's
+                const size_t out0 = out.size();
+                if (turn_reuse) {
+                    std::lock_guard<std::mutex> lk(slot_mu_);
+                    if (!slot_busy_->empty()) (*slot_held_)[0].clear();
+                }
                 const std::string head = embeddings.empty() ? "GEN " + std::to_string(left) + keys
                                                             : "GENI " + std::to_string(left) + keys + " " + embeddings;
                 last_done_.clear();   // (#879: this request's DONE decides below)
@@ -726,8 +757,22 @@ void LaminaEngine::generate_batched(const std::vector<int32_t>& ids, int64_t max
                     const std::string finish = jstr(tl_last, "finish");
                     left = max_new - (int64_t) out.size();
                     if (cancel.is_set() || left <= 0 || finish == "stop" || finish == "length" ||
-                        (!out.empty() && kEosIds.count(out.back())))
+                        (!out.empty() && kEosIds.count(out.back()))) {
+                        // the engine keeps a text request's stream in slot 0 when it ends normally: its prompt and every
+                        // token fed (all but the last one), as a slot's after its BDONE; pick_slot gives it back to the
+                        // conversation's next turn
+                        if (turn_reuse && embeddings.empty() && !cancel.is_set() && (finish == "stop" || finish == "length") &&
+                            out.size() > out0) {
+                            std::lock_guard<std::mutex> lk(slot_mu_);
+                            if (!slot_busy_->empty() && !(*slot_busy_)[0]) {
+                                std::vector<int32_t> h = prompt;
+                                h.insert(h.end(), out.begin() + (ptrdiff_t) out0, out.end() - 1);
+                                (*slot_held_)[0] = std::move(h);
+                                slot_used_[0] = wall();
+                            }
+                        }
                         return;
+                    }
                     if (reused0.is_null()) reused0 = jget(tl_last, "reused");
                     carry_leg(carry, tl_last);   // #1869: the slot's admission and BDONE replace these figures
                     prompt = ids;                // promoted: it continues in a batch slot from here
