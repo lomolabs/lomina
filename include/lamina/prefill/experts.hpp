@@ -95,6 +95,8 @@ public:
     /// Remote: pinned [max_chunk, n_embd]: the MoE input goes in here, the sums come out here (both FP16).
     uint16_t* host_input() const;
     uint16_t* host_sum() const;
+    /// The stream its copies (ahead and staged) go on, or null (LAMINA_PREFILL_TIMING's event after a layer's copies).
+    cudaStream_t copy_stream() const;
     /// Remote: its input comes from `host`, another remote runner's host_input (the stage's GPU fills it once for all
     /// of them), in place of a buffer of its own.  After init.
     void set_host_input(uint16_t* host);

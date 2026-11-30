@@ -239,6 +239,7 @@ struct Prefill::Impl {
     // set_pacing: the sections of work queued on its GPU ahead of it (0: as fast as the host goes), an event a section
     int pacing = 0;
     std::vector<cudaEvent_t> pace_ev;
+    std::vector<cudaEvent_t> tev;   // LAMINA_PREFILL_TIMING: timing events, created on first use and kept
     uint64_t pace_at = 0;
     // LAMINA_KV_FAR_STAGE: the stage's sizes for this session (none: off), and whether the next binding carves it
     StageSizes stage;
@@ -255,7 +256,7 @@ Prefill::~Prefill() {
     if (m.xsum) cudaStreamSynchronize(m.xsum);
     if (m.ev_mixed) cudaEventDestroy(m.ev_mixed);
     if (m.ev_routed) cudaEventDestroy(m.ev_routed);
-    for (auto* v : {&m.ev_in, &m.ev_piece, &m.ev_written, &m.ev_out, &m.pace_ev})
+    for (auto* v : {&m.ev_in, &m.ev_piece, &m.ev_written, &m.ev_out, &m.pace_ev, &m.tev})
         for (cudaEvent_t e : *v) if (e) cudaEventDestroy(e);
     if (m.xfer) cudaStreamDestroy(m.xfer);
     if (m.xsum) cudaStreamDestroy(m.xsum);
@@ -624,13 +625,43 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
     // `between` (LAMINA_PREFILL_YIELD_MS): at a safe point, when wanted, this stream's queued work is waited for and the
     // caller's work runs; never while the PLE rows' read is on its thread (the table serves one reader at a time).
     // The chunk's own launches after it are the ones it would have queued anyway.
-    auto between_point = [&]() -> bool {
+    // LAMINA_PREFILL_TIMING (PrefillTiming, counters only): events from the pool, per layer and per wanted safe point,
+    // read back once the stream is done (the end of run)
+    const bool tm = timing.on;
+    const auto tm_t0 = Clock::now();
+    size_t tm_used = 0;
+    auto tm_ev = [&](cudaStream_t st) -> cudaEvent_t {
+        if (!tm) return nullptr;
+        if (tm_used == m.tev.size()) {
+            cudaEvent_t e = nullptr;
+            if (cudaEventCreate(&e) != cudaSuccess) { (void) cudaGetLastError(); return nullptr; }
+            m.tev.push_back(e);
+        }
+        cudaEvent_t e = m.tev[tm_used++];
+        cudaEventRecord(e, st);
+        return e;
+    };
+    struct TmLayer { cudaEvent_t start = nullptr, routed = nullptr, experts = nullptr, done = nullptr, copies = nullptr; };
+    std::vector<TmLayer> tm_layers;
+    std::vector<std::pair<cudaEvent_t, cudaEvent_t>> tm_points[2];   // wanted safe points: [0] sub-chunk, [1] the others
+    cudaEvent_t tm_tail = nullptr;
+    auto between_point = [&](int kind = 1) -> bool {
         if (!between.wanted || !between.run || ple_read.th.joinable() || !between.wanted()) return true;
+        const cudaEvent_t e0 = tm_ev(m.cs);
+        const auto h0 = Clock::now();
         if (cudaStreamSynchronize(m.cs) != cudaSuccess) {
             err = std::string("prefill: ") + cudaGetErrorString(cudaGetLastError());
             return false;
         }
-        return between.run(err);
+        const auto h1 = Clock::now();
+        const bool ok = between.run(err);
+        if (tm) {
+            ++timing.points;
+            timing.point_wait_ms += std::chrono::duration<double, std::milli>(h1 - h0).count();
+            timing.between_ms += std::chrono::duration<double, std::milli>(Clock::now() - h1).count();
+            tm_points[kind == 0 ? 0 : 1].push_back({e0, tm_ev(m.cs)});
+        }
+        return ok;
     };
 
     static const bool trace = std::getenv("LAMINA_TRACE") != nullptr;
@@ -711,6 +742,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
         int64_t qsa_index = 0, gdn_index = 0;   // from L0: the session state holds the layers from L0 on
         for (int64_t l = L0; l < L1; ++l) {
             if (l > L0 && !between_point()) return false;   // the layer before (its experts queued) waited for
+            if (tm) tm_layers.push_back({tm_ev(m.cs)});
             if (on_progress)
                 on_progress(((double) c0 + (double) T * (double) (l - L0) / (double) (L1 - L0)) / (double) n);
             const core::LayerView v(*m.wt, l);
@@ -746,6 +778,8 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                 if (!held && (m.shifted[(size_t) e] || helper_of(e) < 0)) m.ex1.push_back(e);
             }
             if (!streamer->prefetch_begin(l, T, m.ex1, err)) return false;
+            if (tm && streamer == &m.local && m.local.copy_stream() != nullptr)   // the layer's copies ahead landed
+                tm_layers.back().copies = tm_ev(m.local.copy_stream());
             mark(kPsPle);
             // ---- the PLE block at layer 1: the key and value projections, then the decode path's per-token
             // arithmetic (the conv reads the previous tokens' normalized rows)
@@ -803,7 +837,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                 }
             // ================ per sub-chunk: the mixer half, then the FFN half up to the routing ================
             for (int64_t t0 = 0; t0 < T; t0 += SUB) {
-                if (t0 > 0 && !between_point()) return false;   // the sub-chunks before waited for
+                if (t0 > 0 && !between_point(0)) return false;   // the sub-chunks before waited for
                 const int64_t P = std::min(SUB, T - t0), pp = p0 + t0;
                 uint16_t* mixed_h = b.mixed_h + t0 * N;
                 if (l == L0 && !residual_in(t0, P)) return false;
@@ -966,6 +1000,8 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
             // memory (queued ahead, its copy would hold up that GPU's copy engine, which runs copies in submission
             // order, whatever their stream), and the copies ahead, at most two pieces queued
             cudaEventRecord(m.ev_routed, m.cs);
+            if (tm) tm_layers.back().routed = tm_ev(m.cs);
+            const auto tm_r0 = Clock::now();
             const int64_t n_sub = (T + SUB - 1) / SUB;
             int64_t k_in = m.offload || !m.helpers.empty() ? 0 : n_sub;
             for (;;) {
@@ -1002,7 +1038,9 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                 err = std::string("prefill: ") + cudaGetErrorString(cudaGetLastError());
                 return false;
             }
+            if (tm) timing.route_wait_ms += std::chrono::duration<double, std::milli>(Clock::now() - tm_r0).count();
             if (!between_point()) return false;   // the routing is in host memory; the experts not yet queued
+            if (tm) tm_layers.back().experts = tm_ev(m.cs);
             mark(kPsExperts);
             // group the (token, k) entries by expert: this GPU takes the experts its cache holds (all of them without
             // a second GPU), the second GPU the others
@@ -1111,6 +1149,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                     cudaEventRecord(m.ev_piece[(size_t) (t0 / SUB)], m.xsum);
                 }
             }
+            if (tm) tm_layers.back().done = tm_ev(m.cs);
             pending = true;
             const core::WeightRef* cv = v.get("cvec");
             pending_cv = cv != nullptr ? (const float*) cv->data : nullptr;
@@ -1137,6 +1176,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
         }
         if (on_final && L1 == g.n_layers) on_final(b.R, T, p0, m.cs);
         if (drafter != nullptr && !draft_pass(tokens + c0, T, p0)) return false;
+        if (tm) tm_tail = tm_ev(m.cs);
         if (profile) {
             mark(kPsPle);
             cudaEventSynchronize(ev.back().second);
@@ -1162,6 +1202,30 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
     stats_.experts_resident = m.local.experts_resident;
     stats_.ms_experts_host = m.local.ms_host;
     stats_.ms_total += core::ms_since(t_start);
+    if (tm) {   // LAMINA_PREFILL_TIMING: the events are done (the stream is; the copies' are waited for)
+        auto span = [](cudaEvent_t a, cudaEvent_t b) -> double {
+            float x = 0;
+            if (a == nullptr || b == nullptr || cudaEventSynchronize(b) != cudaSuccess ||
+                cudaEventElapsedTime(&x, a, b) != cudaSuccess) {
+                (void) cudaGetLastError();
+                return 0.0;
+            }
+            return (double) x;
+        };
+        for (size_t i = 0; i < tm_layers.size(); ++i) {
+            const TmLayer& y = tm_layers[i];
+            timing.mixer_ms += span(y.start, y.routed);
+            timing.gap_ms += span(y.routed, y.experts);
+            timing.experts_ms += span(y.experts, y.done);
+            if (i + 1 < tm_layers.size()) timing.gap_ms += span(y.done, tm_layers[i + 1].start);
+            if (y.copies != nullptr) timing.copy_late_ms += std::max(0.0, span(y.experts, y.copies));
+        }
+        if (!tm_layers.empty()) timing.tail_ms += span(tm_layers.back().done, tm_tail);
+        for (const auto& [a, b] : tm_points[0]) timing.idle_sub_ms += span(a, b);
+        for (const auto& [a, b] : tm_points[1]) timing.idle_edge_ms += span(a, b);
+        timing.layers += (int64_t) tm_layers.size();
+        timing.run_ms += std::chrono::duration<double, std::milli>(Clock::now() - tm_t0).count();
+    }
     processed_ = std::min(c0, n);
     if (c0 < n) {
         err = "cancelled";

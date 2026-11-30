@@ -61,6 +61,30 @@ struct PrefillStats {
     double ms_section[kPsCount] = {};   ///< GPU ms per section, with `Prefill::profile`
 };
 
+/// LAMINA_PREFILL_TIMING=1 (counters only; Prefill::timing): where a chunk's time goes, summed over run() calls until
+/// the caller clears it (ms).  Host clocks around the waits, and CUDA events (timing on) recorded on the prompt stream
+/// at each layer's start, routing, routed experts' start and end, at the wanted safe points, and on the copy stream
+/// after a layer's copies ahead; read back once run() has waited for its stream.  Off: nothing recorded or timed.
+struct PrefillTiming {
+    bool on = false;
+    int64_t layers = 0;
+    double run_ms = 0;            ///< run()'s wall time
+    // host
+    int64_t points = 0;           ///< safe points that were wanted (a slot decoded): each waits for the stream
+    double point_wait_ms = 0;     ///< ... that wait (the prompt's own queued GPU work finishing)
+    double between_ms = 0;        ///< ... the time in between.run (the windows when due, their set-up and after)
+    double route_wait_ms = 0;     ///< waiting for a layer's routing in host memory (the dense steps on the GPU)
+    // GPU (the prompt stream's spans; a stall on a copy counts in the span it holds up)
+    double mixer_ms = 0;          ///< each layer's start to its routing: the dense steps (sub-chunk points' idle in it)
+    double gap_ms = 0;            ///< routing to the experts' start, and experts' end to the next layer's start
+    double experts_ms = 0;        ///< the routed experts (grouped, streamed, multiplied)
+    double tail_ms = 0;           ///< after the last layer's experts: the last write, the drafter's K/V
+    double idle_sub_ms = 0;       ///< the stream idle across wanted sub-chunk points (inside mixer_ms)
+    double idle_edge_ms = 0;      ///< ... across wanted layer and expert points (inside gap_ms)
+    double copy_late_ms = 0;      ///< per layer: how long its copies ahead landed after its experts began (0: before)
+    void clear() { *this = PrefillTiming{on}; }
+};
+
 /// The first stage's side of a split prompt path (Prefill::set_layers, lamina/prefill/split.hpp): where a chunk's
 /// residual after the stage's last layer goes.
 struct SplitOut {
@@ -195,6 +219,8 @@ public:
     /// GPU time per section into `stats().ms_section` (events between the sections; the host waits for the last
     /// one after every chunk).
     bool profile = false;
+    /// LAMINA_PREFILL_TIMING=1: PrefillTiming counters (timing.on), cleared by the caller.  Counters only.
+    PrefillTiming timing;
 
 private:
     struct Impl;

@@ -437,6 +437,7 @@ bool ExpertRunner::prefetch_next(std::string& err) {
 
 uint16_t* ExpertRunner::host_input() const { return impl_->h_input; }
 uint16_t* ExpertRunner::host_sum() const { return impl_->h_sum; }
+cudaStream_t ExpertRunner::copy_stream() const { return impl_->copy; }
 
 void ExpertRunner::set_host_input(uint16_t* host) {
     Impl& m = *impl_;

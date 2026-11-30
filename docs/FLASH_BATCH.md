@@ -26,6 +26,15 @@ Default off; 500 in the q6-quad profile. Without the switch a decoding slot wait
 - The first due window always runs, so the gap bound is unchanged. A decoding slot's gaps now fall only between safe points; the windows of one safe point follow each other like windows between chunks.
 - Why the period alone is not enough: one run (build `d175f877`, near 4K with the stage) gave the peers 6-11% of their rate at both Q=250 and Q=500, with one window of about 45 ms about every 0.45 s. A layer's routed-expert phase has no safe point inside it, so a period below about one layer's time (about 0.4 s for a 60K chunk) yields no more often.
 - Cost: the prompt time grows by the windows' time, `D` in the stderr line. Each window gives each decoding slot its 1-2 tokens. Peers get about N times the share at N windows a safe point, or about p of the read with the share set.
+- Where a read's time goes (`LAMINA_PREFILL_TIMING=1`, counters only, with or without the yield): after each prompt chunk, a stderr line `slot N prompt chunk P+T timing: ...` gives:
+  - the chunk's wall time, as take (adaptive join, loan) + run + refill;
+  - from CUDA events on the prompt stream: the GPU spans of the dense steps (up to each layer's routing), the routed experts, the gaps between them, and the tail (last write, drafter K/V);
+  - the stream's idle across the wanted safe points, sub-chunk ones and layer or expert ones;
+  - the host's waits at those points, the time in the windows, and the bubbles (idle less windows);
+  - the routing waits;
+  - how late each layer's copies ahead landed after its experts began.
+
+  Nothing scheduled, read or computed changes; unset, no event, clock or line.
 - Exactness: each window is the same `step()` as one alone. It covers the same active slots, the same fair share and drafts, and the lent experts on the CPU (`--expert-math exact`). `Drive::frozen` holds for all of them, and the reading slot's M-RoPE table is set once after the last. The K/V stage (`LAMINA_KV_FAR_STAGE`) is the prompt path's buffer in the loan: no window reads it, and the frozen tiers write nothing into it, however many windows run. `LAMINA_BATCH_STATS` counts the gaps between one safe point's windows as decode gaps: no prompt work ran between them. After the last, the chunk's work is marked again.
 
 Why the outputs stay the same:

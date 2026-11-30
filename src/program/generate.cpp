@@ -4084,8 +4084,21 @@ int lamina::program::run(int argc, char** argv) {
                 if (turn.depth > 0) turn.reading[(size_t) b] = true;
                 return true;
             };
+        // LAMINA_PREFILL_TIMING=1 (counters only; prefill::PrefillTiming): after each prompt chunk, a stderr line with
+        // where its time went (take, run, refill; the GPU's dense steps, experts, gaps and idle at the safe points; the
+        // host's waits and windows; copies ahead landing late).  Nothing scheduled, read or computed changes.  Unset
+        // (anything but "1"): no event, no clock, no line.
+        static const bool prompt_timing = [] {
+            const char* v = std::getenv("LAMINA_PREFILL_TIMING");
+            return v != nullptr && v[0] == '1' && v[1] == '\0';
+        }();
+        prefill.timing.on = prompt_timing;
+        if (prompt_timing)
+            std::fprintf(stderr, "lamina batch: prompt chunk timing on (LAMINA_PREFILL_TIMING=1): a \"timing\" line after "
+                                 "each chunk\n");
         ops.prefill = [&](int b, int64_t from, int64_t n, std::string& e) {
             stats_gap.prompt();   // LAMINA_BATCH_STATS: the next window's gap holds this chunk (not counted)
+            const auto pt0 = Clock::now();   // LAMINA_PREFILL_TIMING (read only when it is on)
             if (kvg_failed) { e = "the elastic K/V failed earlier; the expert tier may be half-changed"; return false; }
             if (turn.depth > 0 && turn.reading[(size_t) b]) {
                 // a resumed or restored read's first chunk: the drafter writes its cells from max(from, its first); one
@@ -4129,9 +4142,28 @@ int lamina::program::run(int argc, char** argv) {
                 return false;
             }
             prefill.clear_routed();
+            const auto pt1 = Clock::now();
             const bool ok = prefill.run(requests[(size_t) b]->prompt.data() + from, n, from, e);
+            const auto pt2 = Clock::now();
             const bool refilled = pbuf.give_back(*srcp, e);
             add_prompt_usage(drive.d.usage, prefill.routed(), g.n_expert);
+            if (prompt_timing) {
+                const lamina::prefill::PrefillTiming& t = prefill.timing;
+                auto msd = [](Clock::time_point a, Clock::time_point z) {
+                    return std::chrono::duration<double, std::milli>(z - a).count();
+                };
+                const auto pt3 = Clock::now();
+                const double idle = t.idle_sub_ms + t.idle_edge_ms;
+                std::fprintf(stderr, "lamina batch: slot %d prompt chunk %lld+%lld timing: %.1f ms = take %.1f + run %.1f + "
+                             "refill %.1f | GPU: dense %.1f experts %.1f gaps %.1f tail %.1f, idle at %lld wanted points "
+                             "%.1f (sub-chunk %.1f, layer and expert %.1f) | host: point waits %.1f, windows %.1f, "
+                             "bubbles %.1f, routing waits %.1f | copies ahead late %.1f over %lld layers\n",
+                             b, (long long) from, (long long) n, msd(pt0, pt3), msd(pt0, pt1), msd(pt1, pt2), msd(pt2, pt3),
+                             t.mixer_ms, t.experts_ms, t.gap_ms, t.tail_ms, (long long) t.points, idle, t.idle_sub_ms,
+                             t.idle_edge_ms, t.point_wait_ms, t.between_ms, std::max(0.0, idle - t.between_ms),
+                             t.route_wait_ms, t.copy_late_ms, (long long) t.layers);
+                prefill.timing.clear();
+            }
             return ok && refilled;
         };
         ops.decode = [&](const int* rows, int n, const int32_t* tokens, const int64_t* positions,
