@@ -79,6 +79,13 @@ int main() {
     lamina::NonfiniteResume zero(true);   // the clock's 0 (no seed to the engine) becomes 1
     assert(*zero.pass_seed(1.0, 0, false, [] { return (int64_t) 0; }) == 1);
     assert(lamina::NonfiniteResume::clock_seed() > 0);
+    // the budget is per request: each request's run_inner has its own NonfiniteResume
+    for (int request = 0; request < 2; ++request) {
+        lamina::NonfiniteResume per_request(true);
+        assert(per_request.begin(delivered, true) && per_request.resumes == 1);
+        for (const int32_t t : delivered) assert(per_request.take(t));
+        assert(per_request.verified == 1 && !per_request.begin(delivered, true));
+    }
     std::puts("PASS nonfinite resume seeds: none when off, greedy or seeded; the clock's for an unseeded sampled pass, "
               "kept for its run again, new for the next pass");
 }

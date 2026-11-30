@@ -147,7 +147,11 @@ class PublicRetry(OutputDirectory):
 
 
 PARTIAL = "[[LAMINA_MOCK_NONFINITE_AFTER_ONE]]"   # one token ("PUBLIC"), then the slot ends alone ("nonfinite", not fatal)
-ANSWER = "PUBLIC partial answer"                  # the same reply run again from its prompt
+# The same reply run again from its prompt: the mock's partial script sends this text's first token ("PUBLIC").  It
+# ends a sentence: a reply that stops inside its thinking without one is taken for naming the stop marker in its text
+# (literal_markers, names_stop_marker) and continues with another pass, which takes the mock's next script - so each
+# request here is exactly one pass and its run again, and the scripts pair up as written.
+ANSWER = "PUBLIC partial answer."
 RECOVER = {"env": {"LAMINA_BATCH_NAN_RECOVER": "1"}}
 
 
@@ -230,6 +234,27 @@ class PublicResume(OutputDirectory):
         # one server seed for the unseeded request's pass, kept for its run again; none for the seeded one
         self.assertEqual(sorted(r["nonfinite_server_seeds"] for r in metrics["requests"]), [0, 1])
         self.assertEqual(metrics["totals"]["nonfinite_resumes_verified"], 2)
+
+    def test_two_requests_resume_back_to_back(self):
+        # one resume per request, not per server: the second request's fault is resumed too
+        port = self.server(PARTIAL, ANSWER, PARTIAL, ANSWER, nonfinite_retry=False, **RECOVER)
+        for i in range(2):
+            with self.subTest(request=i):
+                status, ctype, raw = call(port, "POST", "/v1/chat/completions", chat(temperature=0), {})
+                self.assertEqual(status, 200, raw)
+                self.assertNotIn(b"non-finite", raw)
+        metrics = self.metrics(port)
+        self.assertEqual([r["nonfinite_resumes"] for r in metrics["requests"]], [1, 1])
+        self.assertEqual(metrics["totals"]["nonfinite_resumes_verified"], 2)
+
+    def test_a_fault_in_a_later_pass_of_a_resumed_request_ends_it(self):
+        # the bound is per request across its passes: the unended reply names the stop marker and continues with a
+        # second pass, whose fault (the next script) is the request's second one
+        port = self.server(PARTIAL, "PUBLIC partial answer", PARTIAL, ANSWER, **RECOVER)
+        status, _, raw = call(port, "POST", "/v1/chat/completions", chat(temperature=0), {})
+        self.assertEqual(status, 503, raw)
+        self.assertIn(b"cannot be run again (it already ran again once)", raw)
+        self.assertEqual(self.metrics(port)["requests"][0]["nonfinite_resumes"], 1)
 
     def test_a_second_fault_in_the_request_ends_it(self):
         port = self.server(PARTIAL, PARTIAL, ANSWER, **RECOVER)
