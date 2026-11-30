@@ -3419,13 +3419,21 @@ int lamina::program::run(int argc, char** argv) {
         ops.draft = [&](int b, int first, int n, int64_t p, int a, const int32_t* picks,
                         int32_t& proposal, bool& kept, std::string& e) {
             lamina::kernels::mrope_table_set(batch_sessions[(size_t) b]->mrope);
-            if (cudaMemcpy(draft_rows[(size_t) b], ver.final_R_all() + (size_t) first * g.hc * g.n_embd,
-                           (size_t) n * g.hc * g.n_embd * sizeof(float), cudaMemcpyDeviceToDevice) != cudaSuccess) {
+            // The drafter uses its own non-blocking stream. Complete this copy
+            // before that stream reads the slot's private row staging.
+            if (cudaMemcpyAsync(draft_rows[(size_t) b], ver.final_R_all() + (size_t) first * g.hc * g.n_embd,
+                                (size_t) n * g.hc * g.n_embd * sizeof(float), cudaMemcpyDeviceToDevice,
+                                main_stream) != cudaSuccess || cudaStreamSynchronize(main_stream) != cudaSuccess) {
                 e = "slot MTP row copy failed"; return false;
             }
+            // draft() clears every unused output through max_t - 2, even when the
+            // chain is limited to one proposal. Keep its full output separate from
+            // FlashSlot's scalar proposal and the flags that follow that scalar.
+            std::array<int32_t, lamina::kernels::kVerifyMaxT> proposals{};
             int drafts_kept = 0;
-            if (!batch_mtp[(size_t) b]->draft(n, picks, p, a, &proposal, e, nullptr, (float) o.spec_min_p,
+            if (!batch_mtp[(size_t) b]->draft(n, picks, p, a, proposals.data(), e, nullptr, (float) o.spec_min_p,
                                              nullptr, &drafts_kept)) return false;
+            proposal = proposals[0];
             kept = drafts_kept > 0;
             return true;
         };

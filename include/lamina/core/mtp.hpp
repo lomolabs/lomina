@@ -92,6 +92,8 @@ public:
     /// (`probs`), or in a sampled request (`set_sampling`) one whose chance to pass under its own number is at
     /// least the chance a draft of probability `min_p` has under an average number.  `n_kept` counts them (the
     /// next window's drafts), `n_drafts` the drafts made: one more, unless the chain reached its limit.
+    /// `drafts` must hold at least max(1, max_t - 1) entries from load(), including when
+    /// set_max_drafts() limits the chain. Unused outputs are cleared on success.
     bool draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* drafts, std::string& err,
                float* probs = nullptr, float min_p = 0.0f, int* n_drafts = nullptr, int* n_kept = nullptr);
 

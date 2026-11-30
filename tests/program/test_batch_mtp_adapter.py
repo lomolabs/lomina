@@ -1,0 +1,238 @@
+"""CPU-only sanitizer controls for the actual FlashNext MTP adapter source.
+
+The CUDA row copy and drafter are fixtures. The complete production adapter
+lambda and the drafter's exact output-clearing loop are compiled unchanged.
+No CUDA library, model, backend, or GPU is used.
+"""
+import hashlib
+import json
+import os
+import re
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[2]
+OUTPUT = Path(os.environ.get("LAMINA_TEST_OUTPUT", str(Path(tempfile.gettempdir()) / "lamina-public-controls")))
+START = "        ops.draft = [&](int b, int first, int n, int64_t p, int a, const int32_t* picks,"
+END = "        lamina::program::FlashBatchServe serving("
+
+
+def adapter(source):
+    first = source.index(START)
+    return source[first:source.index(END, first)]
+
+
+def fixture(actual_adapter, clear_loop):
+    return r'''
+#include <array>
+#include <cassert>
+#include <cstdint>
+#include <cstring>
+#include <functional>
+#include <memory>
+#include <string>
+#include <vector>
+namespace lamina::kernels {
+inline constexpr int kVerifyMaxT = 8;
+inline void mrope_table_set(const int32_t*) {}
+}
+constexpr int cudaSuccess = 0, cudaMemcpyDeviceToDevice = 1;
+bool copy_fails = false, sync_fails = false, copy_pending = false;
+void* queued_dst = nullptr;
+const void* queued_src = nullptr;
+size_t queued_bytes = 0;
+void* main_stream = reinterpret_cast<void*>(0x1234);
+int cudaMemcpy(void* dst, const void* src, size_t bytes, int kind) {
+    assert(kind == cudaMemcpyDeviceToDevice && !copy_pending);
+    if (copy_fails) return 1;
+    queued_dst = dst; queued_src = src; queued_bytes = bytes; copy_pending = true;
+    return 0;
+}
+int cudaMemcpyAsync(void* dst, const void* src, size_t bytes, int kind, void* stream) {
+    assert(stream == main_stream);
+    return cudaMemcpy(dst, src, bytes, kind);
+}
+int cudaStreamSynchronize(void* stream) {
+    assert(stream == main_stream && copy_pending);
+    if (sync_fails) return 1;
+    std::memcpy(queued_dst, queued_src, queued_bytes);
+    copy_pending = false;
+    return 0;
+}
+struct Draft {
+    int max_t_ = 8;
+    float chances_[8]{};
+    bool fails = false;
+    int wanted_kept = 1;
+    int calls = 0, seen_n = -1, seen_a = -1;
+    int64_t seen_p = -1;
+    int32_t seen_pick = -1;
+    int32_t result = 0;
+    bool draft(int rows, const int32_t* picks, int64_t p, int a, int32_t* drafts,
+               std::string& e, float* probs, float, int*, int* n_kept) {
+        // The fixture models a non-blocking draft stream reading private rows.
+        assert(!copy_pending && "drafter launched before row copy completed");
+        ++calls; seen_n = rows; seen_a = a; seen_p = p; seen_pick = picks[a];
+        if (fails) { e = "fixture draft failure"; return false; }
+        drafts[0] = result;
+        const int n = 1;
+''' + clear_loop + r'''
+        *n_kept = wanted_kept;
+        return true;
+    }
+};
+struct Session { const int32_t* mrope = nullptr; };
+struct Verifier {
+    std::array<float, 32> rows{};
+    const float* final_R_all() const { return rows.data(); }
+};
+struct Ops {
+    std::function<bool(int,int,int,int64_t,int,const int32_t*,int32_t&,bool&,std::string&)> draft;
+};
+int main(int argc, char**) {
+    Ops ops;
+    struct { int hc = 2, n_embd = 2; } g;
+    struct { float spec_min_p = 0; } o;
+    Verifier ver;
+    for (int i = 0; i < 32; ++i) ver.rows[(size_t)i] = float(i + 1);
+    std::array<Session,4> sessions;
+    std::array<Session*,4> batch_sessions;
+    std::array<std::array<float,32>,4> staging{};
+    std::array<float*,4> draft_rows;
+    std::array<Draft,4> drafters;
+    std::array<Draft*,4> batch_mtp;
+    for (int b = 0; b < 4; ++b) {
+        batch_sessions[b] = &sessions[b]; draft_rows[b] = staging[b].data();
+        batch_mtp[b] = &drafters[b]; drafters[b].result = 1000 + b;
+    }
+''' + actual_adapter + r'''
+    const int32_t picks[2] = {71,72};
+    if (argc > 1) {
+        // A separately allocated scalar makes the historical overflow observable
+        // to ASAN, rather than relying on intra-object bool corruption.
+        auto scalar = std::make_unique<int32_t>(19);
+        bool kept = false; std::string err;
+        assert(ops.draft(0,0,1,90,0,picks,*scalar,kept,err));
+        return 0;
+    }
+    struct Output { uint32_t before = 0x12345678; int32_t proposal = 19; uint32_t after = 0xabcdef01; };
+    for (int slots : {1,2,4}) {
+        for (int round = 0; round < 8; ++round) {
+            for (int b = 0; b < slots; ++b) {
+                const int n = (round % 2) + 1, a = n - 1, first = b * 2;
+                Output out; bool kept = false; std::string err;
+                drafters[b].wanted_kept = round % 2;
+                assert(ops.draft(b,first,n,90+round,a,picks,out.proposal,kept,err));
+                assert(out.before == 0x12345678 && out.after == 0xabcdef01);
+                assert(out.proposal == 1000 + b && kept == bool(round % 2) && err.empty());
+                assert(drafters[b].seen_n == n && drafters[b].seen_a == a);
+                assert(drafters[b].seen_p == 90+round && drafters[b].seen_pick == picks[a]);
+                for (int j = 0; j < n*4; ++j) assert(staging[b][j] == ver.rows[first*4+j]);
+            }
+        }
+    }
+    for (int b = 0; b < 4; ++b) {
+        Output out; bool kept = false; std::string err;
+        copy_fails = true; const int old_calls = drafters[b].calls;
+        assert(!ops.draft(b,0,1,90,0,picks,out.proposal,kept,err));
+        assert(out.proposal == 19 && !kept && drafters[b].calls == old_calls);
+        assert(err == "slot MTP row copy failed");
+        copy_fails = false; err.clear(); sync_fails = true;
+        assert(!ops.draft(b,0,1,90,0,picks,out.proposal,kept,err));
+        assert(out.proposal == 19 && !kept && drafters[b].calls == old_calls);
+        assert(err == "slot MTP row copy failed");
+        copy_pending = false; sync_fails = false; err.clear(); drafters[b].fails = true;
+        assert(!ops.draft(b,0,1,90,0,picks,out.proposal,kept,err));
+        assert(out.proposal == 19 && !kept && err == "fixture draft failure");
+        assert(out.before == 0x12345678 && out.after == 0xabcdef01);
+    }
+}
+'''
+
+
+class BatchMtpAdapter(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.cxx = os.environ.get("CXX") or shutil.which("clang++") or shutil.which("g++")
+        if cls.cxx is None:
+            raise RuntimeError("C++ compiler required for the public adapter controls")
+        OUTPUT.mkdir(parents=True, exist_ok=True)
+        cls.output = Path(tempfile.mkdtemp(prefix="batch-mtp-adapter-", dir=OUTPUT))
+        cls.source = (ROOT / "src/program/generate.cpp").read_text()
+        cls.mtp = (ROOT / "src/core/mtp.cpp").read_text()
+        cls.actual = adapter(cls.source)
+        verify_header = (ROOT / "include/lamina/kernels/verify_kernels.hpp").read_text()
+        match = re.search(r"inline constexpr int kVerifyMaxT = (\d+);", verify_header)
+        if match is None or int(match.group(1)) != 8:
+            raise RuntimeError("update the fixture for the actual verifier row capacity")
+        if "batch > 0 || spec_lookup > 0 ? std::max(spec, lamina::kernels::kVerifyMaxT)" not in cls.source:
+            raise RuntimeError("actual batch max_window contract changed")
+        cls.clear_loop = "    for (int j = n; j < max_t_ - 1; ++j) { drafts[j] = 0; chances_[j] = 0.0f; if (probs) probs[j] = 0.0f; }"
+        if cls.mtp.count(cls.clear_loop) != 1:
+            raise RuntimeError("actual MtpDrafter output-clearing contract changed")
+
+    def compile(self, name, code, sanitize):
+        source = self.output / (name + ".cpp")
+        binary = self.output / name
+        source.write_text(code)
+        flags = ["-std=c++20", "-O1", "-g", "-Wall", "-Wextra", "-Werror"]
+        if sanitize:
+            flags += ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
+        result = subprocess.run([self.cxx, *flags, str(source), "-o", str(binary)], text=True, capture_output=True, timeout=60)
+        (self.output / (name + "-compile.log")).write_text(result.stdout + result.stderr)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return binary
+
+    def run_binary(self, binary, scalar=False):
+        env = dict(os.environ, ASAN_OPTIONS="detect_leaks=0:halt_on_error=1", UBSAN_OPTIONS="halt_on_error=1")
+        result = subprocess.run([str(binary), *(["scalar"] if scalar else [])], env=env, text=True, capture_output=True, timeout=20)
+        (self.output / (binary.name + ("-scalar" if scalar else "") + ".log")).write_text(result.stdout + result.stderr)
+        return result
+
+    def test_actual_adapter_and_drafter_clear_contract_under_sanitizers(self):
+        self.assertIn("proposals.data()", self.actual)
+        binary = self.compile("fixed-sanitized", fixture(self.actual, self.clear_loop), True)
+        for scalar in (False, True):
+            result = self.run_binary(binary, scalar)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_historical_scalar_adapter_reproduces_asan_heap_overflow(self):
+        historical = self.actual.replace("proposals.data()", "&proposal").replace("            proposal = proposals[0];\n", "")
+        historical = historical.replace("            std::array<int32_t, lamina::kernels::kVerifyMaxT> proposals{};\n", "")
+        self.assertNotIn("proposals", historical)
+        binary = self.compile("historical-sanitized", fixture(historical, self.clear_loop), True)
+        result = self.run_binary(binary, True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("AddressSanitizer: heap-buffer-overflow", result.stderr)
+
+    def test_previous_default_stream_copy_lacks_required_completion(self):
+        unsafe = self.actual.replace("cudaMemcpyAsync(", "cudaMemcpy(").replace(
+            "cudaMemcpyDeviceToDevice,\n                                main_stream) != cudaSuccess || cudaStreamSynchronize(main_stream) != cudaSuccess",
+            "cudaMemcpyDeviceToDevice) != cudaSuccess")
+        self.assertNotIn("cudaStreamSynchronize", unsafe)
+        self.assertNotIn("cudaMemcpyAsync", unsafe)
+        binary = self.compile("historical-unsynchronized", fixture(unsafe, self.clear_loop), False)
+        result = self.run_binary(binary, True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("drafter launched before row copy completed", result.stderr)
+
+    def test_fixed_release_adapter_and_scalar_publication(self):
+        binary = self.compile("fixed-release", fixture(self.actual, self.clear_loop), False)
+        result = self.run_binary(binary)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    @classmethod
+    def tearDownClass(cls):
+        receipt = {"schema": 1, "kind": "lamina-batch-mtp-adapter-public-controls-v1",
+                   "source_root": str(ROOT), "actual_adapter_sha256": hashlib.sha256(cls.actual.encode()).hexdigest(),
+                   "actual_drafter_clear_loop_sha256": hashlib.sha256(cls.clear_loop.encode()).hexdigest(),
+                   "cuda_and_drafter_math": "fixtures; no GPU/model execution", "output": str(cls.output)}
+        (cls.output / "SOURCE-INPUTS.json").write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n")
+        print("PUBLIC adapter artifacts:", cls.output)
+
+
+if __name__ == "__main__":
+    unittest.main()
