@@ -937,14 +937,14 @@ std::shared_ptr<TwoPhase> cycle_scenario(int mode, bool two_phase) {
     record("cycle(" + std::to_string(mode) + ")" + (two_phase ? " two-phase" : ""), c.output);
     return tp;
 }
-// LAMINA_BATCH_NAN_RECOVER (FlashBatchOps::nonfinite_recoverable; the adapter's window replays are generate.cpp's and
-// are not here).  The second full window fails with non-finite logits after the adapter's replays:
-//   mode 0: slot 1 alone is non-finite: it ends alone ("nonfinite", not engine_fatal) and the window runs again for
-//           slots 0, 2 and 3, whose token chains go on without a gap or a repeat to their length;
-//   mode 1: every slot of the window is non-finite (a fault common to the window): fail closed, as without the switch;
-//   mode 2: the window again without slot 1 fails too: fail closed (slot 1 had already ended alone);
-//   mode 3: the adapter answers false (no replay was possible, or within its spacing): fail closed, as without it;
-//   mode 4: a one-slot window (GEN): the slot ends alone and the next request is served.
+// LAMINA_BATCH_NAN_RECOVER (FlashBatchOps::nonfinite_recoverable; the adapter's diagnostic replays are generate.cpp's
+// and are not here).  The second full window (slots 0-3) fails with non-finite logits:
+//   mode 0: slot 1 is non-finite and the adapter answers true: EVERY slot of the window ends ("nonfinite", not
+//           engine_fatal; slot 1 with the adapter's error, the others saying why), no window of theirs runs again,
+//           and four new requests are then served to their length (the engine stays up);
+//   mode 1: the adapter answers true but names no slot of the window: fail closed;
+//   mode 2: the adapter answers false (common to every slot, within its spacing, a replay error): fail closed;
+//   mode 3: a one-slot window (GEN): the slot ends and the next request is served.
 void recover_scenario(int mode) {
     struct Channel {
         std::mutex mu; std::condition_variable cv; std::deque<std::string> input;
@@ -960,19 +960,24 @@ void recover_scenario(int mode) {
         line = std::move(c.input.front()); c.input.pop_front(); return true;
     };
     io.end_input = [&] { std::lock_guard<std::mutex> lock(c.mu); c.ended = true; c.cv.notify_all(); };
-    const bool solo = mode == 4;
-    int ends = 0;   // a run that goes on ends with QUIT after its requests' last terminal line
+    const bool solo = mode == 3;
+    int ends = 0;   // terminal lines: mode 0 sends four new requests after the window's four, then QUIT
+    auto push = [&](const std::string& l) {
+        std::lock_guard<std::mutex> lock(c.mu);
+        c.input.push_back(l);
+        c.cv.notify_all();
+    };
     io.write = [&](std::string_view line) {
         c.output += line;
         if (line.rfind("INFO batch_slots", 0) == 0) {   // every line pushed before run() is queued first
             std::unique_lock<std::mutex> lock(c.mu);
             c.cv.wait(lock, [&] { return c.reads > pushed; });
         }
-        if (line.rfind(solo ? "DONE " : "BDONE ", 0) == 0 && ++ends == (solo ? 2 : 4)) {   // (an admission prints DONE)
-            std::lock_guard<std::mutex> lock(c.mu);
-            c.input.push_back("QUIT");
-            c.cv.notify_all();
-        }
+        if (line.rfind(solo ? "DONE " : "BDONE ", 0) != 0) return;   // (an admission prints DONE)
+        ++ends;
+        if (solo ? ends == 2 : ends == 8) push("QUIT");
+        else if (!solo && ends == 4)
+            for (int b = 0; b < 4; ++b) push("BGEN " + std::to_string(b) + " 100 1");
     };
     set_serve_io(io);
     if (solo) { c.input.push_back("GEN 100 1"); c.input.push_back("GEN 100 1"); }
@@ -981,11 +986,17 @@ void recover_scenario(int mode) {
     FlashBatchOps ops; int calls = 0, full = 0, fail_at = -1, asked = 0; std::vector<int> affected;
     std::vector<std::vector<int>> windows;   // each decode call's slots
     const std::string error = "non-finite batch logits; refusing to continue poisoned state";
+    const std::string other = "the batch window had another slot's non-finite logits; this request runs again from "
+                              "its prompt (LAMINA_BATCH_NAN_RECOVER)";
     ops.prepare = [](int, const FlashRequest&, std::string&) { return true; };
     ops.prefill = [](int, int64_t, int64_t, std::string&) { return true; };
     ops.commit = [](const int*, std::string&) { return true; };
     ops.nonfinite_slots = [&] { return affected; };
-    ops.nonfinite_recoverable = [&] { ++asked; return mode != 3; };
+    ops.nonfinite_recoverable = [&] {
+        ++asked;
+        if (mode == 1) affected.clear();
+        return mode != 2;
+    };
     ops.decode = [&](const int* rows, int n, const int32_t* tokens, const int64_t*,
                      const std::vector<FlashSlot>&, int32_t* picks, std::string& e) {
         affected.clear();   // (the adapter's own first step)
@@ -995,25 +1006,23 @@ void recover_scenario(int mode) {
         windows.push_back(w);
         if (fail_at < 0 && (solo || (n == 4 && ++full == 2))) {
             fail_at = calls;
-            affected = solo ? std::vector<int>{0} : mode == 1 ? std::vector<int>{0, 1, 2, 3} : std::vector<int>{1};
+            affected = solo ? std::vector<int>{0} : std::vector<int>{1};
             e = error; return false;
         }
-        if (mode == 2 && fail_at > 0 && calls == fail_at + 1) { affected = {2}; e = error; return false; }
         for (int i = 0; i < n; ++i) picks[i] = tokens[i] + 1;
         return true;
     };
     FlashBatchServe serve(4, 256, 1000, 4, false, {}, std::move(ops), serve_io());
-    const bool closed = mode == 1 || mode == 2 || mode == 3;
+    const bool closed = mode == 1 || mode == 2;
     assert(serve.run() == (closed ? 1 : 0));
-    assert(asked == 1);   // asked once, after the first failure; never for the window again
+    assert(asked == 1);   // asked once, after the failure
     assert(c.output.find("ERR ") == std::string::npos);
-    std::map<int, std::string> finish, produced; std::map<int, bool> fatal; std::map<int, std::vector<int64_t>> bt;
+    std::vector<std::vector<std::string>> bdone;   // every BDONE's fields, in order
     std::vector<std::string> dones;
     std::istringstream lines(c.output); std::string line;
     while (std::getline(lines, line)) {
         std::istringstream split(line); std::vector<std::string> fields; std::string word;
         while (split >> word) fields.push_back(word);
-        if (fields.size() >= 3 && fields[0] == "BT") bt[std::stoi(fields[1])].push_back(std::stoll(fields[2]));
         if (fields.size() >= 6 && fields[0] == "DONE") {
             dones.push_back(fields[5]);
             if (fields[5] == "nonfinite") {
@@ -1021,39 +1030,30 @@ void recover_scenario(int mode) {
                 assert(lamina::program::terminal_error_message(fields) == error);
             }
         }
-        if (fields.size() < 4 || fields[0] != "BDONE") continue;
-        const int b = std::stoi(fields[1]);
-        finish[b] = fields[3]; produced[b] = fields[2]; fatal[b] = lamina::program::terminal_engine_fatal(fields);
-        if (fields[3] == "nonfinite") assert(lamina::program::terminal_error_message(fields) == error);
+        if (fields.size() >= 4 && fields[0] == "BDONE") bdone.push_back(fields);
     }
     if (solo) {
         assert(dones.size() == 2 && dones[0] == "nonfinite" && dones[1] == "length");
         assert(calls > fail_at);   // the second request decoded
     } else if (mode == 0) {
-        assert(finish[1] == "nonfinite" && !fatal[1]);
-        assert(windows[(size_t) fail_at] == (std::vector<int>{0, 2, 3}));   // the same window without slot 1
-        for (int b : {0, 2, 3}) {
-            assert(finish[b] == "length" && produced[b] == "100" && !fatal[b]);
-            for (size_t i = 1; i < bt[b].size(); ++i) assert(bt[b][i] == bt[b][i - 1] + 1);   // no gap, no repeat
+        assert(bdone.size() == 8);
+        for (int i = 0; i < 4; ++i) {   // the window's four slots, all ended, none fatal
+            const auto& f = bdone[(size_t) i];
+            assert(f[3] == "nonfinite" && !lamina::program::terminal_engine_fatal(f));
+            assert(lamina::program::terminal_error_message(f) == (f[1] == "1" ? error : other));
         }
-    } else if (mode == 1) {
-        for (int b = 0; b < 4; ++b) assert(finish[b] == "nonfinite" && fatal[b]);
-        assert(calls == fail_at);
-    } else if (mode == 2) {
-        assert(finish[1] == "nonfinite" && !fatal[1]);
-        assert(finish[2] == "nonfinite" && fatal[2]);
-        assert(finish[0] == "error" && fatal[0] && finish[3] == "error" && fatal[3]);
-        assert(calls == fail_at + 1);
+        for (int i = 4; i < 8; ++i) assert(bdone[(size_t) i][3] == "length" && bdone[(size_t) i][2] == "100");
+        // no window after the failed one held one of the ended requests: the next window is the new requests'
+        assert(windows.size() > (size_t) fail_at);
     } else {
-        assert(finish[1] == "nonfinite" && fatal[1]);
-        for (int b : {0, 2, 3}) assert(finish[b] == "error" && fatal[b]);
+        for (const auto& f : bdone) assert(lamina::program::terminal_engine_fatal(f));   // fail closed, as before
+        assert(calls == fail_at);
     }
     std::printf("PASS non-finite recovery (LAMINA_BATCH_NAN_RECOVER) mode %d: %s\n", mode,
-                mode == 0 ? "one slot ends alone, the others go on to their length without a gap" :
-                mode == 1 ? "every slot of the window non-finite fails closed" :
-                mode == 2 ? "a failure of the window without the slot fails closed" :
-                mode == 3 ? "no recovery from the adapter fails closed as before" :
-                            "a one-slot window ends its request alone and the next one is served");
+                mode == 0 ? "every slot of the window ends (not fatal), new requests are served to their length" :
+                mode == 1 ? "no non-finite slot named fails closed" :
+                mode == 2 ? "no recovery from the adapter fails closed as before" :
+                            "a one-slot window ends its request and the next one is served");
 }
 
 void cycle_scenarios() {
@@ -1137,7 +1137,7 @@ int main() {
     multi_draft_scenario(2, 3, 61, 140, false, true);
     multi_draft_scenario(1, 3, 61, -1, true, true);
     cycle_scenarios();
-    for (int mode = 0; mode <= 4; ++mode) recover_scenario(mode);
+    for (int mode = 0; mode <= 3; ++mode) recover_scenario(mode);
 #endif
     check_transcripts();
 }

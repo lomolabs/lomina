@@ -3817,11 +3817,13 @@ int lamina::program::run(int argc, char** argv) {
             return v != nullptr && v[0] == '1' && v[1] == '\0';
         }();
         // LAMINA_BATCH_NAN_RECOVER=1 (opt-in, default off; docs/FLASH_BATCH.md "Recovering from a non-finite batch
-        // window"): a window whose logits are non-finite commits nothing and runs again (NanRecovery::kReplays times),
-        // its slots' in-place state put back first (Verifier::restore_batch_state); a slot still non-finite then ends
-        // alone and the window runs without it (FlashBatchOps::nonfinite_recoverable).  Bounded: a second non-finite
-        // window within NanRecovery::kSpacing windows, or one in the window without the isolated slots, fails closed
-        // as without the switch.  Unset (anything but "1"): nothing here runs; every non-finite window fails closed.
+        // window"): a window whose logits are non-finite commits nothing, and every slot of it ends ("nonfinite", not
+        // engine_fatal: FlashBatchOps::nonfinite_recoverable) for the server to run each request again from its
+        // prompt.  It is never continued from a replay: the replays (NanRecovery::kReplays, from the state put back by
+        // Verifier::restore_batch_state) only tell a transient fault from a persistent one in the log.  Bounded: a
+        // second non-finite window within NanRecovery::kSpacing windows, or one where every slot of two or more is
+        // non-finite, fails closed as without the switch.  Unset (anything but "1"): every non-finite window fails
+        // closed.
         const bool nan_recover = [] {
             const char* v = std::getenv("LAMINA_BATCH_NAN_RECOVER");
             return v != nullptr && v[0] == '1' && v[1] == '\0';
@@ -3832,8 +3834,9 @@ int lamina::program::run(int argc, char** argv) {
                 std::fprintf(stderr, "lamina batch: %s\n", err.c_str());
                 return 1;
             }
-            std::fprintf(stderr, "lamina batch: non-finite recovery on (LAMINA_BATCH_NAN_RECOVER=1): up to %d replays of a "
-                                 "window, then its non-finite slots end alone; again within %lld windows fails closed\n",
+            std::fprintf(stderr, "lamina batch: non-finite recovery on (LAMINA_BATCH_NAN_RECOVER=1): a non-finite window "
+                                 "ends every slot of it for the server to run again (%d diagnostic replays, discarded); "
+                                 "again within %lld windows fails closed\n",
                          lamina::program::NanRecovery::kReplays, (long long) lamina::program::NanRecovery::kSpacing);
         }
         if (batch_nanscan) {
@@ -4264,13 +4267,13 @@ int lamina::program::run(int argc, char** argv) {
                     nonfinite_slots.clear();   // an ordinary error now, not a numerical one
                     return false;
                 }
-                if (outcome == lamina::program::NanRecovery::Outcome::finite) nonfinite_slots.clear();
+                // end_window or fail_closed: the window fails with its first run's non-finite slots; on end_window the
+                // scheduler (nonfinite_recoverable) ends every slot of it, nothing of the window is committed
             }
             if (!nonfinite_slots.empty()) { e = "non-finite batch logits; refusing to continue poisoned state"; return false; }
-            if (nan_recover) recov.finite_window();
             return true;
         };
-        if (nan_recover) ops.nonfinite_recoverable = [&] { return recov.take_isolation(); };
+        if (nan_recover) ops.nonfinite_recoverable = [&] { return recov.take_end(); };
         ops.commit = [&](const int* keep, std::string& e) {
             if (!bstats) return ver.commit_slot_prefixes(keep, e);
             const Clock::time_point c0 = Clock::now();   // LAMINA_BATCH_STATS=1: the window's commit, timed
