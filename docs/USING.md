@@ -158,7 +158,9 @@ engine's arguments.
   The model writes `<|im_end|>` and `<|endoftext|>` as the one token that ends a turn, also when it means to quote them:
   drawn inside a code span or fence, after an opening quote, in a tool call's open parameter or in the middle of its
   thinking, the token becomes the marker's text and the reply goes on, up to 64 times a reply (`"literal_markers": false`
-  ends the turn there).
+  ends the turn there). A reply that opens a fence it never closes can then name the marker at its real end until the
+  cap; with `LAMINA_MARKER_HOLD=1` the marker's text waits for the next token, a stop token right after it ends the
+  turn at the marker without the text, and any other token sends the text first (docs/MARKER_HOLD.md).
 - **A greeting**: a tool-using agent's prompt and an opening message with no task ("hello") can make the model invent
   instructions in its thinking, and act on them, at the top reasoning effort (on llama.cpp too).
   `"short_opening_tokens": 4` reads a conversation's first message of up to that many tokens as at `medium`, which has no

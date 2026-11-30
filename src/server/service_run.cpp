@@ -484,6 +484,11 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
     bool rerun_pass = false;                    // ... and the next pass is that run again (it keeps its seed)
     json timings = nullptr;
     int recovery_count = 0, marker_names = 0;
+    // LAMINA_MARKER_HOLD: a named marker's text tokens, joined to the reply and the engine's prompt but not yet parsed
+    // or sent (with the reply's token count each had), and the times a stop token right after them ended the turn
+    std::vector<int32_t> held_marker;
+    std::vector<int64_t> held_n;
+    int64_t marker_withdrawals = 0;
     std::string reasoning_text;
     double repeat_coverage = 0.0;
     bool looped = false;
@@ -606,6 +611,7 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
                 h["nonfinite_resumes"] = resume.resumes;
                 h["nonfinite_server_seeds"] = resume.seeded;
             }
+            if (marker_hold) h["marker_withdrawals"] = marker_withdrawals;   // (LAMINA_MARKER_HOLD only)
             history.push_back(h);
             while (history.size() > 500) history.pop_front();
             json& t = totals;
@@ -619,6 +625,7 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
                 t["nonfinite_resumes"] = jint(jget(t, "nonfinite_resumes")) + resume.resumes;
                 t["nonfinite_resumes_verified"] = jint(jget(t, "nonfinite_resumes_verified")) + resume.verified;
             }
+            if (marker_hold) t["marker_withdrawals"] = jint(jget(t, "marker_withdrawals")) + marker_withdrawals;
             t["prompt_tokens"] = jint(t["prompt_tokens"]) + seen;
             t["reused"] = jint(t["reused"]) + jint(jget(last, "reused"));
             t["output_tokens"] = jint(t["output_tokens"]) + n;
@@ -684,6 +691,25 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
                 status.erase("tool");
             }
         }
+    };
+    // LAMINA_MARKER_HOLD: the held marker text goes out as join_tokens would have sent it when it was joined: the same
+    // pieces through the same parser and stop strings, in the same order, with the token counts it had then
+    auto flush_held = [&] {
+        for (size_t i = 0; i < held_marker.size(); ++i) {
+            thinking_n += parser.state() == "reasoning" || parser.state() == "rcall";
+            const std::string piece = detok.push(held_marker[i]);
+            tail = tail + piece;
+            if (tail.size() > 2) tail = tail.substr(tail.size() - 2);
+            std::vector<Event> evs = cut(parser.feed(piece));
+            note(held_n[i], evs, st, rt);
+            for (const Event& ev : evs) {
+                if (!reasoning_loop_recovery.empty() && ev.kind == "reasoning") reasoning_text += ev.text;
+                if (ev.kind == "content" || ev.kind == "tool_start" || ev.kind == "tool_call") answered = true;
+                if (!sink("event", nullptr, &ev)) leaving = true;
+            }
+        }
+        held_marker.clear();
+        held_n.clear();
     };
     try {
         {
@@ -753,9 +779,34 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
             bool wrap = false, nonfinite = false, nonfinite_fatal = false, opens = false;
             bool pass_ended = false;      // the reply's own handling ended this pass (a stop, a budget, a client gone)
             bool resume_differs = false;  // the pass run again produced a token other than the delivered one
+            int64_t withdrawn = 0;        // LAMINA_MARKER_HOLD: held marker tokens this pass's stop token withdrew
             std::exception_ptr nonfinite_error;
             double last_out = mono_s();
             auto take_token = [&](int32_t t) -> bool {
+                if (!held_marker.empty()) {
+                    // LAMINA_MARKER_HOLD: the first token after a named marker's text. A stop token here means the
+                    // model ended its turn at the marker (quoting it, a reply goes on): the turn ends there, the held
+                    // text is taken back out of the reply and never sent, and the stop counts as a plain stop's does.
+                    // Any other token: the held text goes out first, as it would have when it was joined.
+                    if (stop_ids.count(t)) {
+                        n -= (int64_t) held_marker.size();
+                        raw_ids.resize(raw_ids.size() - held_marker.size());
+                        withdrawn = (int64_t) held_marker.size();
+                        held_marker.clear();
+                        held_n.clear();
+                        ++marker_withdrawals;
+                        ++n;
+                        finish = "stop";
+                        raw_ids.push_back(t);
+                        return false;
+                    }
+                    flush_held();
+                    if (leaving) return false;   // (as after join_tokens: the next pass would not have run)
+                    if (stops && stops->hit) {
+                        finish = "stop";
+                        return false;
+                    }
+                }
                 ++n;
                 if (!first_engine_token_s) {
                     first_engine_token_s = py_round(mono_s() - waiting, 3);
@@ -947,6 +998,13 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
                 throw;
             }
             after_pass();
+            if (withdrawn) {
+                // LAMINA_MARKER_HOLD: the turn ended at the marker; a later pass of this request (a closing retry)
+                // reads the reply without the withdrawn text, as its client does
+                prompt.resize(prompt.size() - (size_t) withdrawn);
+                say("[lamina] the reply drew a stop token right after the marker's text: the turn ends at the marker, "
+                    "its text not sent (LAMINA_MARKER_HOLD)");
+            }
             if (leaving) break;
             if (!cancel.is_set() && (resume_differs || resume.pending())) {
                 // LAMINA_BATCH_NAN_RECOVER: the pass run again did not give back what the client already read
@@ -1033,14 +1091,31 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
             }
             if (named_marker && !cancel.is_set()) {
                 // the marker's text in plain tokens, as a message's text reads it; the engine continues from what it holds
-                const std::vector<int32_t> extra = tok.encode(tok.decode({*named_marker}), false);
+                const std::string marker_text = tok.decode({*named_marker});
+                const std::vector<int32_t> extra = tok.encode(marker_text, false);
                 if (max_new - n - (int64_t) extra.size() < 1) break;   // no room left: "length"
                 ++marker_names;
-                say("[lamina] the reply named " + tok.decode({*named_marker}) + " in its text: continuing past it (literal_markers)");
-                join_tokens(extra);
-                if (stops && stops->hit) {
-                    finish = "stop";
-                    break;
+                say("[lamina] the reply named " + marker_text + " in its text: continuing past it (literal_markers)");
+                // LAMINA_MARKER_HOLD: the tokens join the reply and the next pass's prompt now, their text waits for the
+                // next token (take_token). Not when a stop string could end inside that text: its last character
+                // occurring in it is necessary for that, and without it the text's later parse cuts nothing here.
+                const bool hold = marker_hold && std::none_of(stop_list.begin(), stop_list.end(), [&](const std::string& s) {
+                    return !s.empty() && marker_text.find(s.back()) != std::string::npos;
+                });
+                if (hold) {
+                    for (const int32_t t : extra) {
+                        ++n;
+                        raw_ids.push_back(t);
+                        seg.push_back(t);
+                        held_marker.push_back(t);
+                        held_n.push_back(n);
+                    }
+                } else {
+                    join_tokens(extra);
+                    if (stops && stops->hit) {
+                        finish = "stop";
+                        break;
+                    }
                 }
                 prompt.insert(prompt.end(), seg.begin(), seg.end());
                 continue;
@@ -1114,6 +1189,12 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
             prompt.insert(prompt.end(), seg.begin(), seg.end());
             prompt.insert(prompt.end(), extra.begin(), extra.end());
         }
+        if (!held_marker.empty() && !leaving) {
+            // LAMINA_MARKER_HOLD: the reply ended without another token after the marker's text (cancelled, no room,
+            // the engine ended): the text goes out as it would have when it was joined
+            flush_held();
+            if (stops && stops->hit) finish = "stop";
+        }
         // the engine holds this prompt and every token it sent: the next turn's prompt takes those ids up to where its
         // text differs (PromptEncoder.remember_reply)
         if (!par && emb.empty() && engine->held && engine->held->ids.size() >= ids.size() &&
@@ -1136,6 +1217,12 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
                 "new request with a short prompt does the same, restart the server and report it (#606)");
         }
     } catch (...) {
+        if (!held_marker.empty() && !leaving) {
+            try {   // LAMINA_MARKER_HOLD: the marker's text was sent before the error without the hold
+                flush_held();
+            } catch (...) {
+            }
+        }
         if (finish == "length") finish = "error";
         bookkeeping();
         if (turn.owns_lock()) turn.unlock();

@@ -530,6 +530,16 @@ int run(int argc, char** argv) {
         svc.answer_room = jget(cfg, "answer_room") != false;
         svc.reasoning_close_retry = jget(cfg, "reasoning_close_retry") == true;   // #1053: opt-in
         svc.literal_markers = jget(cfg, "literal_markers") != false;
+        {   // LAMINA_MARKER_HOLD=1, in this process's environment or the config's "env" (docs/MARKER_HOLD.md)
+            const json& env = jget(cfg, "env");
+            const json& v = env.is_object() ? jget(env, "LAMINA_MARKER_HOLD") : env;
+            const char* own = std::getenv("LAMINA_MARKER_HOLD");
+            svc.marker_hold = (own != nullptr && own[0] == '1' && own[1] == '\0') ||
+                              (v.is_string() && v.get<std::string>() == "1") || (v.is_number_integer() && v.get<int64_t>() == 1);
+            if (svc.marker_hold && svc.literal_markers)
+                say("[lamina] LAMINA_MARKER_HOLD=1: the text of a stop marker a reply names waits for the next token; a "
+                    "stop token drawn right after it ends the turn there and the text is not sent");
+        }
         if (const json& n = jget(cfg, "short_opening_tokens"); !n.is_null()) {
             if (!n.is_number_integer() || n.get<int64_t>() < 0)
                 throw ConfigError("\"short_opening_tokens\" must be a whole number, 0 or more, not " + py_repr_value(n));
