@@ -3327,7 +3327,23 @@ int lamina::program::run(int argc, char** argv) {
         std::vector<int> nonfinite_slots;
         lamina::program::FlashBatchOps ops;
         ops.nonfinite_slots = [&] { return nonfinite_slots; };
+        // Per-request decode-stage figures (diagnostics only): each verify window's wall time, CPU expert pool time,
+        // host wait for the GPU ring, CPU-computed vs routed expert entries and expert-cache hits/lookups. A window
+        // shared by two slots counts for both. Reported on the slot's BDONE line.
+        struct SlotStage { int64_t windows = 0, cpu_experts = 0, routed = 0, hits = 0, lookups = 0;
+                           double window_ms = 0, pool_ms = 0, wait_ms = 0; };
+        std::vector<SlotStage> slot_stage((size_t) o.batch);
+        ops.report = [&](int b) {
+            const SlotStage& x = slot_stage[(size_t) b];
+            char line[384];
+            std::snprintf(line, sizeof line, "batch_windows=%lld window_ms=%.3f pool_ms=%.3f verify_wait_ms=%.3f "
+                          "cpu_experts=%lld routed_experts=%lld expert_hits=%lld expert_lookups=%lld",
+                          (long long) x.windows, x.window_ms, x.pool_ms, x.wait_ms, (long long) x.cpu_experts,
+                          (long long) x.routed, (long long) x.hits, (long long) x.lookups);
+            return std::string(line);
+        };
         ops.prepare = [&](int b, const lamina::program::FlashRequest& r, std::string& e) {
+            slot_stage[(size_t) b] = SlotStage{};
             if (!r.image_file.empty() && !o.vision) { e = "vision was not enabled"; return false; }
             auto& session = *batch_sessions[(size_t) b];
             requests[(size_t) b] = &r;
@@ -3407,7 +3423,22 @@ int lamina::program::run(int argc, char** argv) {
             drive_window(&drive, n);
             drive.adapt_next = !drive.d.usage.empty() && ((batch_round + 1) % o.adapt_every) == 0;
             drive.flush_next = !drive.d.usage.empty() && ((batch_round + 2) % o.adapt_every) == 0;
+            const auto stage_t0 = std::chrono::steady_clock::now();
+            const double pool0 = drive.cpu_ms, wait0 = ver.ms_wait;
+            const int64_t miss0 = drive.d.multi_misses, entry0 = drive.d.multi_entries,
+                          hit0 = drive.d.cache_hits + drive.d.tier_entries, look0 = hit0 + drive.d.cache_refused;
             const bool ok = ver.run_slot_rows(rows, n, tokens, positions, &drive_pool_multi, &drive, out, e);
+            if (ok) {
+                const double window_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - stage_t0).count();
+                const int64_t hit1 = drive.d.cache_hits + drive.d.tier_entries, look1 = hit1 + drive.d.cache_refused;
+                for (int t = 0; t < n;) {
+                    const int a = t++, b = rows[a]; while (t < n && rows[t] == b) ++t;
+                    SlotStage& x = slot_stage[(size_t) b];
+                    ++x.windows; x.window_ms += window_ms; x.pool_ms += drive.cpu_ms - pool0; x.wait_ms += ver.ms_wait - wait0;
+                    x.cpu_experts += drive.d.multi_misses - miss0; x.routed += drive.d.multi_entries - entry0;
+                    x.hits += hit1 - hit0; x.lookups += look1 - look0;
+                }
+            }
             ++batch_round;
             if (!drive.join_adapt()) { e = "batch adaptive refill failed"; return false; }
             if (!ok || drive.d.failed) { if (drive.d.failed && drive.d.fail) e = drive.d.fail; return false; }

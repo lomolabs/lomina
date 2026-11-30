@@ -402,6 +402,7 @@ json request_timings(int64_t prompt_tokens, int64_t generated, const json& last)
     }
     if (jget(last, "scheduling_max_gap_ms").is_number()) t["scheduling_max_gap_ms"] = last["scheduling_max_gap_ms"];
     if (truthy(jget(last, "expert_tiers"))) t["expert_tiers"] = last["expert_tiers"];
+    if (jget(last, "batch_stage").is_object()) t["batch_stage"] = last["batch_stage"];
     return t;
 }
 

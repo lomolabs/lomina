@@ -375,10 +375,22 @@ void LaminaEngine::apply_bdone(const std::vector<std::string>& f) {
     l.erase("error_message");
     if (const std::string error = lamina::program::terminal_error_message(f); !error.empty()) l["error_message"] = error;
     if (lamina::program::terminal_engine_fatal(f)) l["engine_fatal"] = true;
+    // Diagnostic decode-stage figures the batch engine appends (allowlisted keys only; unknown fields ignored).
+    static const std::vector<std::string> stage_ints = {"batch_windows", "cpu_experts", "routed_experts", "expert_hits",
+                                                        "expert_lookups"};
+    static const std::vector<std::string> stage_floats = {"window_ms", "pool_ms", "verify_wait_ms"};
+    json stage = json::object();
     for (size_t i = 5; i < f.size(); ++i) {
         constexpr std::string_view key = "scheduling_max_gap_ms=";
         if (f[i].rfind(key, 0) == 0) l["scheduling_max_gap_ms"] = std::atof(f[i].c_str() + key.size());
+        const size_t eq = f[i].find('=');
+        if (eq == std::string::npos) continue;
+        const std::string k = f[i].substr(0, eq), v = f[i].substr(eq + 1);
+        if ((k == "drafts_offered" || k == "drafts_accepted") && digits(v)) l[k] = std::stoll(v);
+        else if (std::find(stage_ints.begin(), stage_ints.end(), k) != stage_ints.end() && digits(v)) stage[k] = std::stoll(v);
+        else if (std::find(stage_floats.begin(), stage_floats.end(), k) != stage_floats.end()) stage[k] = std::atof(v.c_str());
     }
+    if (!stage.empty()) l["batch_stage"] = stage;
 }
 
 std::string LaminaEngine::bdone_after_eos(int slot, double wait_s) {

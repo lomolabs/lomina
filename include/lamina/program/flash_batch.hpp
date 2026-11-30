@@ -35,6 +35,7 @@ struct FlashSlot {
     /// The drafter's kept proposals for this slot's next window, in chain order (n_proposals of them).
     std::array<int32_t, kMaxDrafts> proposals{};
     int n_proposals = 0;
+    int64_t drafts_offered = 0, drafts_accepted = 0;   // this request's verified drafts and the kept ones
     bool active = false, solo = false, admitting = false, reading = false;
     uint64_t stop_epoch = 0, cancel_epoch = 0;
     double prompt_ms = 0, max_gap_ms = 0;
@@ -51,6 +52,8 @@ struct FlashBatchOps {
     /// draft(slot, first_row, rows, old_pos, accepted_row, picks, max_drafts, proposals, n_proposals, error):
     /// at most max_drafts kept proposals in chain order; proposals holds FlashSlot::kMaxDrafts entries.
     std::function<bool(int, int, int, int64_t, int, const int32_t*, int, int32_t*, int&, std::string&)> draft;
+    /// Optional: the slot's own decode-stage figures as space-separated key=value fields for its BDONE line.
+    std::function<std::string(int)> report;
 };
 
 class FlashBatchServe {
@@ -86,8 +89,14 @@ class FlashBatchServe {
             (error.empty() ? "" : " error_hex=" + terminal_error_hex(error));
         if (s.solo || s.admitting) serve_print("DONE %lld %zu %.3f %.3f %s 0 0 0 0 0%s\n", (long long) s.produced,
             s.request.prompt.size(), s.prompt_ms, ms(s.decoded), why, note.c_str());
-        else serve_print("BDONE %d %lld %s %.3f scheduling_max_gap_ms=%.3f%s\n", b,
-            (long long) s.produced, why, ms(s.decoded), s.max_gap_ms, note.c_str());
+        else {
+            // Diagnostics only (no effect on decoding): this request's drafts and the adapter's stage figures.
+            std::string figures = " drafts_offered=" + std::to_string(s.drafts_offered) +
+                                  " drafts_accepted=" + std::to_string(s.drafts_accepted);
+            if (ops_.report) { const std::string extra = ops_.report(b); if (!extra.empty()) figures += " " + extra; }
+            serve_print("BDONE %d %lld %s %.3f scheduling_max_gap_ms=%.3f%s%s\n", b,
+                (long long) s.produced, why, ms(s.decoded), s.max_gap_ms, figures.c_str(), note.c_str());
+        }
         if (s.admitting) { serve_print("BADM %d 0\n", b); s.admitting = false; }
         s.active = s.reading = false;
     }
@@ -138,6 +147,8 @@ class FlashBatchServe {
             int k = 1;
             while (k < count[b] && !eos(picks[a + k - 1]) && picks[a + k - 1] == tokens[a + k]) ++k;
             keep[b] = k;
+            slots_[(size_t) b].drafts_offered += count[b] - 1;
+            slots_[(size_t) b].drafts_accepted += k - 1;
         }
         if (!ops_.commit(keep, err)) return false;
         for (int b = 0; b < (int) slots_.size(); ++b) if (count[b]) {

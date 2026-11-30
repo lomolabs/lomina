@@ -211,6 +211,7 @@ void multi_draft_scenario(int nslots, int max_drafts, int64_t max_new, int64_t e
         for(int j=0;j<md;++j) out[j]= j<good+1 ? picks[a]+1+j : picks[a]+1000+j;
         if(b==3) n_out=0; // a slot whose drafter keeps nothing still decodes one row
         return true; };
+    ops.report=[&](int b){ return "fixture_report="+std::to_string(b); };
     for(int b=0;b<nslots;++b) c.push("BGEN "+std::to_string(b)+" "+std::to_string(max_new)+" "+std::to_string(100*b+1)+","+std::to_string(100*b+2)+","+std::to_string(100*b+3));
     std::vector<int64_t> eos; if(eos_token>=0) eos.push_back(eos_token);
     FlashBatchServe serve(4,256,100000,4,true,eos,std::move(ops),serve_io(),max_drafts);
@@ -236,6 +237,13 @@ void multi_draft_scenario(int nslots, int max_drafts, int64_t max_new, int64_t e
         assert(max_slot_rows[b]<=1+max_drafts);
         if(b%3>=1 && max_drafts>=2 && b!=3) assert(accepted[b]>0);
         if(b==3) assert(offered[b]==0);
+        // The slot's BDONE carries its own verified/kept draft counts and the adapter's report fields.
+        const std::string head="BDONE "+std::to_string(b)+" ";
+        const size_t at=c.output.find(head); assert(at!=std::string::npos);
+        const std::string line=c.output.substr(at,c.output.find('\n',at)-at);
+        assert(line.find(" drafts_offered="+std::to_string(offered[b])+" ")!=std::string::npos);
+        assert(line.find(" drafts_accepted="+std::to_string(accepted[b]))!=std::string::npos);
+        assert(line.find(" fixture_report="+std::to_string(b))!=std::string::npos);
     }
     assert(max_window<=8);
     if(nslots>=2) assert(max_chain_when_shared<=std::max(1,8/2-1));   // never drafts past a shared window's room
