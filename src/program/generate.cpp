@@ -3657,6 +3657,14 @@ int lamina::program::run(int argc, char** argv) {
             !ver.init_slots(batch_sessions, err)) { std::fprintf(stderr, "lamina batch: %s\n", err.c_str()); return 1; }
         hook_verifier(ver);
         ver.set_split(false); // slot groups are state boundaries, never speculative split groups
+        // LAMINA_BATCH_SPLIT=1 (opt-in): a window of exactly two slots runs as two token groups cut at the slot
+        // boundary, so the CPU takes one slot's experts while the GPU runs the other slot's mixer and router (the
+        // slots share no state; every token's arithmetic is unchanged)
+        if (const char* bs = std::getenv("LAMINA_BATCH_SPLIT"); bs != nullptr && bs[0] == '1' && bs[1] == '\0') {
+            ver.set_batch_split(true);
+            std::fprintf(stderr, "lamina batch: split windows on: a two-slot window pipelines one slot's CPU experts "
+                                 "with the other slot's GPU mixer\n");
+        }
         drive.d.plan = ver.plan_sink(); drive.d.host_res = ver.residency();
         drive.d.pcie_num = std::clamp((int) (o.pcie_frac * 256.0 + 0.5), 0, 256);
         ver.set_pcie_share(drive.d.pcie_num > 0);

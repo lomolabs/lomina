@@ -42,6 +42,16 @@ void scenario(bool mtp) {
         assert(lamina::core::batch_rows_error(slots,8,pos,4,4));
         pos[0]=-1; assert(lamina::core::batch_rows_error(slots,8,pos,4,8));
     }
+    {   // LAMINA_BATCH_SPLIT: two slots' runs split at the boundary; off, one slot or three slots stay one group
+        int cut = -1;
+        const int two[] = {0,0,1,1}, uneven[] = {1,0,0}, one[] = {2,2}, three[] = {0,1,1,3};
+        assert(lamina::core::batch_split_groups(two,4,true,&cut) == 2 && cut == 2);
+        assert(lamina::core::batch_split_groups(uneven,3,true,&cut) == 2 && cut == 1);
+        assert(lamina::core::batch_split_groups(two,4,false,&cut) == 1 && cut == 4);
+        assert(lamina::core::batch_split_groups(one,2,true,&cut) == 1 && cut == 2);
+        assert(lamina::core::batch_split_groups(three,4,true,&cut) == 1 && cut == 4);
+        assert(lamina::core::batch_split_groups(two,1,true,&cut) == 1 && cut == 1);
+    }
     struct Channel {
         std::mutex m; std::condition_variable cv; std::deque<std::string> input;
         bool ended=false; std::string output; size_t pushed=0, reads=0;

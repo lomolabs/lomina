@@ -152,6 +152,9 @@ public:
     /// Plan v0.3 P6: split the window into two token groups and pipeline the CPU experts of one with the GPU work
     /// of the other (default on).  Set before the first `run`.
     void set_split(bool on) { split_ = on; }
+    /// LAMINA_BATCH_SPLIT (opt-in): a batch window of exactly two slots runs as the two token groups above, cut at
+    /// the slot boundary (`batch_split_groups`).  Every token's arithmetic is unchanged.  Set before the first run.
+    void set_batch_split(bool on) { batch_split_ = on; }
     /// Plan v0.3 P6: how the PCIe share of the misses reaches the GPU: 0 = DMA into staging (the copy engine works
     /// beside the CPU; best when the CPU is compute-bound, the i-quants), 1 = the grouped kernel reads the mapped
     /// arena directly, 2 = a copy kernel stages it inside the graph (no API calls on the pool's thread; best when
@@ -287,6 +290,8 @@ private:
     static void publish_plan(void* ctx);
     void set_plan_slot(int grp);
     bool split_ = false;   // opt-in (--spec-split): exact but slower, see the overlap study
+    bool batch_split_ = false;   // opt-in (LAMINA_BATCH_SPLIT): a two-slot batch window split at the slot boundary
+    int batch_cut_ = 0;          // that window's cut (the second slot's first row), set by run_slot_rows
     bool pcie_share_ = true;
     int groups_[9] = {};
     float* h_ymiss_ = nullptr;   float* m_ymiss_ = nullptr;     // T * k * n_embd

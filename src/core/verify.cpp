@@ -441,8 +441,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             fn(first, t, row_session(first));
         }
     };
-    const int G = (!batch_mode_ && split_ && T >= 2) ? 2 : 1;
-    const int tb_[2] = {0, (T + 1) / 2}, te_[2] = {G == 2 ? (T + 1) / 2 : T, T};
+    // a batch window: the groups run_slot_rows chose for its layout (two only under LAMINA_BATCH_SPLIT, at the slot
+    // boundary); otherwise --spec-split's halves
+    const int G = batch_mode_ ? (groups_[T] == 2 ? 2 : 1) : (split_ && T >= 2) ? 2 : 1;
+    const int cut = batch_mode_ && G == 2 ? batch_cut_ : (T + 1) / 2;
+    const int tb_[2] = {0, cut}, te_[2] = {G == 2 ? cut : T, T};
     groups_[T] = G;
     // --window-profile: row l < n_layers holds layer l's stages, row n_layers the window's own stamps
     auto stamp = [&](int64_t row, int i, cudaStream_t st) {
@@ -1299,7 +1302,8 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     volatile uint32_t* const seq = h_seq_;
     volatile uint32_t* const flag = h_flag_;
     const int G = groups_[T] > 0 ? groups_[T] : 1;
-    const int gtb[2] = {0, (T + 1) / 2}, gte[2] = {G == 2 ? (T + 1) / 2 : T, T};
+    const int cut = batch_mode_ && G == 2 ? batch_cut_ : (T + 1) / 2;
+    const int gtb[2] = {0, cut}, gte[2] = {G == 2 ? cut : T, T};
     // per GPU tier, a pool whose tier rows came after the CPU's: the host time until they were in
     const volatile uint32_t* late_flag[kMaxGpuTiers] = {};
     uint32_t late_want[kMaxGpuTiers] = {};
@@ -1731,7 +1735,10 @@ bool Verifier::run_slot_rows(const int* rows, int T, const int32_t* tokens, cons
         if (old->second.exec) cudaGraphExecDestroy(old->second.exec);
         slot_exec_.erase(old);
     }
-    groups_[T] = 1;
+    // the layout decides the groups (the graph key holds the layout, so a cached graph always matches them); the
+    // single-stream graph of the same T keeps its own groups, restored below
+    const int solo_groups = groups_[T];
+    groups_[T] = batch_split_groups(rows, T, batch_split_, &batch_cut_);
     SlotGraph& entry = slot_exec_[key];
     entry.used = ++slot_tick_;
     cudaGraphExec_t& cached = entry.exec;
@@ -1739,6 +1746,7 @@ bool Verifier::run_slot_rows(const int* rows, int T, const int32_t* tokens, cons
     batch_mode_ = true;
     const bool ok = run(T, tokens, 0, pool, user, out, err);
     batch_mode_ = false;
+    groups_[T] = solo_groups;
     std::swap(exec_[T], cached);
     last_batch_ = ok;
     return ok;
