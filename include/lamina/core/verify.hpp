@@ -107,6 +107,13 @@ public:
     /// snapshot (`batch_tail_`, which the commit restores from too), the indexer tails of the last window's slots, and
     /// waits.  Everything else a window writes is rewritten before it is read again (docs).  Unset: never called.
     bool set_batch_recover(std::string& err);
+    /// LAMINA_BATCH_NANSCAN=2 (diagnostics only; docs/FLASH_BATCH.md "Finding a non-finite batch row"): every window
+    /// graph also checks each token group's rows after each stage of each layer (mixer input, indexer projections,
+    /// K, V, Q, attention, mixer output, GDN output, FFN input, FFN output) and marks the stages that hold a NaN or an
+    /// infinity, per layer and row, in mapped words cleared before each window.  Call before the first window (the
+    /// graphs are captured with it).  stage_report: the first layer with a mark, each of its rows' stages.
+    bool set_stage_scan(std::string& err);
+    std::string stage_report(int T) const;
     bool save_batch_state(const int* rows, int T, std::string& err);
     bool restore_batch_state(std::string& err);
     void set_slot_sampling(int slot, const lamina::kernels::SamplerParams& sp,
@@ -248,6 +255,7 @@ private:
     GraphLog* graph_log_ = nullptr;   // LAMINA_BATCH_STATS (set_batch_stats)
     bool batch_cycle_ = false;        // LAMINA_BATCH_CYCLE (set_batch_cycle)
     std::vector<float*> ple_hist_save_;   // LAMINA_BATCH_NAN_RECOVER (set_batch_recover): per slot, its PLE history
+    uint32_t* h_stage_ = nullptr; uint32_t* m_stage_ = nullptr;   // LAMINA_BATCH_NANSCAN=2 (set_stage_scan): [layer][row]
     int32_t* h_commit_cycle_ = nullptr;   // ... per slot: [n_keep, last row, pos_0 .. pos_{max_t-1}], pinned
     int last_groups_ = 1, last_cut_ = 0;
     std::vector<lamina::kernels::SamplerParams> slot_sampling_;

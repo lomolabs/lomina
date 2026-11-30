@@ -176,6 +176,18 @@ If no pool row was non-finite, the line says so. The fault then lies after the p
 
 The checks read host memory the pool already holds, so no value changes. They cost about one pass over the group's input rows and its CPU rows per pool call. Q8_1 input layers (i-quant packs) are not scanned.
 
+**`LAMINA_BATCH_NANSCAN=2`** does the same, and also has every window graph check each token group's rows on the GPU after each stage of each layer (`Verifier::set_stage_scan`, kernel `rows_nonfinite_mark`):
+- mixer input;
+- indexer projections, K, V, Q and attention (QSA layers);
+- GDN output (GDN layers);
+- mixer output, FFN input and FFN output.
+
+Each stage that holds a NaN or an infinity sets its bit in a mapped word per layer and row, cleared before each window. The scan line then ends with the first layer that has a mark, and each of its rows' stages, for example:
+```
+... | first non-finite stage marks at layer 3: row 1: attention mixer output FFN input FFN output
+```
+The earliest stage in that list is the kernel whose output first went non-finite, so the fault is in that kernel or its inputs. Under `LAMINA_BATCH_NAN_RECOVER` each diagnostic replay prints its own line. If the replays start at a later stage than the first run (attention, say, where the first run started at the mixer input), they are failing from state the first run left, not from the fault again. Each stage has its own word per layer and row, written by one stream with a plain store. The checks only read. They are recorded into the graphs only with the scan on, so set it at engine start, and they cost a small kernel per stage, group and layer.
+
 ## Recovering from a non-finite batch window (`LAMINA_BATCH_NAN_RECOVER=1`)
 
 Default off. Unset (anything but `1`), every non-finite window fails closed as before: no copy is made, nothing is asked, the server ends the request with an error.

@@ -43,6 +43,11 @@ void gdn_step_commit(float* state, const float* h, int conv_channels, const floa
 /// Spin until *flag >= value (a mapped host flag).  The value is fixed at capture, so several rings can be
 /// outstanding at once (the split verify window keeps two).
 void wait_flag_ge(const uint32_t* flag, uint32_t value, void* stream);
+/// LAMINA_BATCH_NANSCAN=2 (diagnostics only): words[(word0 + r) * word_stride] = 1 for each row r < rows of `width`
+/// floats (row r at x + r * stride) that holds a NaN or an infinity.  Reads only; each word has one writer (a plain
+/// store, no read-modify-write on the mapped word).
+void rows_nonfinite_mark(const float* x, int64_t stride, int64_t width, int rows, uint32_t* words, int word0,
+                         int word_stride, void* stream);
 /// *dst = the GPU's global nanosecond timer when the stream reaches this point (`--window-profile`).
 void gpu_stamp(unsigned long long* dst, void* stream);
 

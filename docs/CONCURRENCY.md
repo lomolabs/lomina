@@ -304,7 +304,11 @@ Bisection:
 | on | off | 5 clean runs. A three-slot window is not split then, so these runs had little concurrent exposure, and the two-slot case is not cleared |
 | on | on | faults |
 
-A replay of a faulting window once came out finite and wrong, so the fault can also leave values finite (docs/FLASH_BATCH.md, "Recovering from a non-finite batch window"). The mechanism is not found yet. The per-row, per-group and per-lane buffers in the table above were checked again, and so were the top-k barrier state, which these positions never use (one chunk a query), and the attention scratch's sizing.
+A replay of a faulting window once came out finite and wrong (docs/FLASH_BATCH.md, "Recovering from a non-finite batch window"). It is not known whether the fault can also leave an untouched window finite and wrong.
+- The fault is sticky. One window was non-finite in its first run and both replays, against a base rate of about one window in 3,000. Either that window's data, or state the first run left and the replays' restore does not cover, keeps it failing.
+- A finite-wrong replay has two readings: the race leaving values finite that time, or a replay of poisoned state.
+
+The mechanism is not found yet. `LAMINA_BATCH_NANSCAN=2` names the first stage that goes non-finite in each run of a window: compare the first run's with each replay's. The per-row, per-group and per-lane buffers in the table above were checked again, and so were the top-k barrier state, which these positions never use (one chunk a query), and the attention scratch's sizing.
 
 **The interim gate.** `LAMINA_BATCH_CONCURRENT_MIN_ROWS=R` (opt-in, 2..8; unset or 1: as before) records a split window on two lanes only when every slot run in it holds at least R rows (`batch_runs_at_least`). Otherwise both groups go on A's lane, as without `LAMINA_BATCH_CONCURRENT`.
 - The decision depends on the layout alone, the window graph's key. `record_window` and the host's ring words in `run()` make it from the same rows, so it is the same every time.

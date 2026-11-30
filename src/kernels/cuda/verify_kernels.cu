@@ -670,6 +670,31 @@ void wait_flag_ge(const uint32_t* flag, uint32_t value, void* stream) {
 }
 
 namespace {
+// a NaN or an infinity: the exponent's bits all ones (a test fast math cannot fold away), as argmax_rows_kernel's
+__global__ void rows_nonfinite_mark_kernel(const float* __restrict__ x, long long stride, long long width,
+                                           uint32_t* words, int word0, int word_stride) {
+    const int r = (int) blockIdx.x;
+    const float* row = x + (long long) r * stride;
+    int bad = 0;
+    for (long long i = threadIdx.x; i < width; i += blockDim.x)
+        bad |= (__float_as_uint(row[i]) & 0x7f800000u) == 0x7f800000u;
+    bad = __syncthreads_or(bad);
+    if (threadIdx.x == 0 && bad) {
+        *(volatile uint32_t*) &words[(long long) (word0 + r) * word_stride] = 1u;
+        __threadfence_system();
+    }
+}
+}  // namespace
+
+void rows_nonfinite_mark(const float* x, int64_t stride, int64_t width, int rows, uint32_t* words, int word0,
+                         int word_stride, void* stream) {
+    if (rows <= 0) return;
+    rows_nonfinite_mark_kernel<<<(unsigned) rows, 256, 0, (cudaStream_t) stream>>>(x, stride, width, words, word0,
+                                                                                   word_stride);
+    check("rows_nonfinite_mark");
+}
+
+namespace {
 __global__ void gpu_stamp_kernel(unsigned long long* dst) {
     unsigned long long t;
     asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));

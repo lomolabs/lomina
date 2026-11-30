@@ -112,6 +112,7 @@ Verifier::~Verifier() {
     }
     for (const auto& e : slot_exec_) if (e.second.exec) cudaGraphExecDestroy(e.second.exec);
     for (float* p : ple_hist_save_) if (p) cudaFree(p);
+    if (h_stage_) cudaFreeHost(h_stage_);
     if (batch_tail_) cudaFree(batch_tail_);
     if (arena_) cudaFree(arena_);
     if (xk_dev_) cudaFree(xk_dev_);
@@ -414,6 +415,52 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     return true;
 }
 
+namespace {
+// LAMINA_BATCH_NANSCAN=2: the stages a window's rows are checked after (set_stage_scan), in pipeline order
+constexpr uint32_t kStageIn = 1, kStageIdx = 2, kStageK = 4, kStageV = 8, kStageQ = 16, kStageAttn = 32,
+                   kStageMix = 64, kStageGdnY = 128, kStageFfnIn = 256, kStageFfnOut = 512;
+constexpr int kStages = 10;   // the words a (layer, row) has: one a stage
+constexpr const char* kStageNames[] = {"mixer input", "indexer projections", "K", "V", "Q", "attention",
+                                       "mixer output", "GDN output", "FFN input", "FFN output"};
+}  // namespace
+
+bool Verifier::set_stage_scan(std::string& err) {
+    if (g_ == nullptr) { err = "verify: LAMINA_BATCH_NANSCAN=2 needs init first"; return false; }
+    if (h_stage_ != nullptr) return true;
+    void* dev = nullptr;
+    if (!mapped((size_t) g_->n_layers * (size_t) max_t_ * kStages * sizeof(uint32_t), (void**) &h_stage_, &dev)) {
+        h_stage_ = nullptr;
+        err = "verify: LAMINA_BATCH_NANSCAN=2's stage words could not be mapped";
+        return false;
+    }
+    m_stage_ = (uint32_t*) dev;
+    std::memset(h_stage_, 0, (size_t) g_->n_layers * (size_t) max_t_ * kStages * sizeof(uint32_t));
+    bool captured = !slot_exec_.empty();
+    for (cudaGraphExec_t e : exec_) captured = captured || e != nullptr;
+    if (captured)
+        std::fprintf(stderr, "lamina verify: LAMINA_BATCH_NANSCAN=2 set after a graph was captured: that graph has no "
+                             "stage checks\n");
+    return true;
+}
+
+std::string Verifier::stage_report(int T) const {
+    if (h_stage_ == nullptr || g_ == nullptr) return "";
+    for (int64_t l = 0; l < g_->n_layers; ++l) {
+        std::string line;
+        for (int t = 0; t < T && t < max_t_; ++t) {
+            const volatile uint32_t* w = (volatile const uint32_t*) h_stage_ + (size_t) (l * max_t_ + t) * kStages;
+            bool any = false;
+            for (int b = 0; b < kStages; ++b) any = any || w[b] != 0;
+            if (!any) continue;
+            line += (line.empty() ? "" : "; ") + std::string("row ") + std::to_string(t) + ":";
+            for (int b = 0; b < kStages; ++b)
+                if (w[b] != 0) line += std::string(" ") + kStageNames[b];
+        }
+        if (!line.empty()) return "first non-finite stage marks at layer " + std::to_string(l) + ": " + line;
+    }
+    return "no stage marks (every checked stage finite)";
+}
+
 bool Verifier::batch_concurrent_switch() {
     static const bool on = [] {
         const char* v = std::getenv("LAMINA_BATCH_CONCURRENT");
@@ -534,6 +581,15 @@ bool Verifier::record_window(int T, cudaStream_t origin, std::string& err) {
             while (t < end && batch_rows_[t] == batch_rows_[first]) ++t;
             fn(first, t, row_session(first));
         }
+    };
+    // LAMINA_BATCH_NANSCAN=2 (set_stage_scan): rows [tb, tb + n) of `x` checked after a stage of layer l, setting the
+    // words [l][row][stage] on stream `st`, one word a stage so no two streams write one (recorded only with the scan on)
+    auto smark = [&](const float* x, int64_t stride, int64_t width, int tb, int n, int64_t l, uint32_t bit,
+                     cudaStream_t st) {
+        if (m_stage_ == nullptr) return;
+        int stage = 0;
+        while ((1u << stage) != bit) ++stage;
+        rows_nonfinite_mark(x, stride, width, n, m_stage_ + stage, (int) (l * max_t_) + tb, kStages, st);
     };
     // a batch window: the groups run_slot_rows chose for its layout (two only under LAMINA_BATCH_SPLIT, at the slot
     // boundary); otherwise --spec-split's halves
@@ -796,6 +852,7 @@ bool Verifier::record_window(int T, cudaStream_t origin, std::string& err) {
             fused_gr_read_multi(fa, n, ln.grs, cs);
         };
         gr_read_group(0, pending, inj2_, inj_, nullptr, nullptr, nullptr);
+        smark(mixed_ + tb * N, N, N, tb, n, l, kStageIn, cs);
         stamp(l, 1, cs);
         float* xm = mixed_ + tb * N;
         try {
@@ -849,8 +906,10 @@ bool Verifier::record_window(int T, cudaStream_t origin, std::string& err) {
                         (const float*) wnm->data, EPS, y_ + (size_t) a * ZV, (int) HK, (int) HV,
                         b - a, nullptr, cs, 0);
                 });
+                smark(y_ + (size_t) tb * ZV, ZV, ZV, tb, n, l, kStageGdnY, cs);
                 quant(y_ + (size_t) tb * ZV, ZV);
                 proj(wout, bo_ + tb * N, ZV, N, cs);
+                smark(bo_ + tb * N, N, N, tb, n, l, kStageMix, cs);
             } else {
                 // ======================= QSA =======================
                 const int64_t qi = qsa_idx[(size_t) l];
@@ -888,6 +947,8 @@ bool Verifier::record_window(int T, cudaStream_t origin, std::string& err) {
                 bf16_gemv_fp32_mmvf_multi(xm, (const uint16_t*) wik->data, idx_raw + tb * ID, N, ID, n, ln.side,
                                           (const uint16_t*) wiq->data, qidx_ + tb * IQ * ID, IQ * ID);
                 if (!mark(ln.side, ln.iproj)) return false;
+                smark(idx_raw + tb * ID, ID, ID, tb, n, l, kStageIdx, ln.side);
+                smark(qidx_ + tb * IQ * ID, IQ * ID, IQ * ID, tb, n, l, kStageIdx, ln.side);
                 const int32_t* saved_mrope = mrope_table();
                 groups(tb, te, [&](int a, int b, SessionState& sx) {
                 const QsaState& qst = batch_mode_ ? sx.qsa_states[qi] : st;
@@ -930,12 +991,15 @@ bool Verifier::record_window(int T, cudaStream_t origin, std::string& err) {
                 }
                 proj(wk, kcur_ + tb * NKV * HD, N, NKV * HD, ln.kst);
                 norm_rope(kcur_ + tb * NKV * HD, (int) HD, kcur_ + tb * NKV * HD, wkn, (int) NKV, (int) HD, ln.kst);
+                smark(kcur_ + tb * NKV * HD, NKV * HD, NKV * HD, tb, n, l, kStageK, ln.kst);
                 if (!mark(ln.kst, ln.kjoin)) return false;
                 proj(wv, vcur_ + tb * NKV * HD, N, NKV * HD, cs);
+                smark(vcur_ + tb * NKV * HD, NKV * HD, NKV * HD, tb, n, l, kStageV, cs);
                 proj(wq, qfull_ + tb * NH * 2 * HD, N, NH * 2 * HD, ln.shs);
                 // the query halves of every token's heads (rows of 2 * HD: query, then gate)
                 norm_rope(qfull_ + tb * NH * 2 * HD, (int) (2 * HD), qcur_ + tb * NH * HD, wqn, (int) NH, (int) HD,
                           ln.shs);
+                smark(qcur_ + tb * NH * HD, NH * HD, NH * HD, tb, n, l, kStageQ, ln.shs);
                 if (!mark(ln.shs, ln.pjoin) || !wait(cs, ln.kjoin)) return false;
                 groups(tb, te, [&](int a, int b, SessionState& sx) {
                     const QsaState& qst = batch_mode_ ? sx.qsa_states[qi] : st;
@@ -950,8 +1014,10 @@ bool Verifier::record_window(int T, cudaStream_t origin, std::string& err) {
                         attn_scratch_ + (size_t) a * attn_scratch_floats_, attn32_ + a * NH * HD,
                         b - a, cs, qfull_ + a * NH * 2 * HD);
                 });
+                smark(attn32_ + tb * NH * HD, NH * HD, NH * HD, tb, n, l, kStageAttn, cs);
                 quant(attn32_ + tb * NH * HD, NH * HD);
                 proj(wo, bo_ + tb * N, NH * HD, N, cs);
+                smark(bo_ + tb * N, N, N, tb, n, l, kStageMix, cs);
             }
         } catch (const std::exception& e) {
             err = "verify layer " + std::to_string(l) + ": " + e.what();
@@ -964,6 +1030,7 @@ bool Verifier::record_window(int T, cudaStream_t origin, std::string& err) {
         gr_read_group(1, true, inj_, inj2_, corrects(l) ? gate_ema_ + (size_t) l * HC * N : nullptr,
                       wn1 != nullptr ? (const float*) wn1->data : nullptr,
                       wn1 != nullptr ? gate_ema_ + (size_t) (l + 1) * HC * N : nullptr);
+        smark(mixed_ + tb * N, N, N, tb, n, l, kStageFfnIn, cs);
         stamp(l, 3, cs);
         // the branches that need only the FFN read fork here; they are recorded after the router, whose blocks are
         // then dispatched first, and run beside its routing, the ring and the hit plan
@@ -1176,6 +1243,7 @@ bool Verifier::record_window(int T, cudaStream_t origin, std::string& err) {
             err = "verify layer " + std::to_string(l) + " combine: " + e.what();
             return false;
         }
+        smark(bo_ + tb * N, N, N, tb, n, l, kStageFfnOut, cs);
         stamp(l, 11, cs);
         if (branches(l) && cudaStreamWaitEvent(cs, join_, 0) != cudaSuccess) {
             err = "verify: the prediction branch could not join";
@@ -1417,6 +1485,8 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     for (int grp = 0; grp < 2; ++grp) *(volatile uint32_t*) (h_flagB_ + grp) = 0;
     *(volatile uint32_t*) h_pseq_ = 0;
     *(volatile uint32_t*) h_pleflag_ = 0;
+    if (h_stage_ != nullptr)
+        std::memset(h_stage_, 0, (size_t) g.n_layers * (size_t) max_t_ * kStages * sizeof(uint32_t));
     for (int grp = 0; grp < 2; ++grp)
         for (int t = 0; t < kMaxGpuTiers; ++t) *(volatile uint32_t*) tier_flag(grp, t) = 0;
     for (uint32_t& r : sink_.tier_ring) r = 0;

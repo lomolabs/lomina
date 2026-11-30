@@ -3812,10 +3812,10 @@ int lamina::program::run(int argc, char** argv) {
         // (core/nan_scan.hpp), and a window whose logits or rows are non-finite prints one line: its layout, cut,
         // positions, the bad logit rows and the first non-finite pool row (layer, group, row, slot, and which side made
         // it).  Unset: nothing is read or printed.
-        const bool batch_nanscan = [] {
-            const char* v = std::getenv("LAMINA_BATCH_NANSCAN");
-            return v != nullptr && v[0] == '1' && v[1] == '\0';
-        }();
+        // (=2: also every window graph's stage checks, Verifier::set_stage_scan)
+        const char* const nanscan_v = std::getenv("LAMINA_BATCH_NANSCAN");
+        const bool stage_scan = nanscan_v != nullptr && nanscan_v[0] == '2' && nanscan_v[1] == '\0';
+        const bool batch_nanscan = stage_scan || (nanscan_v != nullptr && nanscan_v[0] == '1' && nanscan_v[1] == '\0');
         // LAMINA_BATCH_NAN_RECOVER=1 (opt-in, default off; docs/FLASH_BATCH.md "Recovering from a non-finite batch
         // window"): a window whose logits are non-finite commits nothing, and every slot of it ends ("nonfinite", not
         // engine_fatal: FlashBatchOps::nonfinite_recoverable) for the server to run each request again from its
@@ -3841,8 +3841,13 @@ int lamina::program::run(int argc, char** argv) {
         }
         if (batch_nanscan) {
             drive.d.nanscan = true;
-            std::fprintf(stderr, "lamina batch: non-finite scan on (LAMINA_BATCH_NANSCAN=1): FFN input and CPU expert "
-                                 "rows checked in every pool call\n");
+            std::fprintf(stderr, "lamina batch: non-finite scan on (LAMINA_BATCH_NANSCAN=%s): FFN input and CPU expert "
+                                 "rows checked in every pool call%s\n", stage_scan ? "2" : "1",
+                         stage_scan ? ", and every layer's stages in the window graphs" : "");
+        }
+        if (stage_scan && !ver.set_stage_scan(err)) {
+            std::fprintf(stderr, "lamina batch: %s\n", err.c_str());
+            return 1;
         }
         drive.d.plan = ver.plan_sink(); drive.d.host_res = ver.residency();
         drive.d.pcie_num = std::clamp((int) (o.pcie_frac * 256.0 + 0.5), 0, 256);
@@ -4231,6 +4236,7 @@ int lamina::program::run(int argc, char** argv) {
                     line += drive.d.nan_kind == 1 ? ": its FFN input, as the GPU's mixer and router made it"
                                                   : ": CPU expert " + std::to_string(drive.d.nan_expert) + "'s output";
                 }
+                if (stage_scan) line += " | " + ver.stage_report(n);   // (LAMINA_BATCH_NANSCAN=2)
                 std::fprintf(stderr, "%s\n", line.c_str());
             }
             };
