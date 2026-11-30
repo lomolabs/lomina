@@ -190,6 +190,14 @@ public:
     /// batch windows split in two (--spec-split's halves of one sequence) ignore it.
     bool set_batch_concurrent(std::string& err);
     bool batch_concurrent() const { return concurrent_; }
+    /// LAMINA_BATCH_NAN_FALLBACK=1 (generate.cpp; docs/CONCURRENCY.md "Falling back to one lane"): from now on every
+    /// split window records its two groups on one lane, as without LAMINA_BATCH_CONCURRENT, for the rest of the
+    /// process.  The cached slot-layout graphs are dropped (call between windows), so each layout is captured again
+    /// that way when it next runs; returns how many were dropped.
+    int batch_one_lane();
+    bool batch_one_lane_on() const { return one_lane_; }
+    /// whether the last batch window ran its two groups on two lanes
+    bool last_window_concurrent() const { return last_conc_; }
     /// Plan v0.3 P6: how the PCIe share of the misses reaches the GPU: 0 = DMA into staging (the copy engine works
     /// beside the CPU; best when the CPU is compute-bound, the i-quants), 1 = the grouped kernel reads the mapped
     /// arena directly, 2 = a copy kernel stages it inside the graph (no API calls on the pool's thread; best when
@@ -360,6 +368,8 @@ private:
     };
     bool concurrent_ = false;
     int conc_min_rows_ = 1;   // LAMINA_BATCH_CONCURRENT_MIN_ROWS (set_batch_concurrent; batch_runs_at_least)
+    bool one_lane_ = false;   // LAMINA_BATCH_NAN_FALLBACK (batch_one_lane): no window on two lanes any more
+    bool last_conc_ = false;  // the last window's two lanes (run())
     Lane lane_b_;
     void* lane_b_arena_ = nullptr;
     uint32_t* h_seq2_ = nullptr;                      // group B's doorbell word (host; lane_b_.seq its device alias)

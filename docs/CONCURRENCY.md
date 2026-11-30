@@ -318,3 +318,45 @@ The mechanism is not found yet. `LAMINA_BATCH_NANSCAN=2` names the first stage t
 - A profile at --spec 1 then never runs concurrently: its cost is "multi on, concurrent off".
 
 Test: `batch_runs_at_least` in `tests/program/flash_batch_test.cpp`.
+
+## Falling back to one lane (`LAMINA_BATCH_NAN_FALLBACK=1`)
+
+Opt-in. It needs `LAMINA_BATCH_NAN_RECOVER=1`; without it the switch is ignored, and the engine prints that it is. Unset: no fallback.
+
+**What it does.** A non-finite window ends every slot of it (docs/FLASH_BATCH.md, "Recovering from a non-finite batch window"). If that window ran on two lanes, the process also turns the lanes off for good (`Verifier::batch_one_lane`):
+- Every later split window records both groups on lane A, as with `LAMINA_BATCH_CONCURRENT` off.
+- The cached slot-layout graphs are dropped. Each layout is captured again on one lane when it next runs, with the same split, cut and groups.
+
+The server runs each ended request again from its prompt, with its delivered tokens checked one for one. The engine logs one line per fallback:
+```
+lamina batch fallback: window W was non-finite on two lanes: every split window runs on one lane from now on (LAMINA_BATCH_NAN_FALLBACK; N layout graphs dropped, captured again on one lane); its slots run again from their prompts
+```
+Each BDONE carries the process's count (`nan_fallbacks=`). The server shows it in `/v1/status` under `nonfinite.fallbacks`, next to `failures`, `resumes` and `resumes_verified`. That block exists only with `LAMINA_BATCH_NAN_RECOVER` on.
+
+A fault on a window that ran on one lane has no fallback left: its slots run again, and the rules of `LAMINA_BATCH_NAN_RECOVER` apply. A second fault within 256 windows of the last one fails closed, since one lane has no known fault to blame. A later one ends its window again.
+
+**Why turn off the lanes, and not raise `LAMINA_BATCH_CONCURRENT_MIN_ROWS` or turn off `LAMINA_BATCH_SPLIT_MULTI`:**
+- One lane is the only setting whose runs at the fault's exposure were clean. That run's arm with `LAMINA_BATCH_CONCURRENT` off ran three-slot one-row windows for 5 runs at T0 and gave R. Its split windows and cuts were the lane path's, and only the lanes differed.
+- `LAMINA_BATCH_SPLIT_MULTI` off still runs two-slot windows on two lanes, and that case was not cleared when this was written: the test runs had little such exposure.
+- The minimum-rows gate is still being measured, and it would keep multi-row windows on two lanes, where the fault's mechanism is not known.
+- One lane also keeps every window's split and cut, so the CPU pool and the GPU tiers see the same groups as before.
+
+**Why the outputs stay byte-identical:**
+1. **A split window on one lane computes what it computes on two.** Lane B records exactly the launches a one-lane window records for group B, with the same arguments. Only the stream, the lane's scratch pointers, the doorbell word and the top-k barrier bank differ ("Why every value stays bitwise unchanged", above). The fault run's arms with the lanes off gave the reference hashes, the same as the lane path's clean runs.
+2. **A request run again from its prompt is a fresh request.** Its slot's sessions are read from position 0 (`session_zero` resets the GDN state, K/V, indexer and PLE history). Its pass decodes the same positions with the same sampling: T0, its own seed, or the server's seed for the pass, so Philox(seed, position) draws the same numbers.
+3. **The client never sees a changed token.** The server checks the delivered tokens one for one and does not send them again. A difference ends the request with an error, not a changed stream.
+4. **Nothing of the faulting window was committed or printed.**
+5. **The switch moves nothing until a fault.** It is read once, the lanes stay as configured, and graphs are dropped only at a fallback.
+
+**What it does not cover.** A fault that leaves a window finite and wrong, if one exists, is not caught, by this or by `LAMINA_BATCH_NAN_RECOVER`. Until the root cause is found, only running without two lanes from the start (`LAMINA_BATCH_CONCURRENT` off, or the minimum-rows gate once it is cleared) protects against that.
+
+Test: `fallback_scenario` in `tests/program/flash_batch_test.cpp`. It drives the real `NanRecovery` against a mock lane path that fails persistently in three-slot windows from window 40 on, while the one-lane path is clean, and its harness plays the server. It checks:
+- one fallback;
+- every slot of the window runs again with its delivered tokens checked;
+- every request ends with exactly the clean run's tokens;
+- no fatal line;
+- a fourth request is then served by the same scheduler.
+
+A clean run with the same harness gives the same tokens with no fallback.
+
+**Operator message.** A batch engine that failed closed after non-finite logits now says so in its death note: a numerical fault, not memory. It no longer gives the RAM hint (`LaminaEngine::death_note`, from the fail-closed record's error).

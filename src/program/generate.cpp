@@ -3829,6 +3829,23 @@ int lamina::program::run(int argc, char** argv) {
             return v != nullptr && v[0] == '1' && v[1] == '\0';
         }();
         lamina::program::NanRecovery recov;
+        // LAMINA_BATCH_NAN_FALLBACK=1 (opt-in, with LAMINA_BATCH_NAN_RECOVER=1; docs/CONCURRENCY.md "Falling back to
+        // one lane"): a non-finite window that ran on two lanes also turns the lanes off for the rest of the process
+        // (Verifier::batch_one_lane): every later split window runs both groups on one lane, the path whose output
+        // the fault run's arms with LAMINA_BATCH_CONCURRENT off matched.  Counted in each BDONE (nan_fallbacks=) for the
+        // server's /v1/status.  Unset: no fallback.
+        const bool nan_fallback = [&] {
+            const char* v = std::getenv("LAMINA_BATCH_NAN_FALLBACK");
+            const bool on = v != nullptr && v[0] == '1' && v[1] == '\0';
+            if (on && !nan_recover)
+                std::fprintf(stderr, "lamina batch: LAMINA_BATCH_NAN_FALLBACK=1 ignored: it needs LAMINA_BATCH_NAN_RECOVER=1\n");
+            return on && nan_recover;
+        }();
+        int64_t nan_fallbacks = 0;
+        if (nan_fallback)
+            std::fprintf(stderr, "lamina batch: non-finite fallback on (LAMINA_BATCH_NAN_FALLBACK=1): a non-finite window "
+                                 "on two lanes turns the lanes off for the rest of the process%s\n",
+                         ver.batch_concurrent() ? "" : " (the lanes are off already: LAMINA_BATCH_CONCURRENT is not on)");
         if (nan_recover) {
             if (!ver.set_batch_recover(err)) {
                 std::fprintf(stderr, "lamina batch: %s\n", err.c_str());
@@ -3894,6 +3911,8 @@ int lamina::program::run(int argc, char** argv) {
                           "cpu_experts=%lld routed_experts=%lld expert_hits=%lld expert_lookups=%lld",
                           (long long) x.windows, x.window_ms, x.pool_ms, x.wait_ms, (long long) x.cpu_experts,
                           (long long) x.routed, (long long) x.hits, (long long) x.lookups);
+            std::string out(line);
+            if (nan_fallback) out += " nan_fallbacks=" + std::to_string(nan_fallbacks);   // (LAMINA_BATCH_NAN_FALLBACK)
             if (bstats) {   // LAMINA_BATCH_STATS=1: the windows since the last request's end (the BDONE line is unchanged)
                 const std::string s = bstats->take_lines();
                 if (!s.empty()) {
@@ -3901,7 +3920,7 @@ int lamina::program::run(int argc, char** argv) {
                     std::fputs(bgraphs->line(bstats->seq(), ver.slot_graphs()).c_str(), stderr);
                 }
             }
-            return std::string(line);
+            return out;
         };
         // LAMINA_BATCH_STATS=1: when the last window ended, its active slots, and whether a prompt chunk ran since
         // (then the next window's gap is a prompt read's, not counted): core::BatchGapClock
@@ -4275,6 +4294,22 @@ int lamina::program::run(int argc, char** argv) {
                 }
                 // end_window or fail_closed: the window fails with its first run's non-finite slots; on end_window the
                 // scheduler (nonfinite_recoverable) ends every slot of it, nothing of the window is committed
+                if (outcome == lamina::program::NanRecovery::Outcome::end_window && nan_fallback) {
+                    if (ver.last_window_concurrent() && !ver.batch_one_lane_on()) {
+                        // LAMINA_BATCH_NAN_FALLBACK: the lanes off for good; the ended slots' requests run again there
+                        const int dropped = ver.batch_one_lane();
+                        ++nan_fallbacks;
+                        std::fprintf(stderr, "lamina batch fallback: window %lld was non-finite on two lanes: every "
+                                             "split window runs on one lane from now on (LAMINA_BATCH_NAN_FALLBACK; %d "
+                                             "layout graphs dropped, captured again on one lane); its slots run again "
+                                             "from their prompts\n", (long long) (batch_round - 1), dropped);
+                    } else {
+                        std::fprintf(stderr, "lamina batch fallback: window %lld was non-finite on %s: no fallback left "
+                                             "(LAMINA_BATCH_NAN_FALLBACK); its slots run again from their prompts\n",
+                                     (long long) (batch_round - 1),
+                                     ver.batch_one_lane_on() ? "one lane, after the fallback" : "one lane");
+                    }
+                }
             }
             if (!nonfinite_slots.empty()) { e = "non-finite batch logits; refusing to continue poisoned state"; return false; }
             return true;

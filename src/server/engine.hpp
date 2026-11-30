@@ -292,6 +292,7 @@ private:
     std::shared_ptr<LineChannel> in_, out_;   // to the engine, from it
     std::atomic<bool> ended_{true};
     std::atomic<bool> fatal_closed_{false};  ///< only a new server process clears a fail-closed engine fault
+    std::atomic<bool> nonfinite_fatal_{false};   ///< ... and it was non-finite logits (death_note says so, not RAM)
     std::atomic<bool> finished_{true};        ///< the engine thread has returned
     std::atomic<int> rc_{-1};
     bool unloaded_ = true;

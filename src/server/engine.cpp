@@ -323,6 +323,10 @@ void LaminaEngine::send(const std::string& line) {
 
 std::string LaminaEngine::death_note() {
     if (!silent_note_.empty()) return silent_note_;
+    if (nonfinite_fatal_.load())   // (the batch engine's own fail-closed record said so: not a memory problem)
+        return "The engine failed closed after non-finite (NaN) logits in a batch window: a numerical fault in the "
+               "engine, not a lack of memory (its log's 'lamina batch nanscan' and 'lamina batch recover' lines say "
+               "where). Restart the server: an engine that failed closed takes no request.";
     std::string wide;
     if (!log_.empty()) {
         std::ifstream f(log_, std::ios::binary);

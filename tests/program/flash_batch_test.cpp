@@ -8,6 +8,7 @@
 #endif
 #include "lamina/program/flash_batch.hpp"
 #include "lamina/core/batch_rows.hpp"
+#include "lamina/program/nan_recovery.hpp"
 #include <cassert>
 #include <cstdio>
 #include <map>
@@ -1064,6 +1065,141 @@ void recover_scenario(int mode) {
                             "a one-slot window ends its request and the next one is served");
 }
 
+// LAMINA_BATCH_NAN_FALLBACK (generate.cpp's decode, played here with the real NanRecovery): the "lane path" has a
+// persistent fault in three-slot windows from window 40 on; the "one-lane path" has none.  Three requests run, the
+// harness plays the server: a slot ended "nonfinite" is sent again from its prompt, its delivered tokens checked one
+// for one and not delivered again.  Every request must end with exactly the tokens a clean run gives it, with one
+// fallback and no fatal line, and a fourth request is then served by the same scheduler.
+void fallback_scenario(bool faulty) {
+    struct Channel {
+        std::mutex mu; std::condition_variable cv; std::deque<std::string> input;
+        bool ended = false; std::string output; size_t reads = 0;
+    } c;
+    ServeIo io; io.in_process = true;
+    size_t pushed = 0;
+    io.read_line = [&](std::string& line) {
+        std::unique_lock<std::mutex> lock(c.mu);
+        ++c.reads; c.cv.notify_all();
+        c.cv.wait(lock, [&] { return c.ended || !c.input.empty(); });
+        if (c.input.empty()) return false;
+        line = std::move(c.input.front()); c.input.pop_front(); return true;
+    };
+    io.end_input = [&] { std::lock_guard<std::mutex> lock(c.mu); c.ended = true; c.cv.notify_all(); };
+    auto push = [&](const std::string& l) {
+        std::lock_guard<std::mutex> lock(c.mu);
+        c.input.push_back(l);
+        c.cv.notify_all();
+    };
+    auto request = [](int b) { return "BGEN " + std::to_string(b) + " 100 " + std::to_string(10 * (b + 1)); };
+    // the harness's "server": each request's delivered tokens, what a run again must give back first, and its end
+    std::map<int, std::vector<int64_t>> delivered, expect;
+    std::map<int, size_t> matched;
+    std::map<int, int> resumes;
+    std::vector<int64_t> admission;   // an admission's T tokens until its BADM names the slot
+    int verified = 0, mismatches = 0, lengths = 0, fatal = 0, fourth_done = 0;
+    bool fourth_sent = false;
+    auto take = [&](int b, int64_t t) {
+        if (expect.count(b) && matched[b] < expect[b].size()) {   // the run again: delivered already, not again
+            if (expect[b][matched[b]++] != t) ++mismatches; else ++verified;
+            return;
+        }
+        delivered[b].push_back(t);
+    };
+    io.write = [&](std::string_view line) {
+        c.output += line;
+        if (line.rfind("INFO batch_slots", 0) == 0) {   // every line pushed before run() is queued first
+            std::unique_lock<std::mutex> lock(c.mu);
+            c.cv.wait(lock, [&] { return c.reads > pushed; });
+        }
+        std::istringstream split{std::string(line)};
+        std::vector<std::string> f; std::string w;
+        while (split >> w) f.push_back(w);
+        if (f.empty()) return;
+        if (f[0] == "T" && f.size() >= 2) admission.push_back(std::stoll(f[1]));
+        if (f[0] == "BADM" && f.size() >= 3) {
+            for (const int64_t t : admission) take(std::stoi(f[1]), t);
+            admission.clear();
+        }
+        if (f[0] == "BT" && f.size() >= 3) take(std::stoi(f[1]), std::stoll(f[2]));
+        if (f[0] != "BDONE" || f.size() < 4) return;
+        const int b = std::stoi(f[1]);
+        if (lamina::program::terminal_engine_fatal(f)) ++fatal;
+        if (f[3] == "nonfinite" && !lamina::program::terminal_engine_fatal(f)) {
+            // run again from the prompt: its delivered tokens first, checked
+            ++resumes[b];
+            expect[b] = delivered[b];
+            matched[b] = 0;
+            push(request(b));
+            return;
+        }
+        if (f[3] != "length") return;
+        if (b == 3) { ++fourth_done; push("QUIT"); return; }
+        if (++lengths == 3 && !fourth_sent) { fourth_sent = true; push(request(3)); }   // the next request, same process
+    };
+    set_serve_io(io);
+    for (int b = 0; b < 3; ++b) c.input.push_back(request(b));
+    pushed = c.input.size();
+    FlashBatchOps ops;
+    NanRecovery recov;
+    bool lanes = true;       // the lane path until the fallback
+    int fallbacks = 0, faults = 0, replays = 0;
+    int64_t window = 0;
+    std::vector<int> affected;
+    ops.prepare = [](int, const FlashRequest&, std::string&) { return true; };
+    ops.prefill = [](int, int64_t, int64_t, std::string&) { return true; };
+    ops.commit = [](const int*, std::string&) { return true; };
+    ops.nonfinite_slots = [&] { return affected; };
+    ops.nonfinite_recoverable = [&] { return recov.take_end(); };
+    ops.decode = [&](const int* rows, int n, const int32_t* tokens, const int64_t*,
+                     const std::vector<FlashSlot>&, int32_t* picks, std::string& e) {
+        affected.clear();
+        const int64_t w = window++;
+        int slots = 0;
+        for (int t = 0; t < n; ++t) slots += t == 0 || rows[t] != rows[t - 1] ? 1 : 0;
+        // the lane path's fault: persistent, in the second slot's row of three-slot windows from window 40 on
+        auto fault = [&] { return faulty && lanes && slots == 3 && w >= 40; };
+        if (!fault()) {
+            for (int i = 0; i < n; ++i) picks[i] = tokens[i] + 1;
+            return true;
+        }
+        ++faults;
+        std::vector<int> bad{rows[1]};
+        std::string line;
+        const auto out = recov.after_nonfinite(w, slots, bad, [] { return true; },
+            [&] { ++replays; return true; },
+            [&] { return fault() ? std::vector<int>{rows[1]} : std::vector<int>{}; }, line);
+        if (out == NanRecovery::Outcome::end_window && lanes) {   // LAMINA_BATCH_NAN_FALLBACK: the lanes off for good
+            lanes = false;
+            ++fallbacks;
+        }
+        affected = bad;
+        e = "non-finite batch logits; refusing to continue poisoned state";
+        return false;
+    };
+    FlashBatchServe serve(4, 256, 1000, 4, false, {}, std::move(ops), serve_io());
+    assert(serve.run() == 0);   // the scheduler (the process) stays up throughout
+    assert(fatal == 0 && mismatches == 0 && fourth_done == 1);
+    assert(c.output.find("ERR ") == std::string::npos);
+    // what a clean run gives each request: its prompt's token chain (the mock's pick is token + 1)
+    for (int b = 0; b < 4; ++b) {
+        std::vector<int64_t> want;
+        for (int64_t k = 1; k <= 100; ++k) want.push_back(10 * (b + 1) + k);
+        assert(delivered[b] == want);   // every request ends with exactly the clean run's tokens
+    }
+    if (faulty) {
+        assert(faults == 1 && fallbacks == 1 && replays == NanRecovery::kReplays && recov.persistent == 1);
+        int ended = 0;
+        for (int b = 0; b < 3; ++b) ended += resumes[b];
+        assert(ended == 3 && resumes[3] == 0 && verified > 0);   // every slot of the window ran again, checked
+    } else {
+        assert(faults == 0 && fallbacks == 0 && resumes.empty());
+    }
+    std::printf("PASS non-finite fallback (LAMINA_BATCH_NAN_FALLBACK) %s: %s\n", faulty ? "with a fault" : "clean",
+                faulty ? "a persistent lane fault ends its window, the lanes go off, the 3 requests run again with "
+                         "their delivered tokens checked and end with the clean run's tokens; a 4th is then served"
+                       : "4 requests end with their tokens, no fallback");
+}
+
 void cycle_scenarios() {
     for (int mode = 0; mode <= 4; ++mode) {
         cycle_scenario(mode, false);
@@ -1146,6 +1282,8 @@ int main() {
     multi_draft_scenario(1, 3, 61, -1, true, true);
     cycle_scenarios();
     for (int mode = 0; mode <= 3; ++mode) recover_scenario(mode);
+    fallback_scenario(false);
+    fallback_scenario(true);
 #endif
     check_transcripts();
 }

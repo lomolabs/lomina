@@ -613,6 +613,9 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
             t["nonfinite_failures"] = jint(jget(t, "nonfinite_failures")) + nf.failures;
             t["nonfinite_retries"] = jint(jget(t, "nonfinite_retries")) + nf.retries;
             if (resume.enabled) {
+                // LAMINA_BATCH_NAN_FALLBACK: the engine's count so far, in its BDONE (it only grows)
+                if (const json& fb = jget(last, "nan_fallbacks"); fb.is_number_integer())
+                    t["nan_fallbacks"] = std::max<int64_t>(jint(jget(t, "nan_fallbacks")), fb.get<int64_t>());
                 t["nonfinite_resumes"] = jint(jget(t, "nonfinite_resumes")) + resume.resumes;
                 t["nonfinite_resumes_verified"] = jint(jget(t, "nonfinite_resumes_verified")) + resume.verified;
             }

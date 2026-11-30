@@ -599,7 +599,7 @@ bool Verifier::record_window(int T, cudaStream_t origin, std::string& err) {
     groups_[T] = G;
     // LAMINA_BATCH_CONCURRENT: group B on a lane of its own; otherwise both groups on A's, the members, as before
     // (LAMINA_BATCH_CONCURRENT_MIN_ROWS: and only when every slot run holds that many rows; run() decides the same)
-    const bool conc = batch_concurrent_groups(batch_mode_, G, concurrent_) &&
+    const bool conc = batch_concurrent_groups(batch_mode_, G, concurrent_ && !one_lane_) &&
                       batch_runs_at_least(batch_rows_, T, conc_min_rows_);
     Lane lane_a;
     lane_a.cs = origin; lane_a.side = side_; lane_a.shs = shs_; lane_a.kst = kst_; lane_a.cps = cps_;
@@ -1532,8 +1532,9 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     // groups' routers then ring in either order.  The rings are still served in the recorded order, k = 0, 1, ...: so
     // the flags the host raises (the CPU's rows, the PCIe share's plan) still only grow, and a group's mapped rows and
     // plan block are written only after its own router rang (docs/CONCURRENCY.md)
-    const bool conc = batch_concurrent_groups(batch_mode_, G, concurrent_) &&
+    const bool conc = batch_concurrent_groups(batch_mode_, G, concurrent_ && !one_lane_) &&
                       batch_runs_at_least(batch_rows_, T, conc_min_rows_);   // (as record_window decided)
+    last_conc_ = conc;
     volatile uint32_t* const seq_words[2] = {h_seq_, conc ? h_seq2_ : h_seq_};
     // per GPU tier, a pool whose tier rows came after the CPU's: the host time until they were in
     const volatile uint32_t* late_flag[kMaxGpuTiers] = {};
@@ -2124,6 +2125,18 @@ bool Verifier::restore_batch_state(std::string& err) {
     }
     last_batch_ = false;   // nothing of this window may be committed
     return true;
+}
+
+int Verifier::batch_one_lane() {
+    one_lane_ = true;
+    int dropped = 0;
+    for (auto& e : slot_exec_)
+        if (e.second.exec != nullptr) {
+            cudaGraphExecDestroy(e.second.exec);
+            ++dropped;
+        }
+    slot_exec_.clear();   // (no window runs now: each layout is captured again, on one lane, when it next runs)
+    return dropped;
 }
 
 bool Verifier::set_batch_cycle(std::string& err) {

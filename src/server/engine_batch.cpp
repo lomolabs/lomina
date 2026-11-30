@@ -197,7 +197,12 @@ void LaminaEngine::pump() {
     std::string line;
     while (out->pop(line, -1) == 1) {
         if ((starts_with(line, "DONE ") || starts_with(line, "BDONE ") || starts_with(line, "ERR ")) &&
-            lamina::program::terminal_engine_fatal(split_ws(line))) retire_fatal();
+            lamina::program::terminal_engine_fatal(split_ws(line))) {
+            // a numerical fault, not a crash: death_note names it instead of the RAM hint
+            if (lamina::program::terminal_error_message(split_ws(line)).find("non-finite") != std::string::npos)
+                nonfinite_fatal_ = true;
+            retire_fatal();
+        }
         if (starts_with(line, "BT ") || starts_with(line, "BDONE ")) {
             const std::vector<std::string> f = split_ws(line);
             if (f.size() > 1 && digits(f[1]) && std::stoul(f[1]) < qs.size()) {
@@ -447,6 +452,7 @@ void LaminaEngine::apply_bdone(const std::vector<std::string>& f) {
         if (eq == std::string::npos) continue;
         const std::string k = f[i].substr(0, eq), v = f[i].substr(eq + 1);
         if ((k == "drafts_offered" || k == "drafts_accepted") && digits(v)) l[k] = std::stoll(v);
+        else if (k == "nan_fallbacks" && digits(v)) l[k] = std::stoll(v);   // LAMINA_BATCH_NAN_FALLBACK's count so far
         else if (std::find(stage_ints.begin(), stage_ints.end(), k) != stage_ints.end() && digits(v)) stage[k] = std::stoll(v);
         else if (std::find(stage_floats.begin(), stage_floats.end(), k) != stage_floats.end()) stage[k] = std::atof(v.c_str());
     }

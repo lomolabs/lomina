@@ -256,6 +256,19 @@ class PublicResume(OutputDirectory):
         self.assertIn(b"cannot be run again (it already ran again once)", raw)
         self.assertEqual(self.metrics(port)["requests"][0]["nonfinite_resumes"], 1)
 
+    def test_status_counts_resumes_and_fallbacks_only_with_the_switch(self):
+        port = self.server(PARTIAL, ANSWER, **RECOVER)
+        status, _, raw = call(port, "POST", "/v1/chat/completions", chat(temperature=0), {})
+        self.assertEqual(status, 200, raw)
+        status, ctype, raw = call(port, "GET", "/v1/status", None, {})
+        self.assertEqual(status, 200, raw)
+        block = parse_body(ctype, raw)["nonfinite"]
+        self.assertEqual((block["failures"], block["resumes"], block["resumes_verified"], block["fallbacks"]), (1, 1, 1, 0))
+        plain = self.server(ANSWER)
+        status, ctype, raw = call(plain, "GET", "/v1/status", None, {})
+        self.assertEqual(status, 200, raw)
+        self.assertNotIn("nonfinite", parse_body(ctype, raw))
+
     def test_a_second_fault_in_the_request_ends_it(self):
         port = self.server(PARTIAL, PARTIAL, ANSWER, **RECOVER)
         status, _, raw = call(port, "POST", "/v1/chat/completions", chat(temperature=0), {})

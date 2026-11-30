@@ -1050,7 +1050,7 @@ json Service::v1_status() {
                                                           {"total_gib", scaled(jget(hw, "ram_total"), 1073741824.0, 1)}}
                                                    : json(nullptr);
     const int serving = std::max(1, engine->batch());
-    return {{"service", "lamina"}, {"model", model}, {"loaded", loaded()}, {"auto_load", engine->auto_load()},
+    json out = {{"service", "lamina"}, {"model", model}, {"loaded", loaded()}, {"auto_load", engine->auto_load()},
             {"structured_output", {{"formats", {"json_object", "json_schema"}}, {"method", "prompt_and_validate"},
                                    {"constrained_decoding", false}, {"stream_buffered", true}}},
             {"engine", jget(engine->info(), "version")}, {"started", (int64_t) started_at},
@@ -1064,6 +1064,15 @@ json Service::v1_status() {
                           {"in_flight", (int64_t) running + jget(s, "queued").get<int64_t>()},
                           {"last_request_at", last_at ? json((int64_t) *last_at) : json(nullptr)}}},
             {"last_timings", last_t}, {"machine", machine}};
+    // LAMINA_BATCH_NAN_RECOVER: the requests run again after a non-finite window, and the engine's fallbacks to one
+    // lane (LAMINA_BATCH_NAN_FALLBACK); absent without the switch
+    if (nonfinite_resume) {
+        auto count = [&](const char* k) { const json& v = jget(tot, k); return v.is_number() ? v.get<int64_t>() : 0; };
+        out["nonfinite"] = {{"failures", count("nonfinite_failures")}, {"resumes", count("nonfinite_resumes")},
+                            {"resumes_verified", count("nonfinite_resumes_verified")},
+                            {"fallbacks", count("nan_fallbacks")}};
+    }
+    return out;
 }
 
 bool Service::short_opening(const json& messages) const {
