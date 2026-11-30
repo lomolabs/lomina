@@ -682,6 +682,11 @@ endif()
 
 if(LAMINA_BUILD_TESTS)
   enable_testing()
+  add_executable(flash_batch_test tests/program/flash_batch_test.cpp src/program/serve_io.cpp)
+  target_include_directories(flash_batch_test PRIVATE include)
+  target_link_libraries(flash_batch_test PRIVATE Threads::Threads lamina_warnings)
+  add_test(NAME flash_batch_test COMMAND flash_batch_test)
+  set_tests_properties(flash_batch_test PROPERTIES LABELS cpu TIMEOUT 15)
 endif()
 
 # ---- lamina-server ----------------------------------------------------------

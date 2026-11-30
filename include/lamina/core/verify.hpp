@@ -39,6 +39,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -85,6 +86,16 @@ public:
     /// The PLE rows follow `ss.ple_prev` and the tokens: read while layer 0 runs (the graph waits for them before
     /// layer 1), unless `ple_ahead` already started them.  Captures the T-token graph on first use.
     bool run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out, std::string& err);
+    /// Opt-in independent sessions sharing the same dense/expert window. Slot groups are contiguous,
+    /// with consecutive positions within each group; at most eight rows total (four slots plus proposals).
+    bool init_slots(const std::vector<SessionState*>& slots, std::string& err);
+    bool run_slot_rows(const int* slots, int rows, const int32_t* tokens, const int64_t* positions,
+                       PoolMultiFn pool, void* user, int32_t* out, std::string& err);
+    /// Accepted prefix per slot. Rejected proposal rows never enter its recurrent/index/PLE state.
+    bool commit_slot_prefixes(const int* keep, std::string& err);
+    void set_slot_sampling(int slot, const lamina::kernels::SamplerParams& sp,
+                           const int32_t* history = nullptr, int history_len = 0);
+
     /// Starts reading the PLE rows of the next window's token t (0, 1, ... in order, after `commit`): `run` takes
     /// them if its token t, and the ones before it, are these.  For the drafts, while the draft layer runs.
     void ple_ahead(int t, int32_t token);
@@ -188,6 +199,15 @@ public:
     double ms_late2[kMaxGpuTiers] = {};
 
 private:
+    std::vector<SessionState*> slots_;
+    std::map<std::vector<int>, cudaGraphExec_t> slot_exec_;
+    std::vector<lamina::kernels::SamplerParams> slot_sampling_;
+    std::vector<const int32_t*> slot_history_;
+    std::vector<int> slot_history_len_;
+    bool batch_mode_ = false, last_batch_ = false;
+    int batch_rows_[8] = {};
+    int64_t batch_pos_[8] = {};
+    float* batch_tail_ = nullptr;
     bool capture(int T, std::string& err);
     bool capture_commit(std::string& err);
     bool record_window(int T, cudaStream_t cs, std::string& err);

@@ -78,6 +78,8 @@ public:
               void* stream, ExpertRunner* offload, std::string& err);
 
     /// Device bytes of the buffers for chunks of `chunk` tokens (`helpers`: with that many of set_helpers' runners).
+    /// Reuse idle prompt buffers with another identically carved session; all prior work must be complete.
+    bool set_session(core::SessionState& ss, std::string& err);
     static uint64_t bytes_needed(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk,
                                  bool offload, int helpers = 0);
     /// Runners on other GPUs that take the experts their caches hold (initialized, bound by the caller; nothing

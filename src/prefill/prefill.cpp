@@ -331,6 +331,16 @@ cudaEvent_t Prefill::out_done(int64_t k) const {
     return m.out_live && k >= 0 && (size_t) k < m.ev_out.size() ? m.ev_out[(size_t) k] : nullptr;
 }
 
+bool Prefill::set_session(core::SessionState& ss, std::string& err) {
+    Impl& m = *impl_;
+    if (!m.ss || ss.max_cells != m.ss->max_cells || ss.k != m.ss->k ||
+        ss.ple.table != m.ss->ple.table || cudaStreamSynchronize(m.cs) != cudaSuccess) {
+        err = "prefill: incompatible or busy slot session"; return false;
+    }
+    m.ss = &ss;
+    return true;
+}
+
 uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk, bool offload,
                                int helpers) {
     const lamina::kernels::QsaShapes s = lamina::kernels::qsa_shapes(g);

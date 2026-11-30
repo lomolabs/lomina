@@ -15,6 +15,8 @@ namespace lamina::core {
 /// Everything a sequence needs that is not a weight: the per-layer state and the block scratch.
 struct SessionState {
     int64_t max_cells = 0;
+    /// Immutable address per session; vision contents are replaced only while this slot is idle.
+    const int32_t* mrope = nullptr;
 
     float* gdn_state = nullptr;     ///< (n_gdn_layers, gdn_state_floats)
 
@@ -50,9 +52,10 @@ struct SessionState {
 uint64_t gdn_state_floats(const ModelGeometry& g);
 /// Bytes for a whole session at `max_cells` of context: every layer's state at once, so nothing is allocated
 /// while a sequence runs.
-uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells);
+uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope = true);
 /// Carves `base` (DEVICE memory) into `s`.  Returns the bytes used.
-uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s);
+uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
+                      const SessionState* share_rope = nullptr);
 /// Frees what session_init took outside `base`: the QSA states and their pinned staging (`base` stays the caller's).
 void session_free(SessionState& s, const ModelGeometry& g);
 /// Zeroes every layer's state - the residual to `R_init`, everything else to zero, so a fresh sequence starts

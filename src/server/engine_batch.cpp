@@ -351,6 +351,10 @@ void LaminaEngine::apply_bdone(const std::vector<std::string>& f) {
     l["finish"] = f[3];
     l["decode_ms"] = std::atof(f[4].c_str());
     if (digits(f[2])) l["generated"] = std::stoll(f[2]);
+    for (size_t i = 5; i < f.size(); ++i) {
+        constexpr std::string_view key = "scheduling_max_gap_ms=";
+        if (f[i].rfind(key, 0) == 0) l["scheduling_max_gap_ms"] = std::atof(f[i].c_str() + key.size());
+    }
 }
 
 std::string LaminaEngine::bdone_after_eos(int slot, double wait_s) {
@@ -501,6 +505,9 @@ bool LaminaEngine::may_go_solo(int64_t left, int times, const std::string& embed
 }
 
 bool LaminaEngine::shorter_waiting(size_t plen) {
+    // Flash-Next currently schedules decoding between chunks but does not park partial admissions.
+    const json caps = info();
+    if (caps.contains("batch_prompt_yield") && !truthy(caps["batch_prompt_yield"])) return false;
     // #656: someone waits for the control lines with a prompt under half this one's: worth giving way to
     std::lock_guard<std::mutex> lk(slot_mu_);
     for (const WaitEntry* e : wait_lens_)

@@ -1,0 +1,232 @@
+#pragma once
+// Flash-Next's opt-in scheduler. GPU operations are adapters; the protocol/state machine is CPU-testable.
+#include "lamina/kernels/sampler.hpp"
+#include "lamina/program/serve_io.hpp"
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cmath>
+#include <cstdlib>
+#include <deque>
+#include <functional>
+#include <mutex>
+#include <sstream>
+#include <string>
+#include <vector>
+
+namespace lamina::program {
+struct FlashRequest {
+    std::vector<int64_t> prompt;
+    int64_t max_new = 0;
+    std::string image_file;
+    kernels::SamplerParams sampling;
+};
+struct FlashSlot {
+    FlashRequest request;
+    std::vector<int32_t> history;
+    int64_t pos = 0, produced = 0;
+    int32_t token = 0, proposal = 0;
+    bool active = false, proposed = false, solo = false, admitting = false;
+    double prompt_ms = 0, max_gap_ms = 0;
+    std::chrono::steady_clock::time_point started, decoded, scheduled;
+};
+struct FlashBatchOps {
+    std::function<bool(int, const FlashRequest&, std::string&)> prepare;
+    std::function<bool(int, int64_t, int64_t, std::string&)> prefill;
+    std::function<bool(const int*, int, const int32_t*, const int64_t*, const std::vector<FlashSlot>&,
+                       int32_t*, std::string&)> decode;
+    std::function<bool(const int*, std::string&)> commit;
+    std::function<bool(int, int, int, int64_t, int, const int32_t*, int32_t&, bool&, std::string&)> draft;
+};
+
+class FlashBatchServe {
+    using Clock = std::chrono::steady_clock;
+    std::vector<FlashSlot> slots_;
+    FlashBatchOps ops_;
+    const ServeIo& io_;
+    int64_t context_, vocab_, chunk_;
+    std::vector<int64_t> eos_;
+    bool mtp_;
+    std::array<std::atomic<bool>, 4> stops_{};
+    std::atomic<bool> stop_{false}, quit_{false};
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    std::deque<std::string> lines_;
+    bool eof_ = false;
+    static double ms(Clock::time_point a) { return std::chrono::duration<double, std::milli>(Clock::now() - a).count(); }
+    bool eos(int32_t t) const { return std::find(eos_.begin(), eos_.end(), t) != eos_.end(); }
+    void finish(int b, const char* why) {
+        FlashSlot& s = slots_[(size_t) b];
+        if (s.solo) serve_print("DONE %lld %zu %.3f %.3f %s 0 0 0 0 0\n", (long long) s.produced,
+            s.request.prompt.size(), s.prompt_ms, ms(s.decoded), why);
+        else serve_print("BDONE %d %lld %s %.3f scheduling_max_gap_ms=%.3f\n", b,
+            (long long) s.produced, why, ms(s.decoded), s.max_gap_ms);
+        s.active = false;
+    }
+    bool step(std::string& err) {
+        int rows[8], first[4]{}, count[4]{}, keep[4]{};
+        int32_t tokens[8], picks[8]; int64_t positions[8]; int n = 0;
+        for (int b = 0; b < (int) slots_.size(); ++b) {
+            FlashSlot& s = slots_[(size_t) b];
+            if (!s.active) continue;
+            if (quit_ || stops_[(size_t) b] || (s.solo && stop_)) { finish(b, "cancel"); continue; }
+            if (s.pos >= context_) { finish(b, "length"); continue; }
+            const auto now = Clock::now();
+            s.max_gap_ms = std::max(s.max_gap_ms, std::chrono::duration<double, std::milli>(now - s.scheduled).count());
+            s.scheduled = now;
+            first[b] = n;
+            rows[n] = b; tokens[n] = s.token; positions[n++] = s.pos;
+            if (s.proposed && s.produced + 1 < s.request.max_new && s.pos + 1 < context_ && n < 8) {
+                rows[n] = b; tokens[n] = s.proposal; positions[n++] = s.pos + 1;
+            }
+            count[b] = n - first[b];
+        }
+        if (!n) return true;
+        if (!ops_.decode(rows, n, tokens, positions, slots_, picks, err)) return false;
+        for (int b = 0; b < (int) slots_.size(); ++b) if (count[b]) {
+            const int a = first[b];
+            keep[b] = count[b] == 2 && picks[a] == tokens[a + 1] && !eos(picks[a]) ? 2 : 1;
+        }
+        if (!ops_.commit(keep, err)) return false;
+        for (int b = 0; b < (int) slots_.size(); ++b) if (count[b]) {
+            FlashSlot& s = slots_[(size_t) b]; const int a = first[b], k = keep[b];
+            for (int j = 0; j < k; ++j) {
+                s.history.push_back(tokens[a + j]);
+                s.token = picks[a + j]; ++s.produced;
+                if (s.solo || s.admitting) serve_print("T %d\n", s.token);
+                else serve_print("BT %d %d\n", b, s.token);
+            }
+            const int64_t old_pos = s.pos; s.pos += k; s.proposed = false;
+            const char* why = eos(s.token) ? "stop" : s.produced >= s.request.max_new || s.pos >= context_ ? "length" : nullptr;
+            if (!why && (quit_ || stops_[(size_t) b] || (s.solo && stop_))) why = "cancel";
+            if (!why && mtp_ && !ops_.draft(b, a, count[b], old_pos, k - 1, picks + a,
+                                           s.proposal, s.proposed, err)) return false;
+            if (s.admitting) {
+                serve_print("DONE %lld %zu %.3f %.3f %s 0 0 0 0 0\n", (long long) s.produced,
+                    s.request.prompt.size(), s.prompt_ms, ms(s.decoded), why ? why : "length");
+                serve_print("BADM %d %d\n", b, why ? 0 : 1);
+                s.admitting = false;
+                if (why) s.active = false;
+            } else if (why) finish(b, why);
+        }
+        return true;
+    }
+    bool request(const std::string& line, std::string& err) {
+        std::istringstream in(line); std::string cmd, word; in >> cmd;
+        const bool adm = cmd == "BGEN" || cmd == "BGENI", image = cmd == "GENI" || cmd == "BGENI";
+        if (!adm && cmd != "GEN" && cmd != "GENI") { serve_print("ERR expected GEN/GENI or BGEN/BGENI\n"); return true; }
+        int b = 0; FlashRequest r; r.sampling.greedy = true; r.sampling.temperature = 0; r.sampling.top_p = 1;
+        if (adm) in >> b;
+        if (!in || b < 0 || b >= (int) slots_.size() || slots_[(size_t) b].active || !(in >> r.max_new) || r.max_new < 0) {
+            serve_print("ERR BGEN: invalid or busy slot, or bad max_new\n"); return true;
+        }
+        if (!adm) for (const FlashSlot& s : slots_) if (s.active) { serve_print("ERR GEN while batch slots are active\n"); return true; }
+        while (in >> word) {
+            const auto eq = word.find('='); if (eq == std::string::npos) break;
+            const auto key = word.substr(0, eq); const char* v = word.c_str() + eq + 1;
+            if (key == "temperature") r.sampling.temperature = std::strtof(v, nullptr);
+            else if (key == "top_p") r.sampling.top_p = std::strtof(v, nullptr);
+            else if (key == "min_p") r.sampling.min_p = std::strtof(v, nullptr);
+            else if (key == "top_k") r.sampling.top_k = std::atoi(v);
+            else if (key == "seed") r.sampling.seed = std::strtoull(v, nullptr, 10);
+            else if (key == "penalty_last_n") r.sampling.penalty_last_n = std::clamp(std::atoi(v), 0, 4096);
+            else if (key == "penalty_repeat") r.sampling.penalty_repeat = std::strtof(v, nullptr);
+            else if (key == "penalty_freq") r.sampling.penalty_freq = std::strtof(v, nullptr);
+            else if (key == "penalty_present") r.sampling.penalty_present = std::strtof(v, nullptr);
+            else if (key == "score") { serve_print("ERR score is not supported in batch mode; use --spec 1 without --batch\n"); return true; }
+        }
+        const auto& sp = r.sampling;
+        if (!std::isfinite(sp.temperature) || !std::isfinite(sp.top_p) || !std::isfinite(sp.min_p) ||
+            !std::isfinite(sp.penalty_repeat) || !std::isfinite(sp.penalty_freq) || !std::isfinite(sp.penalty_present) ||
+            sp.top_p < 0 || sp.top_p > 1 || sp.min_p < 0 || sp.min_p > 1 || sp.penalty_repeat <= 0) {
+            serve_print("ERR invalid sampling parameters\n"); return true;
+        }
+        r.sampling.greedy = r.sampling.temperature <= 0;
+        if (!r.sampling.seed) r.sampling.seed = (uint64_t) Clock::now().time_since_epoch().count();
+        if (image) { r.image_file = word; if (!(in >> word)) word.clear(); }
+        const char* p = word.c_str();
+        while (*p) { char* end = nullptr; const auto t = std::strtoll(p, &end, 10);
+            if (end == p || (*end && *end != ',') || t < 0 || t >= vocab_) { r.prompt.clear(); break; }
+            r.prompt.push_back(t); p = *end ? end + 1 : end;
+        }
+        if (r.prompt.empty() || r.prompt.size() > (size_t) context_ || r.max_new > context_ - (int64_t) r.prompt.size()) {
+            serve_print("ERR invalid prompt, vocabulary id, or per-slot context limit\n"); return true;
+        }
+        FlashSlot& s = slots_[(size_t) b]; s = FlashSlot{}; s.request = std::move(r);
+        s.started = Clock::now(); s.solo = !adm; s.admitting = adm;
+        if (!ops_.prepare(b, s.request, err)) { serve_print("ERR %s\n", err.c_str()); err.clear(); return true; }
+        const int64_t total = (int64_t) s.request.prompt.size() - 1;
+        for (int64_t p0 = 0; p0 < total;) {
+            if (stop_ || stops_[(size_t) b] || quit_) break;
+            const int64_t n = std::min(chunk_, total - p0);
+            if (!ops_.prefill(b, p0, n, err)) return false;
+            p0 += n;
+            const double elapsed = ms(s.started);
+            serve_print("PP %lld %lld %.3f %.3f\n", (long long) p0, (long long) total, elapsed,
+                elapsed > 0 ? p0 * 1000.0 / elapsed : 0.0);
+            if (!step(err)) return false; // every decoding slot runs between bounded prompt chunks
+        }
+        s.prompt_ms = ms(s.started); s.decoded = s.scheduled = Clock::now();
+        if (stop_ || stops_[(size_t) b] || quit_ || s.request.max_new == 0) {
+            serve_print("DONE 0 %zu %.3f 0 %s 0 0 0 0 0\n", s.request.prompt.size(), s.prompt_ms,
+                stop_ || stops_[(size_t) b] || quit_ ? "cancel" : "length");
+            if (adm) serve_print("BADM %d 0\n", b);
+            return true;
+        }
+        s.history.assign(s.request.prompt.begin(), s.request.prompt.end() - 1);
+        s.pos = total; s.token = (int32_t) s.request.prompt.back(); s.active = true;
+        if (adm) return step(err); // control lines return after the admission's first token
+        while (s.active && !quit_) if (!step(err)) return false;
+        return true;
+    }
+public:
+    FlashBatchServe(int slots, int64_t context, int64_t vocab, int64_t chunk, bool mtp,
+                    std::vector<int64_t> eos, FlashBatchOps ops, const ServeIo& io)
+        : slots_((size_t) slots), ops_(std::move(ops)), io_(io), context_(context), vocab_(vocab),
+          chunk_(std::max<int64_t>(1, chunk)), eos_(std::move(eos)), mtp_(mtp) {}
+    int run() {
+        std::thread reader([&] {
+            std::string line;
+            while (io_.read_line(line)) {
+                if (!line.empty() && line.back() == '\r') line.pop_back();
+                // Clear stale cancellation when a request enters the input queue, before a following STOP.
+                // Clearing it when execution starts would lose cancellation delivered during admission wait.
+                if (line.rfind("GEN ", 0) == 0 || line.rfind("GENI ", 0) == 0 ||
+                    line.rfind("BGEN ", 0) == 0 || line.rfind("BGENI ", 0) == 0) {
+                    stop_ = false;
+                    if (line[0] == 'B') {
+                        const auto space = line.find(' '); const int b = std::atoi(line.c_str() + space + 1);
+                        if (b >= 0 && b < (int) slots_.size()) stops_[(size_t) b] = false;
+                    }
+                }
+                if (line == "STOP") { stop_ = true; continue; }
+                if (line.rfind("BSTOP ", 0) == 0) {
+                    const int b = std::atoi(line.c_str() + 6);
+                    if (b >= 0 && b < (int) slots_.size()) stops_[(size_t) b] = true;
+                    continue;
+                }
+                if (line == "QUIT") { quit_ = true; cv_.notify_one(); break; }
+                std::lock_guard<std::mutex> lock(mutex_); lines_.push_back(line); cv_.notify_one();
+            }
+            std::lock_guard<std::mutex> lock(mutex_); eof_ = true; cv_.notify_one();
+        });
+        ReaderEnd end{reader, io_};
+        serve_print("INFO batch_slots=%zu slot_cache=0 context=%lld batch_window=8 batch_mtp=%d prefill_chunk=%lld\n", slots_.size(), (long long) context_, mtp_ ? 1 : 0, (long long) chunk_);
+        serve_print("READY %lld stop\n", (long long) context_);
+        while (!quit_) {
+            std::string line, err; bool busy = false;
+            for (const auto& s : slots_) busy = busy || s.active;
+            {
+                std::unique_lock<std::mutex> lock(mutex_);
+                if (!busy && lines_.empty() && !eof_) cv_.wait(lock, [&] { return quit_ || eof_ || !lines_.empty(); });
+                if (!lines_.empty()) { line = std::move(lines_.front()); lines_.pop_front(); }
+                else if (eof_) break;
+            }
+            if (!line.empty() ? !request(line, err) : !step(err)) { serve_print("ERR %s\n", err.c_str()); return 1; }
+        }
+        for (int b = 0; b < (int) slots_.size(); ++b) if (slots_[(size_t) b].active) finish(b, "cancel");
+        return 0;
+    }
+};
+} // namespace lamina::program

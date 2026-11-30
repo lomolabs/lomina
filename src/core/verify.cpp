@@ -1,5 +1,7 @@
 // src/core/verify.cpp - see include/lamina/core/verify.hpp.
 #include "lamina/core/verify.hpp"
+#include "lamina/core/batch_rows.hpp"
+#include "lamina/kernels/mrope.hpp"
 #if defined(_WIN32)
 #include <intrin.h>
 #endif
@@ -95,6 +97,8 @@ Verifier::~Verifier() {
                           cpfork_, cpjoin_[0], cpjoin_[1], efork_, rdone_, kjoin_, iproj_,
                           sgjoin_})
         if (e) cudaEventDestroy(e);
+    for (const auto& e : slot_exec_) if (e.second) cudaGraphExecDestroy(e.second);
+    if (batch_tail_) cudaFree(batch_tail_);
     if (arena_) cudaFree(arena_);
     if (xk_dev_) cudaFree(xk_dev_);
     if (stamps_) cudaFree(stamps_);
@@ -134,8 +138,8 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     hits_ = hits;
     head_ = head;
     max_t_ = max_t;
-    if (max_t < 2 || max_t > lamina::kernels::kVerifyMaxT || max_t > lamina::kernels::cpu::MAXT) {
-        err = "verify: the window must hold 2.." + std::to_string(lamina::kernels::kVerifyMaxT) + " tokens";
+    if (max_t < 1 || max_t > lamina::kernels::kVerifyMaxT || max_t > lamina::kernels::cpu::MAXT) {
+        err = "verify: the window must hold 1.." + std::to_string(lamina::kernels::kVerifyMaxT) + " tokens";
         return false;
     }
     if (hits.res == nullptr || hits.cache_base == nullptr || hits.blob <= 0 || hits.slots <= 0) {
@@ -308,7 +312,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     carve(real);
     if (lamina::kernels::expert_math() == lamina::kernels::ExpertMath::Exact &&
         cudaMalloc((void**) &xk_dev_, (size_t) T * (size_t) (N / 256) * 292) != cudaSuccess) {
-        err = "verify: the exact hits' Q8_K rows";
+        err = "verify: the exact hits' native activation rows";
         return false;
     }
     {
@@ -417,7 +421,17 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         const WeightRef* w = LayerView(wt, l).get("cvec");
         return w != nullptr ? (const float*) w->data : nullptr;
     };
-    const int G = (split_ && T >= 2) ? 2 : 1;
+    // Dense projections and expert dispatch see every row. Only stateful operations split by slot.
+    auto row_session = [&](int t) -> SessionState& { return batch_mode_ ? *slots_[(size_t) batch_rows_[t]] : ss; };
+    auto groups = [&](int begin, int end, auto fn) {
+        if (!batch_mode_) { fn(begin, end, ss); return; }
+        for (int t = begin; t < end;) {
+            const int first = t++;
+            while (t < end && batch_rows_[t] == batch_rows_[first]) ++t;
+            fn(first, t, row_session(first));
+        }
+    };
+    const int G = (!batch_mode_ && split_ && T >= 2) ? 2 : 1;
     const int tb_[2] = {0, (T + 1) / 2}, te_[2] = {G == 2 ? (T + 1) / 2 : T, T};
     groups_[T] = G;
     // --window-profile: row l < n_layers holds layer l's stages, row n_layers the window's own stamps
@@ -613,8 +627,16 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
                 const NativePleTokensBuffers pb{ple_nkey_ + (size_t) tb * NG_HC_DIM, norm, ple_gate_ + tb * HC,
                                                 ple_gated_ + (size_t) tb * NG_HC_DIM, norm, Rt(tb)};
-                native_ple_postops_tokens(key, Rt(tb), ple_val_ + tb * N, ss.ple.hist, pw, pb, n, cs,
-                                          hist_snap_ + (size_t) tb * HS);
+                if (!batch_mode_) {
+                    native_ple_postops_tokens(key, Rt(tb), ple_val_ + tb * N, ss.ple.hist, pw, pb, n, cs,
+                                              hist_snap_ + (size_t) tb * HS);
+                } else groups(tb, te, [&](int a, int b, SessionState& sx) {
+                    float* normx = ple_norm_ + (size_t) a * NG_HC_DIM;
+                    const NativePleTokensBuffers bx{ple_nkey_ + (size_t) a * NG_HC_DIM, normx,
+                        ple_gate_ + a * HC, ple_gated_ + (size_t) a * NG_HC_DIM, normx, Rt(a)};
+                    native_ple_postops_tokens(ple_key_ + (size_t) a * NG_HC_DIM, Rt(a), ple_val_ + a * N,
+                        sx.ple.hist, pw, bx, b - a, cs, hist_snap_ + (size_t) a * HS);
+                });
             } catch (const std::exception& e) {
                 err = std::string("verify PLE: ") + e.what();
                 return false;
@@ -674,12 +696,24 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 proj(wg, z_ + (size_t) tb * ZV, N, ZV, shs_);
                 if (!mark(shs_, pjoin_)) return false;
                 // a one-token window keeps its token: it advances the conv history and the state itself (commit)
-                gdn_conv_l2_multi(conv, qkv, (const float*) wc->data, hb, (int) C, (int) (2 * HK), EPS, n, cs, tb,
-                                  T == 1);
+                if (!batch_mode_) gdn_conv_l2_multi(conv, qkv, (const float*) wc->data, hb, (int) C,
+                    (int) (2 * HK), EPS, n, cs, tb, T == 1);
+                else groups(tb, te, [&](int a, int b, SessionState& sx) {
+                    const float* cx = sx.gdn_state + (size_t) gi * gdn_floats +
+                        (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+                    gdn_conv_l2_multi(cx, qkv + (size_t) a * C, (const float*) wc->data,
+                        hb + (size_t) a * C, (int) C, (int) (2 * HK), EPS, b - a, cs, 0, false);
+                });
                 if (!wait(bjoin_) || !wait(pjoin_)) return false;
                 // the recurrence from the untouched state over tokens [0, te); outputs only for this group's
-                gdn_step_norm_multi(state, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS, y_, (int) HK,
-                                    (int) HV, te, T == 1 ? one_ : nullptr, cs, tb);
+                if (!batch_mode_) gdn_step_norm_multi(state, hb, (int) C, gate, beta, z_, (const float*) wnm->data,
+                    EPS, y_, (int) HK, (int) HV, te, T == 1 ? one_ : nullptr, cs, tb);
+                else groups(tb, te, [&](int a, int b, SessionState& sx) {
+                    gdn_step_norm_multi(sx.gdn_state + (size_t) gi * gdn_floats, hb + (size_t) a * C,
+                        (int) C, gate + (size_t) a * HV, beta + (size_t) a * HV, z_ + (size_t) a * ZV,
+                        (const float*) wnm->data, EPS, y_ + (size_t) a * ZV, (int) HK, (int) HV,
+                        b - a, nullptr, cs, 0);
+                });
                 quant(y_ + (size_t) tb * ZV, ZV);
                 proj(wout, bo_ + tb * N, ZV, N, cs);
             } else {
@@ -699,9 +733,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 // token t's positions at pos_ + t * NH
                 auto norm_rope = [&](const float* in, int stride, float* out, const WeightRef* norm, int heads,
                                      int cols, cudaStream_t ns) {
-                    native_qsa_norm_rope_tokens(in, stride, (const float*) norm->data, out, cols, n * heads, EPS,
-                                                (int) s.n_rot, rope_scaling(), pos_ + tb * NH, heads, (int) NH,
-                                                ns);
+                    const int32_t* saved = mrope_table();
+                    groups(tb, te, [&](int a, int b, SessionState& sx) {
+                        if (batch_mode_) mrope_table_set(sx.mrope);
+                        native_qsa_norm_rope_tokens(in + (size_t) (a - tb) * heads * stride, stride,
+                            (const float*) norm->data, out + (size_t) (a - tb) * heads * cols, cols,
+                            (b - a) * heads, EPS, (int) s.n_rot, rope_scaling(), pos_ + a * NH,
+                            heads, (int) NH, ns);
+                    });
+                    mrope_table_set(saved);
                 };
                 // three branches beside the values, joined before the attention: the indexer (its key and query
                 // projections in one launch, the keys appended, the queries' block scores and top-k), the keys and the
@@ -713,16 +753,27 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 bf16_gemv_fp32_mmvf_multi(xm, (const uint16_t*) wik->data, idx_raw + tb * ID, N, ID, n, side_,
                                           (const uint16_t*) wiq->data, qidx_ + tb * IQ * ID, IQ * ID);
                 if (!mark(side_, iproj_)) return false;
-                const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
-                native_qsa_indexer_append_multi(idx_raw + tb * ID, step_ + tb * kStepCount + kStepPos, (int) kStepCount, n,
-                                                0, (const float*) wikn->data, EPS, ib, s, st.max_cells,
-                                                rope_scaling(), side_,
-                                                grp == 0 ? tail_snap_ + (size_t) qi * TS : nullptr);
+                const int32_t* saved_mrope = mrope_table();
+                groups(tb, te, [&](int a, int b, SessionState& sx) {
+                const QsaState& qst = batch_mode_ ? sx.qsa_states[qi] : st;
+                if (batch_mode_) mrope_table_set(sx.mrope);
+                const QsaIndexerBuffers ib{qst.idx_tail, qst.idx_dead, qst.idx_pooled, qst.idx_block_pos};
+                native_qsa_indexer_append_multi(idx_raw + a * ID, step_ + a * kStepCount + kStepPos,
+                    (int) kStepCount, b - a, 0, (const float*) wikn->data, EPS, ib, s, qst.max_cells,
+                    rope_scaling(), side_, batch_mode_ ? batch_tail_ +
+                    ((size_t) batch_rows_[a] * g.n_qsa_layers() + qi) * TS :
+                    grp == 0 ? tail_snap_ + (size_t) qi * TS : nullptr);
+                });
+                mrope_table_set(saved_mrope);
                 norm_rope(qidx_ + tb * IQ * ID, (int) ID, qidx_ + tb * IQ * ID, wiqn, (int) IQ, (int) ID, side_);
-                qsa_block_scores(st.idx_pooled, st.idx_dead, qidx_ + tb * IQ * ID, step_ + tb * kStepCount, n, max_blocks_,
-                                 s, scores_ + (size_t) tb * max_blocks_, side_, qsa_score_grid_blocks);
-                qsa_block_topk(scores_ + (size_t) tb * max_blocks_, step_ + tb * kStepCount, n, max_blocks_, cap_, s,
-                               sel_ + (size_t) tb * cap_, side_);
+                groups(tb, te, [&](int a, int b, SessionState& sx) {
+                    const QsaState& qst = batch_mode_ ? sx.qsa_states[qi] : st;
+                    qsa_block_scores(qst.idx_pooled, qst.idx_dead, qidx_ + a * IQ * ID,
+                        step_ + a * kStepCount, b - a, max_blocks_, s, scores_ + (size_t) a * max_blocks_,
+                        side_, qsa_score_grid_blocks);
+                    qsa_block_topk(scores_ + (size_t) a * max_blocks_, step_ + a * kStepCount,
+                        b - a, max_blocks_, cap_, s, sel_ + (size_t) a * cap_, side_);
+                });
                 if (!mark(side_, bjoin_)) return false;
                 quant(xm, N);
                 if (cudaEventRecord(pfork_, cs) != cudaSuccess || cudaStreamWaitEvent(kst_, pfork_, 0) != cudaSuccess ||
@@ -740,13 +791,19 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 norm_rope(qfull_ + tb * NH * 2 * HD, (int) (2 * HD), qcur_ + tb * NH * HD, wqn, (int) NH, (int) HD,
                           shs_);
                 if (!mark(shs_, pjoin_) || !wait(kjoin_)) return false;
-                qsa_kv_append_steps(st, g, step_ + tb * kStepCount, (int) kStepCount, kcur_ + tb * NKV * HD,
-                                    vcur_ + tb * NKV * HD, n, cs);
+                groups(tb, te, [&](int a, int b, SessionState& sx) {
+                    const QsaState& qst = batch_mode_ ? sx.qsa_states[qi] : st;
+                    qsa_kv_append_steps(qst, g, step_ + a * kStepCount, (int) kStepCount,
+                        kcur_ + a * NKV * HD, vcur_ + a * NKV * HD, b - a, cs);
+                });
                 if (!wait(bjoin_) || !wait(pjoin_)) return false;
-                const QsaAttnPools pools = qsa_attn_pools(st);
-                qsa_decode_attn_batch(qcur_ + tb * NH * HD, pools, sel_ + (size_t) tb * cap_, step_ + tb * kStepCount, cap_,
-                                      s, attn_scratch_ + (size_t) tb * attn_scratch_floats_, attn32_ + tb * NH * HD,
-                                      n, cs, qfull_ + tb * NH * 2 * HD);
+                groups(tb, te, [&](int a, int b, SessionState& sx) {
+                    const QsaState& qst = batch_mode_ ? sx.qsa_states[qi] : st;
+                    qsa_decode_attn_batch(qcur_ + a * NH * HD, qsa_attn_pools(qst),
+                        sel_ + (size_t) a * cap_, step_ + a * kStepCount, cap_, s,
+                        attn_scratch_ + (size_t) a * attn_scratch_floats_, attn32_ + a * NH * HD,
+                        b - a, cs, qfull_ + a * NH * 2 * HD);
+                });
                 quant(attn32_ + tb * NH * HD, NH * HD);
                 proj(wo, bo_ + tb * N, NH * HD, N, cs);
             }
@@ -914,6 +971,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 xa = xk_dev_ + (size_t) tb * (size_t) xs;
                 if (!xk_ready) quantize_q8_K(mixed_ + (size_t) tb * N, xk_dev_ + (size_t) tb * (size_t) xs,
                                              (int64_t) n * N, cs);
+                xk_ready = true;
+            } else if (L.gu_act == 8) {
+                xs = (int64_t) (N / 32) * 34;
+                xa = xk_dev_ + (size_t) tb * (size_t) xs;
+                if (!xk_ready) native_quantize_q8_0(mixed_ + (size_t) tb * N, (int64_t) n * N,
+                    xk_dev_ + (size_t) tb * (size_t) xs, cs);
                 xk_ready = true;
             }
             native_expert_grouped(L, gp, gs, gn, p.dst, p.tok, cap, cap, xa, xs, hit_scratch_, hit_out, cs);
@@ -1153,19 +1216,24 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     const ModelGeometry& g = *g_;
     SessionState& ss = *ss_;
     if (pos0 + T > ss.qsa_states[0].max_cells) { err = "verify: the window runs past the context"; return false; }
-    if (!capture(T, err) || !capture_commit(err)) return false;
+    if (!capture(T, err) || (!batch_mode_ && !capture_commit(err))) return false;
     VDBG("captured; staging\n");
     const Clock::time_point t0 = Clock::now();
     const QsaShapes s = lamina::kernels::qsa_shapes(g);
     for (int t = 0; t < T; ++t) {
         h_tok_[t] = tokens[t];
-        qsa_step_fill(h_step_ + t * kStepCount, pos0 + t, s);
-        for (int64_t h = 0; h < g.n_head; ++h) h_pos_[t * g.n_head + h] = (int32_t) (pos0 + t);
+        const int64_t p = batch_mode_ ? batch_pos_[t] : pos0 + t;
+        qsa_step_fill(h_step_ + t * kStepCount, p, s);
+        for (int64_t h = 0; h < g.n_head; ++h) h_pos_[t * g.n_head + h] = (int32_t) p;
     }
     const bool ple_on = ss.ple.ready();
     if (ple_on) {   // the reads start here unless ple_ahead started them
         int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
         for (int t = 0; t < T; ++t) {
+            if (batch_mode_ && (t == 0 || batch_rows_[t] != batch_rows_[t - 1])) {
+                const SessionState& sx = *slots_[(size_t) batch_rows_[t]];
+                prev[0] = sx.ple_prev[0]; prev[1] = sx.ple_prev[1];
+            }
             uint32_t rows[PLE_N_HEADS];
             ngram_rows(&tokens[t], prev, 1, ss.ple.consts, rows);
             if (!ss.ple.table->ahead_holds(t, rows)) ss.ple.table->ahead(t, rows);
@@ -1356,7 +1424,11 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         platform::cpu_relax();
     }
     settle(true);
-    const bool sampled = head_sampling_ && ((!sampling_.greedy && sampling_.temperature > 0.0f) || hist_d_ != nullptr);
+    bool sampled = head_sampling_ && ((!sampling_.greedy && sampling_.temperature > 0.0f) || hist_d_ != nullptr);
+    if (batch_mode_) for (int t = 0; t < T; ++t) {
+        const auto& sp = slot_sampling_[(size_t) batch_rows_[t]];
+        sampled = sampled || !sp.greedy || slot_history_[(size_t) batch_rows_[t]] != nullptr;
+    }
     const bool whole = shead_ != nullptr && (logits_wanted_ || sampled);
     if (shead_ != nullptr) {   // the head's input is handed over after the last layer: the second GPU's part then
         ++hand_n_;
@@ -1384,7 +1456,19 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         if (whole) join_rows(head_full_, n_vocab_, head_logits_, head_rows_, shead_->logits(), T, cs_);
     }
     // a sampled or penalized request: the head's sampling again, after the graph (see set_sampling)
-    if (sampled) {
+    if (sampled && batch_mode_) {
+        for (int t = 0; t < T; ++t) {
+            const int slot = batch_rows_[t];
+            SamplerParams sp = slot_sampling_[(size_t) slot];
+            sp.counter = (uint64_t) batch_pos_[t];
+            int first = t; while (first > 0 && batch_rows_[first - 1] == slot) --first;
+            const int h = slot_history_len_[(size_t) slot];
+            const int32_t* history = slot_history_[(size_t) slot];
+            sample_tokens((shead_ != nullptr ? head_full_ : head_logits_) + (size_t) t * n_vocab_,
+                1, (int) n_vocab_, history ? history + (size_t) (t - first) * h : nullptr, h, sp, m_out_ + t, cs_);
+        }
+        if (cudaStreamSynchronize(cs_) != cudaSuccess) { err = "verify: slot sampling failed"; return false; }
+    } else if (sampled) {
         SamplerParams sp = sampling_;
         sp.counter = (uint64_t) pos0;
         sample_tokens(shead_ != nullptr ? head_full_ : head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_,
@@ -1585,6 +1669,123 @@ bool Verifier::wait_commit(std::string& err) {
     const cudaError_t se = cudaStreamSynchronize(cs_);
     ms_commit += ms_since(t0);
     if (se != cudaSuccess) { err = std::string("verify: commit: ") + cudaGetErrorString(se); return false; }
+    return true;
+}
+
+bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& err) {
+    if (!ss_ || slots.empty() || slots.size() > 4 || !slots_.empty()) {
+        err = "verify: init_slots needs 1..4 sessions after init, once"; return false;
+    }
+    for (SessionState* x : slots) {
+        if (!x || x->max_cells != ss_->max_cells || x->k != ss_->k ||
+            x->ple.table != ss_->ple.table || x->ple.ready() != ss_->ple.ready()) {
+            err = "verify: incompatible slot geometry or PLE table"; return false;
+        }
+    }
+    const auto s = lamina::kernels::qsa_shapes(*g_);
+    const size_t n = slots.size() * (size_t) g_->n_qsa_layers() * (size_t) (s.idx_block - 1) * g_->idx_key_dim;
+    if (cudaMalloc((void**) &batch_tail_, n * sizeof(float)) != cudaSuccess) {
+        err = "verify: slot index snapshots do not fit"; return false;
+    }
+    slots_ = slots;
+    slot_sampling_.assign(slots.size(), sampling_);
+    slot_history_.assign(slots.size(), nullptr);
+    slot_history_len_.assign(slots.size(), 0);
+    return true;
+}
+
+void Verifier::set_slot_sampling(int slot, const lamina::kernels::SamplerParams& sp,
+                                  const int32_t* history, int history_len) {
+    if (slot < 0 || slot >= (int) slots_.size()) return;
+    slot_sampling_[(size_t) slot] = sp;
+    slot_history_[(size_t) slot] = history;
+    slot_history_len_[(size_t) slot] = history_len;
+}
+
+bool Verifier::run_slot_rows(const int* rows, int T, const int32_t* tokens, const int64_t* pos,
+                              PoolMultiFn pool, void* user, int32_t* out, std::string& err) {
+    if (const char* e = batch_rows_error(rows, T, pos, (int) slots_.size(), max_t_)) { err = e; return false; }
+    for (int t = 0; t < T; ++t) {
+        if (pos[t] >= slots_[(size_t) rows[t]]->max_cells) { err = "verify: slot context exhausted"; return false; }
+        batch_rows_[t] = rows[t]; batch_pos_[t] = pos[t];
+    }
+    // Graph keys contain the complete slot layout. Slot state/table addresses are stable until destruction.
+    const std::vector<int> key(rows, rows + T);
+    // Each run is synchronized before returning. Bound graph residency across changing slot/proposal layouts.
+    if (!slot_exec_.contains(key) && slot_exec_.size() >= 8) {
+        auto old = slot_exec_.begin();
+        if (old->second) cudaGraphExecDestroy(old->second);
+        slot_exec_.erase(old);
+    }
+    groups_[T] = 1;
+    cudaGraphExec_t& cached = slot_exec_[key];
+    std::swap(exec_[T], cached);
+    batch_mode_ = true;
+    const bool ok = run(T, tokens, 0, pool, user, out, err);
+    batch_mode_ = false;
+    std::swap(exec_[T], cached);
+    last_batch_ = ok;
+    return ok;
+}
+
+bool Verifier::commit_slot_prefixes(const int* keep, std::string& err) {
+    if (!last_batch_ || !keep) { err = "verify: no batch window to commit"; return false; }
+    using namespace lamina::kernels;
+    const auto& g = *g_;
+    const QsaShapes s = qsa_shapes(g);
+    const int64_t MT = max_t_, C = g.ssm_conv_channels, HV = g.ssm_v_heads, ID = g.idx_key_dim;
+    const int64_t TS = (s.idx_block - 1) * ID, HS = (int64_t) NG_HIST * NG_HC_DIM;
+    const uint64_t gf = gdn_state_floats(g);
+    // Validate every accepted prefix before touching any session.
+    for (int t = 0; t < last_t_;) {
+        const int a = t++;
+        while (t < last_t_ && batch_rows_[t] == batch_rows_[a]) ++t;
+        if (keep[batch_rows_[a]] < 1 || keep[batch_rows_[a]] > t - a) {
+            err = "verify: slot accepted prefix out of range"; return false;
+        }
+    }
+    const int32_t* saved_mrope = mrope_table();
+    for (int t = 0; t < last_t_;) {
+        const int a = t++;
+        while (t < last_t_ && batch_rows_[t] == batch_rows_[a]) ++t;
+        const int slot = batch_rows_[a], n = keep[slot];
+        SessionState& sx = *slots_[(size_t) slot];
+        h_commit_[0] = n; h_commit_[1] = a + n - 1;
+        for (int j = 0; j < max_t_; ++j) h_commit_[2 + j] = j < n ? (int32_t) batch_pos_[a + j] : -1;
+        if (cudaMemcpyAsync(commit_, h_commit_, (2 + MT) * sizeof(int32_t), cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
+            err = "verify: slot commit staging failed"; return false;
+        }
+        mrope_table_set(sx.mrope);
+        int64_t gi = 0, qi = 0;
+        for (int64_t l = 0; l < g.n_layers; ++l) {
+            if (!is_qsa_layer(g, l)) {
+                float* state = sx.gdn_state + (size_t) gi * gf;
+                float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+                gdn_conv_commit(conv, qkv_L_ + ((size_t) gi * MT + a) * C, (int) C, commit_, cs_);
+                gdn_step_commit(state, h_L_ + ((size_t) gi * MT + a) * C, (int) C,
+                    gate_L_ + ((size_t) gi * MT + a) * HV, beta_L_ + ((size_t) gi * MT + a) * HV,
+                    (int) g.ssm_k_heads, (int) HV, t - a, commit_, cs_);
+                ++gi;
+            } else {
+                const QsaState& st = sx.qsa_states[qi];
+                const WeightRef* norm = need(LayerView(*wt_, l), "indexer.k_norm.weight", err);
+                if (!norm) { mrope_table_set(saved_mrope); return false; }
+                copy_from_mapped(st.idx_tail, batch_tail_ + ((size_t) slot * g.n_qsa_layers() + qi) * TS, TS, cs_);
+                const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
+                native_qsa_indexer_append_multi(idx_raw_L_ + ((size_t) qi * MT + a) * ID,
+                    commit_ + 2, 1, t - a, 0, (const float*) norm->data, EPS, ib, s, st.max_cells,
+                    rope_scaling(), cs_);
+                ++qi;
+            }
+        }
+        if (sx.ple.ready()) copy_indexed(sx.ple.hist, hist_snap_, HS, commit_ + 1, HS, cs_);
+        // The mapped commit buffer is reused for the next slot only after all readers have finished.
+        const cudaError_t e = cudaStreamSynchronize(cs_);
+        if (e != cudaSuccess) { mrope_table_set(saved_mrope); err = "verify: slot commit failed"; return false; }
+        for (int j = 0; j < n; ++j) { sx.ple_prev[0] = sx.ple_prev[1]; sx.ple_prev[1] = last_tokens_[a + j]; }
+    }
+    mrope_table_set(saved_mrope);
+    last_batch_ = false;
     return true;
 }
 

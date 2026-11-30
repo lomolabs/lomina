@@ -10,6 +10,7 @@
 #endif
 #include "lamina/program/engine.hpp"
 #include "lamina/program/serve_io.hpp"
+#include "lamina/program/flash_batch.hpp"
 #include "lamina/core/adaptive_tier.hpp"
 #include "lamina/core/expert_cache.hpp"
 #include "lamina/core/gpu_select.hpp"
@@ -152,6 +153,7 @@ struct Options {
     int vram_reserve_mib = 700;
     /// Plan v0.3 P5: batched prompt processing in chunks of this many tokens (0 = the token path).
     int64_t prefill_chunk = 0;
+    bool prefill_given = false;
     /// Plan v0.3 P5: the prompt path borrows the last expert-cache slots of each GPU for its buffers and refills
     /// them after the prompt (default); `--no-prefill-borrow` reserves the buffers' VRAM for the whole session.
     bool no_prefill_borrow = false;
@@ -160,6 +162,7 @@ struct Options {
     bool no_prompt_offload = false;
     /// verify windows of up to this many tokens: the last emitted one and spec - 1 drafts
     int spec = 0;
+    int batch = 0; // opt-in Flash-Next sessions, each with max_context cells
     /// Benchmarks: the run emits this continuation (token ids) instead of the window's pick, and a draft is
     /// accepted when it matches it, so runs with different speculation settings process the same text.
     std::string spec_follow;
@@ -255,7 +258,7 @@ struct Options {
     /// 0 = off.
     int spec_lookup = 0;
     /// The verify windows' capacity: --spec, or the kernels' maximum with prompt lookup.
-    int max_window() const { return spec_lookup > 0 ? std::max(spec, lamina::kernels::kVerifyMaxT) : spec; }
+    int max_window() const { return batch > 0 || spec_lookup > 0 ? std::max(spec, lamina::kernels::kVerifyMaxT) : spec; }
     /// Stop when the model emits an end-of-turn token (<|endoftext|> 248044, <|im_end|> 248046, or --eos-ids).
     bool stop_eos = false;
     std::vector<int64_t> eos_ids = {248044, 248046};
@@ -497,6 +500,9 @@ void usage() {
                  "  --spec-follow PATH   benchmarks: emit this continuation (token ids) instead of the argmax and\n"
                  "                       accept the drafts that match it, so speculation settings compare on the\n"
                  "                       same text (not --serve)\n"
+                 "  --batch N           --serve: 1..4 independent Flash-Next streams, max-context cells each\n"
+                 "                       --spec 1: target only; --spec >=2 with --mtp: one proposal per slot\n"
+                 "                       --prefill sets scheduler chunk size (batch default: 512)\n"
                  "  --prefill CHUNK      batched prompt processing in chunks of CHUNK tokens (needs --native; auto: 16384)\n"
                  "  --no-prefill-borrow  the prompt path's buffers keep VRAM of their own for the whole session\n"
                  "                       instead of borrowing the expert caches' last slots while a prompt runs\n"
@@ -1512,10 +1518,16 @@ int lamina::program::run(int argc, char** argv) {
             o.expert_cache = (v == "auto") ? -1 : std::atoi(v.c_str());
         }
         else if (a == "--vram-reserve-mib") o.vram_reserve_mib = std::atoi(next("--vram-reserve-mib"));
+        else if (a == "--batch" || a == "--slots") {
+            o.batch = std::atoi(next("--batch"));
+            if (o.batch < 1 || o.batch > 4) { std::fprintf(stderr, "lamina: --batch must be in 1..4\n"); return 2; }
+        }
         else if (a == "--prefill") {   // auto: 16K-token chunks, halved until their buffers fit the lendable slots
+            o.prefill_given = true;
             const std::string v = next("--prefill");
             o.prefill_chunk = v == "auto" ? 16384 : std::atoll(v.c_str());
         }
+        else if (a == "--batch-mtp") {} // compatibility: --spec >=2 and --mtp enable one proposal per slot
         else if (a == "--no-prefill-borrow") o.no_prefill_borrow = true;
         else if (a == "--no-prompt-offload") o.no_prompt_offload = true;
         else if (a == "--spec") o.spec = std::atoi(next("--spec"));
@@ -1781,6 +1793,11 @@ int lamina::program::run(int argc, char** argv) {
             return 2;
         }
     }
+    if (o.batch > 0 && (!o.serve || o.prompt_split > 0 || !o.dump_draft_data.empty() || o.spec_lookup > 0)) {
+        std::fprintf(stderr, "lamina: --batch needs --serve and does not combine with --prompt-split, --spec-lookup or draft dumps\n");
+        return 2;
+    }
+    if (o.batch > 0 && !o.prefill_given) o.prefill_chunk = 512;
     // the PCIe share of the missed experts (the paper, finding on PCIe)
     if (o.pcie_frac < 0.0) o.pcie_frac = 0.55;
 #if LAMINA_X86
@@ -1789,8 +1806,8 @@ int lamina::program::run(int argc, char** argv) {
 #endif
     lamina::core::NativeEmbed native_embed;
     {
-        if (o.spec < 2 || (o.prefill_chunk <= 0 && o.tokens.size() > 1)) {
-            std::fprintf(stderr, "lamina: the engine needs --spec T (T >= 2) and --prefill CHUNK\n");
+        if (o.spec < 1 || (o.prefill_chunk <= 0 && o.tokens.size() > 1)) {
+            std::fprintf(stderr, "lamina: the engine needs --spec T (T >= 1) and --prefill CHUNK\n");
             return 2;
         }
         const lamina::core::ModelGeometry g0;
@@ -1940,7 +1957,7 @@ int lamina::program::run(int argc, char** argv) {
     {
         const char* ev = std::getenv("LAMINA_KV_GROW");
         const bool asked = !o.no_kv_grow && (ev != nullptr && ev[0] != '\0' ? ev[0] != '0' : o.kv_grow);
-        const bool on = asked && o.serve && !o.expert_profile.empty() && o.expert_cache != 0 && !o.disable_hit &&
+        const bool on = asked && o.batch == 0 && o.serve && !o.expert_profile.empty() && o.expert_cache != 0 && !o.disable_hit &&
                         lamina::core::vmm_available();
         if (asked && !on)
             std::fprintf(stderr, "lamina: --kv-grow is off here: it needs --serve, --expert-profile, an expert "
@@ -2097,6 +2114,38 @@ int lamina::program::run(int argc, char** argv) {
                      (unsigned long long) ple_table.rows(), o.ple_gguf.c_str());
     }
 
+    ss.mrope = d_mrope;
+    struct BatchSession {
+        lamina::core::SessionState s;
+        const lamina::core::ModelGeometry& g;
+        void* arena = nullptr;
+        int32_t* positions = nullptr;
+        explicit BatchSession(const lamina::core::ModelGeometry& g0) : g(g0) {}
+        ~BatchSession() { lamina::core::session_free(s, g); if (arena) cudaFree(arena); if (positions) cudaFree(positions); }
+    };
+    std::vector<std::unique_ptr<BatchSession>> batch_owned;
+    std::vector<lamina::core::SessionState*> batch_sessions{&ss};
+    for (int b = 1; b < o.batch; ++b) {
+        auto slot = std::make_unique<BatchSession>(g);
+        if (cudaMalloc(&slot->arena, lamina::core::session_bytes(g, o.max_context, false)) != cudaSuccess ||
+            lamina::core::session_init(g, o.max_context, K, slot->arena, slot->s, &ss) == 0) {
+            std::fprintf(stderr, "lamina: cannot allocate all %d batch sessions at %lld cells; refusing before READY\n",
+                         o.batch, (long long) o.max_context); return 1;
+        }
+        slot->s.ple = ss.ple; slot->s.ple.hist = slot->s.ple_hist;
+        if (o.vision) {
+            if (cudaMalloc((void**) &slot->positions, mrope_host.size() * sizeof(int32_t)) != cudaSuccess ||
+                cudaMemcpy(slot->positions, mrope_host.data(), mrope_host.size() * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) {
+                std::fprintf(stderr, "lamina: cannot allocate every batch slot's vision positions\n"); return 1;
+            }
+            slot->s.mrope = slot->positions;
+        }
+        lamina::core::session_zero(slot->s, g, nullptr, main_cs);
+        batch_sessions.push_back(&slot->s);
+        batch_owned.push_back(std::move(slot));
+    }
+    if (cudaStreamSynchronize(main_stream) != cudaSuccess) { std::fprintf(stderr, "lamina: batch state initialization failed\n"); return 1; }
+
     // ---- the CPU expert pool
     //
     // R2.1: the experts are read from the model's GGUF into a resident arena (ArenaExpertSource): memory the engine
@@ -2246,6 +2295,16 @@ int lamina::program::run(int argc, char** argv) {
             return 1;
         }
         mtp.set_max_drafts(o.spec - 1);
+    }
+    std::vector<std::unique_ptr<lamina::core::MtpDrafter>> batch_mtp_owned;
+    std::vector<lamina::core::MtpDrafter*> batch_mtp{&mtp};
+    for (int b = 1; b < o.batch; ++b) {
+        auto draft = std::make_unique<lamina::core::MtpDrafter>();
+        if (!o.mtp.empty() && !draft->load(o.mtp, g, *batch_sessions[(size_t) b], o.max_window(), err, o.mtp_window)) {
+            std::fprintf(stderr, "lamina: cannot allocate slot %d MTP state: %s\n", b, err.c_str()); return 1;
+        }
+        draft->set_max_drafts(1);
+        batch_mtp.push_back(draft.get()); batch_mtp_owned.push_back(std::move(draft));
     }
     // a GPU tier this build's kernels do not run on is left out
     if (!o.tier_gpus.empty()) {
@@ -2665,7 +2724,7 @@ int lamina::program::run(int argc, char** argv) {
     lamina::core::AdaptiveTier& tier2 = tiers[0].adapt;
     static const char* const kTierName[lamina::core::kMaxGpuTiers] = {"second", "third", "fourth"};
     second_ctx.join();
-    if (!o.tier_gpus.empty() && (host_res.empty() || o.spec < 2)) {
+    if (!o.tier_gpus.empty() && (host_res.empty() || o.spec < 1)) {
         std::fprintf(stderr, "lamina: --second-gpu needs --expert-profile and --spec\n");
         return 2;
     }
@@ -3208,6 +3267,175 @@ int lamina::program::run(int argc, char** argv) {
         }
     };
 
+    if (o.batch > 0) {
+        if (o.spec < 1 || (o.spec > 1 && o.mtp.empty()) || thits.d_res == nullptr || host_res.empty()) {
+            std::fprintf(stderr, "lamina batch: needs --spec 1 (target only), or --spec >=2 with --mtp, and a profiled expert cache\n");
+            return 2;
+        }
+        lamina::prefill::Prefill prefill;
+        lamina::prefill::ExpertRunner offload;
+        lamina::prefill::PromptSplit unused_split;
+        PromptBuffers pbuf;
+        if (!setup_prompt_path(prefill, offload, pbuf, unused_split, err)) {
+            std::fprintf(stderr, "lamina batch: %s\n", err.c_str()); return 1;
+        }
+        lamina::core::Verifier ver;
+        lamina::core::VerifyHits vh;
+        vh.res = host_res.data(); vh.cache_base = thits.cache_base; vh.slot_off = xcache.slot_offsets();
+        vh.slots = xcache.slots(); vh.blob = thits.blob;
+        ver.set_split_head(split_head.get());
+        if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.max_window(), err) ||
+            !ver.init_slots(batch_sessions, err)) { std::fprintf(stderr, "lamina batch: %s\n", err.c_str()); return 1; }
+        hook_verifier(ver);
+        ver.set_split(false); // slot groups are state boundaries, never speculative split groups
+        drive.d.plan = ver.plan_sink(); drive.d.host_res = ver.residency();
+        drive.d.pcie_num = std::clamp((int) (o.pcie_frac * 256.0 + 0.5), 0, 256);
+        ver.set_pcie_share(drive.d.pcie_num > 0);
+        if (o.adapt_every > 0 && o.adapt_swaps > 0)
+            drive.d.usage.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
+        std::vector<std::vector<float>> images((size_t) o.batch);
+        std::vector<std::vector<const float*>> image_rows((size_t) o.batch);
+        std::vector<const lamina::program::FlashRequest*> requests((size_t) o.batch, nullptr);
+        std::vector<float*> draft_rows((size_t) o.batch, nullptr);
+        int32_t* histories = nullptr;
+        if (cudaMalloc((void**) &histories, (size_t) o.batch * 8 * 4096 * sizeof(int32_t)) != cudaSuccess) {
+            std::fprintf(stderr, "lamina batch: every slot's penalty rows must fit before READY\n"); return 1;
+        }
+        at_exit.undo.push_back([histories] { cudaFree(histories); });
+        if (!o.mtp.empty()) for (int b = 0; b < o.batch; ++b) {
+            if (cudaMalloc((void**) &draft_rows[(size_t) b], (size_t) o.max_window() * g.hc * g.n_embd * sizeof(float)) != cudaSuccess) {
+                std::fprintf(stderr, "lamina batch: every slot's MTP row staging must fit before READY\n"); return 1;
+            }
+            const auto p = draft_rows[(size_t) b]; at_exit.undo.push_back([p] { cudaFree(p); });
+            if (!batch_mtp[(size_t) b]->bind(wt, &native_head, p, err)) {
+                std::fprintf(stderr, "lamina batch: slot %d drafter: %s\n", b, err.c_str()); return 1;
+            }
+            batch_mtp[(size_t) b]->set_max_drafts(1);
+        }
+        int64_t batch_round = 0;
+        lamina::program::FlashBatchOps ops;
+        ops.prepare = [&](int b, const lamina::program::FlashRequest& r, std::string& e) {
+            if (!r.image_file.empty() && !o.vision) { e = "vision was not enabled"; return false; }
+            auto& session = *batch_sessions[(size_t) b];
+            requests[(size_t) b] = &r;
+            auto& rows = image_rows[(size_t) b]; rows.assign(r.prompt.size(), nullptr);
+            auto& img = images[(size_t) b]; img.clear();
+            if (o.vision) {
+                std::vector<int32_t> positions(mrope_host.size());
+                auto put = [&](int64_t cell, int64_t t, int64_t h, int64_t w) {
+                    positions[(size_t) cell * 3] = (int32_t) t;
+                    positions[(size_t) cell * 3 + 1] = (int32_t) h;
+                    positions[(size_t) cell * 3 + 2] = (int32_t) w;
+                };
+                std::vector<lamina::program::VisionImage> records;
+                if (!r.image_file.empty()) {
+                    e = lamina::program::read_vision_records(r.image_file, g.n_embd, img, records);
+                    if (!e.empty()) return false;
+                }
+                int64_t i = 0, p = 0; size_t k = 0;
+                while (i < (int64_t) r.prompt.size()) {
+                    if (r.prompt[(size_t) i] != 248056 || r.image_file.empty()) { put(i++, p, p, p); ++p; continue; }
+                    if (k >= records.size()) { e = "more image tokens than image records"; return false; }
+                    const auto& im = records[k++];
+                    if (im.n > (int64_t) r.prompt.size() - i) { e = "image rows exceed prompt"; return false; }
+                    for (int64_t j = 0; j < im.n; ++j) {
+                        if (r.prompt[(size_t) (i + j)] != 248056) { e = "image grid does not match image tokens"; return false; }
+                        put(i + j, p, p + j / im.nx, p + j % im.nx);
+                        rows[(size_t) (i + j)] = img.data() + im.off + (size_t) j * g.n_embd;
+                    }
+                    i += im.n; p += std::max(im.nx, im.ny);
+                }
+                if (k != records.size() || (!r.image_file.empty() && r.prompt.back() == 248056)) {
+                    e = "image records mismatch, or prompt ends with image"; return false;
+                }
+                for (int64_t c = i; c < (int64_t) positions.size() / 3; ++c) put(c, p + c - i, p + c - i, p + c - i);
+                if (cudaMemcpy((void*) session.mrope, positions.data(), positions.size() * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) {
+                    e = "slot vision position upload failed"; return false;
+                }
+            }
+            lamina::core::session_zero(session, g, nullptr, main_cs);
+            if (cudaStreamSynchronize(main_stream) != cudaSuccess) { e = "slot reset failed"; return false; }
+            if (!o.mtp.empty()) { batch_mtp[(size_t) b]->set_prompt_len((int64_t) r.prompt.size()); batch_mtp[(size_t) b]->set_sampling(r.sampling); }
+            return true;
+        };
+        ops.prefill = [&](int b, int64_t from, int64_t n, std::string& e) {
+            auto& session = *batch_sessions[(size_t) b];
+            lamina::kernels::mrope_table_set(session.mrope);
+            if (!prefill.set_session(session, e)) return false;
+            prefill.draft = o.mtp.empty() ? nullptr : batch_mtp[(size_t) b];
+            prefill.embd_rows = requests[(size_t) b]->image_file.empty() ? nullptr : image_rows[(size_t) b].data();
+            if (!drive.join_adapt()) { e = "batch adaptive refill failed"; return false; }
+            tier.apply_pending(true); for (TierSlot& t : tiers) t.adapt.apply_pending(true);
+            if (!pbuf.take(n, e)) return false;
+            prefill.clear_routed();
+            const bool ok = prefill.run(requests[(size_t) b]->prompt.data() + from, n, from, e);
+            const bool refilled = pbuf.give_back(*srcp, e);
+            add_prompt_usage(drive.d.usage, prefill.routed(), g.n_expert);
+            return ok && refilled;
+        };
+        ops.decode = [&](const int* rows, int n, const int32_t* tokens, const int64_t* positions,
+                         const std::vector<lamina::program::FlashSlot>& slots, int32_t* out, std::string& e) {
+            for (int t = 0; t < n;) {
+                const int a = t++, b = rows[a]; while (t < n && rows[t] == b) ++t;
+                const auto& s = slots[(size_t) b]; const int h = s.request.sampling.penalty_last_n;
+                int32_t* dh = histories + (size_t) b * 8 * 4096;
+                if (h > 0) {
+                    std::vector<int32_t> host((size_t) (t - a) * h);
+                    lamina::kernels::penalty_rows(s.history.data(), (int64_t) s.history.size(), tokens + a, t - a, h, host.data());
+                    if (cudaMemcpy(dh, host.data(), host.size() * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) {
+                        e = "slot penalty history upload failed"; return false;
+                    }
+                }
+                ver.set_slot_sampling(b, s.request.sampling, h > 0 ? dh : nullptr, h);
+            }
+            drive.d.layers = drive.d.experts = 0; drive.d.failed = false;
+            drive.pos = positions[0];
+            drive_window(&drive, n);
+            drive.adapt_next = !drive.d.usage.empty() && ((batch_round + 1) % o.adapt_every) == 0;
+            drive.flush_next = !drive.d.usage.empty() && ((batch_round + 2) % o.adapt_every) == 0;
+            const bool ok = ver.run_slot_rows(rows, n, tokens, positions, &drive_pool_multi, &drive, out, e);
+            ++batch_round;
+            if (!drive.join_adapt()) { e = "batch adaptive refill failed"; return false; }
+            if (!ok || drive.d.failed) { if (drive.d.failed && drive.d.fail) e = drive.d.fail; return false; }
+            if (ver.nonfinite(n) >= 0) { e = "non-finite batch logits; refusing to continue poisoned state"; return false; }
+            return true;
+        };
+        ops.commit = [&](const int* keep, std::string& e) { return ver.commit_slot_prefixes(keep, e); };
+        ops.draft = [&](int b, int first, int n, int64_t p, int a, const int32_t* picks,
+                        int32_t& proposal, bool& kept, std::string& e) {
+            lamina::kernels::mrope_table_set(batch_sessions[(size_t) b]->mrope);
+            if (cudaMemcpy(draft_rows[(size_t) b], ver.final_R_all() + (size_t) first * g.hc * g.n_embd,
+                           (size_t) n * g.hc * g.n_embd * sizeof(float), cudaMemcpyDeviceToDevice) != cudaSuccess) {
+                e = "slot MTP row copy failed"; return false;
+            }
+            int drafts_kept = 0;
+            if (!batch_mtp[(size_t) b]->draft(n, picks, p, a, &proposal, e, nullptr, (float) o.spec_min_p,
+                                             nullptr, &drafts_kept)) return false;
+            kept = drafts_kept > 0;
+            return true;
+        };
+        lamina::program::FlashBatchServe serving(o.batch, o.max_context, n_vocab, o.prefill_chunk,
+            !o.mtp.empty(), o.eos_ids, std::move(ops), lamina::program::serve_io());
+        std::fprintf(stderr, "lamina batch: allocated %d independent sessions of %lld cells, vision=%d, MTP=%d; native GPU qualification still required\n",
+                     o.batch, (long long) o.max_context, o.vision ? 1 : 0, o.mtp.empty() ? 0 : 1);
+        uint64_t mtp_accounted = 0;
+        if (!o.mtp.empty()) for (auto* d : batch_mtp) mtp_accounted += d->vram_bytes();
+        const uint64_t session_arenas = lamina::core::session_bytes(g, o.max_context) +
+            (uint64_t) (o.batch - 1) * lamina::core::session_bytes(g, o.max_context, false);
+        const uint64_t vision_bytes = o.vision ? (uint64_t) o.batch * mrope_host.size() * sizeof(int32_t) : 0;
+        const uint64_t history_bytes = (uint64_t) o.batch * 8 * 4096 * sizeof(int32_t);
+        const uint64_t draft_staging = o.mtp.empty() ? 0 : (uint64_t) o.batch * o.max_window() * g.hc * g.n_embd * sizeof(float);
+        const uint64_t draft_logits = o.mtp.empty() ? 0 : (uint64_t) o.batch * o.max_window() * n_vocab * sizeof(float);
+        serve_print("INFO kv=%s spec=%d expert_slots=%lld expert_cache_mib=%lld engine=%s fork=lamina batch_prompt_yield=0\n",
+                    o.kv.c_str(), o.spec, (long long) xcache.slots(), (long long) (xcache.bytes() >> 20), LAMINA_VERSION);
+        serve_print("INFO session_arena_bytes=%llu vision_position_bytes=%llu penalty_row_bytes=%llu "
+                    "mtp_accounted_bytes=%llu mtp_logits_bytes=%llu mtp_row_staging_bytes=%llu rope_shared=1 mtp_weights_duplicated=%d\n",
+                    (unsigned long long) session_arenas, (unsigned long long) vision_bytes,
+                    (unsigned long long) history_bytes, (unsigned long long) mtp_accounted,
+                    (unsigned long long) draft_logits, (unsigned long long) draft_staging, o.mtp.empty() ? 0 : 1);
+        return serving.run();
+    }
+
     // ================================ plan v0.3 P8: THE PERSISTENT ENGINE (--serve) ================================
     //
     // The weights, the expert arena and the VRAM tier load once; then requests arrive on stdin, one per line,
@@ -3222,8 +3450,8 @@ int lamina::program::run(int argc, char** argv) {
     // empty sequence (`session_zero`): the prompt goes through the batched prompt path and its last token through
     // the first verify window - the path all three model files share.  Decoding is greedy.
     if (o.serve) {
-        if (o.spec < 2 || o.mtp.empty() || o.prefill_chunk <= 0 || thits.d_res == nullptr || host_res.empty()) {
-            std::fprintf(stderr, "lamina serve: needs --spec T, --mtp DIR, --prefill CHUNK, --expert-profile P and "
+        if (o.spec < 1 || (o.spec > 1 && o.mtp.empty()) || o.prefill_chunk <= 0 || thits.d_res == nullptr || host_res.empty()) {
+            std::fprintf(stderr, "lamina serve: needs --spec T (1: target only; >1: --mtp DIR), --prefill CHUNK, --expert-profile P and "
                                  "--expert-cache\n");
             return 2;
         }
@@ -3529,13 +3757,13 @@ int lamina::program::run(int argc, char** argv) {
         vh.blob = thits.blob;
         ver.set_split_head(split_head.get());
         if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.max_window(), err) ||
-            !mtp.bind(wt, &native_head, ver.final_R_all(), err)) {
+            (!o.mtp.empty() && !mtp.bind(wt, &native_head, ver.final_R_all(), err))) {
             std::fprintf(stderr, "lamina serve: %s\n", err.c_str());
             return 1;
         }
         mem_mark("the verifier and the drafter's binding");
         hook_verifier(ver);
-        prefill.draft = &mtp;
+        prefill.draft = o.mtp.empty() ? nullptr : &mtp;
         drive.d.plan = ver.plan_sink();
         drive.d.host_res = ver.residency();   // the snapshot the windows decide their GPU hits by
         drive.d.pcie_num = std::max(0, std::min(256, (int) (o.pcie_frac * 256.0 + 0.5)));
@@ -3575,7 +3803,7 @@ int lamina::program::run(int argc, char** argv) {
         // ---- the prompt cache (lamina/core/prompt_cache.hpp)
         std::vector<lamina::core::QsaState*> kv_states;
         for (int64_t i = 0; i < g.n_qsa_layers(); ++i) kv_states.push_back(&ss.qsa_states[i]);
-        kv_states.push_back(&mtp.kv_state());
+        if (!o.mtp.empty()) kv_states.push_back(&mtp.kv_state());
         lamina::core::PromptCache pcache(g, ss, kv_states, main_cs, o.prompt_cache,
                                          (uint64_t) o.conversation_cache_mib << 20, (size_t) o.conversation_cache_slots,
                                          o.conversation_cache_min_tokens);
@@ -4292,7 +4520,7 @@ int lamina::program::run(int argc, char** argv) {
                     }
                     if (!ver.commit(T, err, false)) return false;   // beside the draft
                     for (int i = 0; i < T; ++i) outv[(size_t) i] = (int32_t) ids[(size_t) (j + i + 1)];
-                    if (!mtp.draft(T, outv.data(), j, T - 1, drafts.data(), err, dprob.data(), (float) o.spec_min_p) ||
+                    if ((!o.mtp.empty() && !mtp.draft(T, outv.data(), j, T - 1, drafts.data(), err, dprob.data(), (float) o.spec_min_p)) ||
                         !ver.wait_commit(err))
                         return false;
                     if (track) pcache.set(j, ids.data() + j, T);
@@ -4472,7 +4700,7 @@ int lamina::program::run(int argc, char** argv) {
                 mtp.set_max_drafts(lk > 0 ? 1 : S - 1);
                 if (fw)   // the draft layer catches up on the prompt tokens: each position's next token is the prompt's
                     for (int i = 0; i < T - 1; ++i) outv[(size_t) i] = (int32_t) ids[(size_t) (merge_from + i + 1)];
-                const bool drafted = (eos || produced_n >= max_new ||
+                const bool drafted = (o.mtp.empty() || eos || produced_n >= max_new ||
                                       mtp.draft(T, outv.data(), p, a, drafts.data(), err, dprob.data(),
                                                 (float) req_spec_min_p, nullptr, &kept)) &&
                                      ver.wait_commit(err);
@@ -4608,7 +4836,7 @@ int lamina::program::run(int argc, char** argv) {
                 std::fprintf(stderr, "lamina: %s\n", err.c_str());
                 return 1;
             }
-            prefill.draft = &mtp;   // cell i pairs R_i with the token at i + 1 (every such token is in the prompt)
+            prefill.draft = o.mtp.empty() ? nullptr : &mtp;   // cell i pairs R_i with the token at i + 1 (every such token is in the prompt)
         }
         prefill.profile = o.prefill_profile;
         const bool split_on = !pbuf.split_regions.empty();
