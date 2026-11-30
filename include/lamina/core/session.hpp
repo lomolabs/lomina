@@ -46,7 +46,17 @@ struct SessionState {
     float* ple_hist = nullptr;
     /// The PLE run: its history and token window are sequence state.  One whose `ready()` is false is skipped.
     PleRun ple;
+    /// LAMINA_KV_ZERO_BOUNDED (docs/KV_TIERS.md): the K/V rows of every QSA state of this session are zero for every
+    /// cell from here on.  0 after session_zero and session_zero_bounded; every K/V writer raises it to the end of the
+    /// cells it writes before it queues the write (session_kv_note: Prefill::run per chunk, Verifier::run per row,
+    /// drafts included); INT64_MAX (the default): unknown, so the next bounded zeroing is a whole one.
+    int64_t kv_dirty = INT64_MAX;
 };
+
+/// A K/V writer's note (SessionState::kv_dirty): the cells below `end` of the session's QSA states may hold data.
+inline void session_kv_note(SessionState& s, int64_t end) {
+    if (end > s.kv_dirty) s.kv_dirty = end;
+}
 
 /// The floats of one GDN layer's state, its recurrence and conv history (`gdn_state` holds one per GDN layer).
 uint64_t gdn_state_floats(const ModelGeometry& g);
@@ -61,6 +71,11 @@ void session_free(SessionState& s, const ModelGeometry& g);
 /// Zeroes every layer's state - the residual to `R_init`, everything else to zero, so a fresh sequence starts
 /// from the reference's own `zeros()`.
 void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, void* stream);
+/// LAMINA_KV_ZERO_BOUNDED: session_zero with each tiered QSA state's host-tier K/V zeroed only below `kv_dirty`
+/// (qsa_state_zero_cells; its VRAM tier, the indexer and every other part of the state whole, as session_zero).  The
+/// same bytes as session_zero as long as every K/V write since the last zeroing was noted (session_kv_note).  The
+/// batched serve path's slot reset only: its writers are the prompt path and the verify windows.
+void session_zero_bounded(SessionState& s, const ModelGeometry& g, const float* R_init, void* stream);
 
 // ================================ prompt-cache checkpoints ================================
 //

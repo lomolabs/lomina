@@ -642,6 +642,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
         if (trace) { std::fprintf(stderr, "lamina trace: prompt chunk %lld of %lld\n", (long long) c0, (long long) n); std::fflush(stderr); }
         const int64_t T = std::min(m.T, n - c0), p0 = pos0 + c0;
         ++stats_.chunks;
+        core::session_kv_note(ss, p0 + T);   // the chunk's K/V cells, in place or through the stage (kv_dirty)
         // ---- a sub-chunk's residual before the first layer here reads it: the embeddings broadcast to the four
         // streams (once the last chunk's rows there have gone out to the second stage), or the first stage's rows
         auto residual_in = [&](int64_t t0, int64_t P) -> bool {

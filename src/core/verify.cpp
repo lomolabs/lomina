@@ -1378,6 +1378,8 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     for (int t = 0; t < T; ++t) {
         h_tok_[t] = tokens[t];
         const int64_t p = batch_mode_ ? batch_pos_[t] : pos0 + t;
+        // the row's K/V cell (a draft's too, kept or not), in its session (LAMINA_KV_ZERO_BOUNDED's kv_dirty)
+        session_kv_note(batch_mode_ ? *slots_[(size_t) batch_rows_[t]] : ss, p + 1);
         qsa_step_fill(h_step_ + t * kStepCount, p, s);
         for (int64_t h = 0; h < g.n_head; ++h) h_pos_[t * g.n_head + h] = (int32_t) p;
     }

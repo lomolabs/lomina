@@ -526,6 +526,27 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
     cudaMemsetAsync(st.idx_tail, 0, (size_t) (s.idx_block - 1) * s.idx_dim * 4, cs);
     cudaMemsetAsync(st.idx_dead, 0, (size_t) s.idx_dim * 4, cs);
 }
+void qsa_state_zero_cells(const QsaState& st, const ModelGeometry& g, int64_t cells, void* stream) {
+    const QsaShapes s = qsa_shapes(g);
+    const uint64_t G = vmm_granularity();
+    if (!st.kv_tiered || st.kv_elastic >= 0 || G == 0 || cells >= st.n_pages * s.page_size) {
+        qsa_state_zero(st, g, stream);
+        return;
+    }
+    cudaStream_t cs = (cudaStream_t) stream;
+    // the chunks tier_alloc put in VRAM hold pages [0, near_pages), rounded up to whole chunks
+    const int64_t near_pages = std::min<int64_t>(st.n_pages, (g_kv_tier_near + s.page_size - 1) / s.page_size);
+    const int64_t pages = std::min<int64_t>(st.n_pages, (std::max<int64_t>(cells, 0) + s.page_size - 1) / s.page_size);
+    for (const KvArray& a : qsa_kv_arrays(st, g)) {
+        const uint64_t page_b = (uint64_t) s.n_head_kv * (uint64_t) s.page_size * a.row_bytes;
+        const uint64_t all = (uint64_t) st.n_pages * page_b;
+        const uint64_t vram = std::min(all, ((uint64_t) near_pages * page_b + G - 1) / G * G);
+        cudaMemsetAsync(a.data, 0, (size_t) std::max(vram, (uint64_t) pages * page_b), cs);
+    }
+    cudaMemsetAsync(st.idx_pooled, 0, (size_t) ((st.max_cells / s.idx_block) + 2) * s.idx_dim * 4, cs);
+    cudaMemsetAsync(st.idx_tail, 0, (size_t) (s.idx_block - 1) * s.idx_dim * 4, cs);
+    cudaMemsetAsync(st.idx_dead, 0, (size_t) s.idx_dim * 4, cs);
+}
 
 uint64_t qsa_kv_cell_bytes(const ModelGeometry& g, KvFormat kv) {
     uint64_t n = 0;

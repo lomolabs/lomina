@@ -2025,6 +2025,25 @@ int lamina::program::run(int argc, char** argv) {
                      (double) lamina::core::qsa_kv_cell_bytes(g, lamina::core::qsa_kv_format()) *
                          (double) ((o.max_context + 3) / 4 * 4) / 1048576.0);
     }
+    // ---- bounded K/V zeroing (LAMINA_KV_ZERO_BOUNDED=1; docs/KV_TIERS.md): a batch slot's reset
+    // zeroes each tiered QSA state's host-tier K/V only below the cells written since the last reset (the session's
+    // kv_dirty, raised by the prompt path and the verify windows before they write); the VRAM tier, the indexer and the
+    // rest of the session whole, as before.  The same bytes.  Only with the tiers; the --batch slot reset only.
+    bool kv_zero_bounded = false;
+    if (const char* zb = std::getenv("LAMINA_KV_ZERO_BOUNDED"); zb != nullptr && zb[0] != '\0' && std::string(zb) != "0") {
+        if (std::string(zb) != "1") {
+            std::fprintf(stderr, "lamina: LAMINA_KV_ZERO_BOUNDED=%s refused: 1 or unset\n", zb);
+            return 2;
+        }
+        if (lamina::core::qsa_kv_tier_near() <= 0) {
+            std::fprintf(stderr, "lamina: LAMINA_KV_ZERO_BOUNDED refused: it bounds the host tier of "
+                                 "LAMINA_KV_NEAR_CELLS, which is off\n");
+            return 2;
+        }
+        kv_zero_bounded = o.batch > 0;
+        std::fprintf(stderr, "lamina: bounded K/V zeroing %s: a slot reset zeroes the host tier only below the cells "
+                     "written since the last one\n", kv_zero_bounded ? "on" : "ignored (only the --batch slot reset uses it)");
+    }
 
     void* sbuf = nullptr;
     if (cudaMalloc(&sbuf, lamina::core::session_bytes(g, o.max_context)) != cudaSuccess) {
@@ -3961,8 +3980,16 @@ int lamina::program::run(int argc, char** argv) {
                     e = "slot vision position upload failed"; return false;
                 }
             }
-            lamina::core::session_zero(session, g, nullptr, main_cs);
+            // LAMINA_KV_ZERO_BOUNDED: the host tier below the cells written since the last reset, the rest whole
+            const int64_t dirty = session.kv_dirty;
+            const auto z0 = std::chrono::steady_clock::now();
+            if (kv_zero_bounded) lamina::core::session_zero_bounded(session, g, nullptr, main_cs);
+            else lamina::core::session_zero(session, g, nullptr, main_cs);
             if (cudaStreamSynchronize(main_stream) != cudaSuccess) { e = "slot reset failed"; return false; }
+            if (kv_zero_bounded)
+                std::fprintf(stderr, "lamina batch: slot %d reset, its host-tier K/V zeroed below cell %lld (%.1f ms)\n", b,
+                             dirty == INT64_MAX ? (long long) o.max_context : (long long) dirty,
+                             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - z0).count());
             if (!o.mtp.empty()) { batch_mtp[(size_t) b]->set_prompt_len((int64_t) r.prompt.size()); batch_mtp[(size_t) b]->set_sampling(r.sampling); }
             if (turn.depth > 0) {   // the read from 0 writes the drafter's cells from its first on
                 turn.draft_from[(size_t) b] = draft_first(b);

@@ -64,6 +64,7 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
 
     s.max_cells = max_cells;
     s.k = k;
+    s.kv_dirty = INT64_MAX;   // nothing zeroed yet: the next bounded zeroing is a whole one (LAMINA_KV_ZERO_BOUNDED)
 
     s.gdn_state = (float*) take((uint64_t) g.n_gdn_layers() * gdn_state_floats(g) * 4);
 
@@ -96,7 +97,9 @@ void session_free(SessionState& s, const ModelGeometry& g) {
     s.qsa_states = nullptr;
 }
 
-void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, void* stream) {
+namespace {
+// session_zero's parts in its order; the QSA states' K/V for the cells [0, kv_cells) (INT64_MAX: qsa_state_zero itself)
+void zero_parts(SessionState& s, const ModelGeometry& g, const float* R_init, void* stream, int64_t kv_cells) {
     cudaStream_t cs = (cudaStream_t) stream;
     // the residual: `hc` copies of the one vector a caller hands in.  A real sequence's first token is the
     // embedding broadcast to every stream, which is the reference's own initial condition.
@@ -110,7 +113,10 @@ void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, 
     // every GDN layer's recurrence and conv history
     cudaMemsetAsync(s.gdn_state, 0, (size_t) g.n_gdn_layers() * gdn_state_floats(g) * 4, cs);
     // and every QSA layer's cache and indexer
-    for (int64_t i = 0; i < g.n_qsa_layers(); ++i) qsa_state_zero(s.qsa_states[i], g, stream);
+    for (int64_t i = 0; i < g.n_qsa_layers(); ++i) {
+        if (kv_cells == INT64_MAX) qsa_state_zero(s.qsa_states[i], g, stream);
+        else qsa_state_zero_cells(s.qsa_states[i], g, kv_cells, stream);
+    }
     // **AND THE PLE'S CONV HISTORY AND TOKEN WINDOW.**  A sequence that started with a warm history would
     // convolve over rows belonging to a different sequence - the conv reads NG_HIST previous NORMALIZED rows,
     // so a stale one is a real contribution and not a zero.  The token window resets to `NG_HIST`-many nulls
@@ -120,6 +126,15 @@ void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, 
     s.ple_prev[0] = -1;
     s.ple_prev[1] = -1;
     s.ple_token = -1;
+    s.kv_dirty = 0;   // every K/V row is zero now (LAMINA_KV_ZERO_BOUNDED's mark)
+}
+}  // namespace
+
+void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, void* stream) {
+    zero_parts(s, g, R_init, stream, INT64_MAX);
+}
+void session_zero_bounded(SessionState& s, const ModelGeometry& g, const float* R_init, void* stream) {
+    zero_parts(s, g, R_init, stream, s.kv_dirty);   // (INT64_MAX, unknown: qsa_state_zero itself)
 }
 
 namespace {

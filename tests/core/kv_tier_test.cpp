@@ -11,6 +11,7 @@
 #include "lamina/core/geometry.hpp"
 #include "lamina/core/layer.hpp"
 #include "lamina/core/layout.hpp"
+#include "lamina/core/session.hpp"
 #include "lamina/core/vmm.hpp"
 #include "lamina/kernels/qsa.hpp"
 #include "lamina/kernels/qsa_decode_attn.hpp"
@@ -217,6 +218,108 @@ int main() {
         need(cudaMemcpy(back.data(), a.data, back.size(), cudaMemcpyDeviceToHost) == cudaSuccess &&
                  std::all_of(back.begin(), back.end(), [](uint8_t b) { return b == 0; }),
              "qsa_state_zero zeroes the whole tiered array");
+    }
+
+    // ---- bounded zeroing (LAMINA_KV_ZERO_BOUNDED): qsa_state_zero_cells, then session_zero_bounded and kv_dirty
+    // rows of cells [c0, c1) of every array of `st` (both KV heads) set to random bytes, the other rows left as they are
+    const auto scribble = [&](const QsaState& st, int64_t c0, int64_t c1, bool codes_only) {
+        for (const KvArray& a : qsa_kv_arrays(st, g)) {
+            if (codes_only && a.row_bytes < 64) continue;   // (the code arrays: 256 B rows; the scales: 8 B)
+            const size_t rb = (size_t) a.row_bytes, n = (size_t) st.n_pages * s.n_head_kv * s.page_size * rb;
+            std::vector<uint8_t> h(n);
+            need(cudaMemcpy(h.data(), a.data, n, cudaMemcpyDeviceToHost) == cudaSuccess, "read an array back");
+            for (int64_t c = c0; c < c1; ++c)
+                for (int64_t hh = 0; hh < s.n_head_kv; ++hh) {
+                    uint8_t* r = h.data() + (size_t) (((c / s.page_size) * s.n_head_kv + hh) * s.page_size + c % s.page_size) * rb;
+                    for (size_t b = 0; b < rb; ++b) r[b] = (uint8_t) (1 + rng() % 255);   // never 0
+                }
+            need(cudaMemcpy(a.data, h.data(), n, cudaMemcpyHostToDevice) == cudaSuccess, "write an array");
+        }
+    };
+    // whether every byte of the array is zero; `nonzero_from`: or else whether the rows of cells [from, to) are the
+    // only ones that are not (each of their bytes non-zero)
+    const auto zero_but = [&](const QsaState& st, const KvArray& a, int64_t from, int64_t to) {
+        const size_t rb = (size_t) a.row_bytes, n = (size_t) st.n_pages * s.n_head_kv * s.page_size * rb;
+        std::vector<uint8_t> h(n, 0xEE);
+        if (cudaMemcpy(h.data(), a.data, n, cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+        for (size_t row = 0; row < n / rb; ++row) {
+            const int64_t c = (int64_t) ((row / (size_t) (s.n_head_kv * s.page_size)) * s.page_size + row % s.page_size);
+            const bool kept = c >= from && c < to;
+            for (size_t b = 0; b < rb; ++b)
+                if ((h[row * rb + b] != 0) != kept) return false;
+        }
+        return true;
+    };
+    {
+        // the tiered state: cells [0, 140003) written (past the scale arrays' VRAM chunk at 131,072, mid-page), zeroed
+        // with that bound: every byte of every array zero
+        const int64_t c = 140003;
+        scribble(T, 0, c, false);
+        qsa_state_zero_cells(T, g, c, nullptr);
+        need(cudaDeviceSynchronize() == cudaSuccess, "bounded zeroing");
+        for (const KvArray& a : at) need(zero_but(T, a, 0, 0), "qsa_state_zero_cells below the written cells: all zero");
+        // the bound is a bound: host-tier rows past it stay (the VRAM chunks are zeroed whole, the cells below it too)
+        scribble(T, 0, 100, false);
+        scribble(T, 200000, 200010, true);
+        scribble(T, 2000, 2010, false);   // VRAM tier, past the bound: zeroed (the VRAM chunks whole)
+        qsa_state_zero_cells(T, g, 100, nullptr);
+        need(cudaDeviceSynchronize() == cudaSuccess, "bounded zeroing (sensitivity)");
+        for (const KvArray& a : at)
+            need(zero_but(T, a, a.row_bytes < 64 ? 0 : 200000, a.row_bytes < 64 ? 0 : 200010),
+                 "qsa_state_zero_cells: the VRAM tier whole, the host tier only below the bound");
+        qsa_state_zero(T, g, nullptr);
+        // a state that is not tiered, and a bound at or past the end: qsa_state_zero itself
+        scribble(R, 0, 10, false);
+        scribble(R, 250000, 250010, false);
+        qsa_state_zero_cells(R, g, 10, nullptr);
+        scribble(T, 250000, 250010, false);
+        qsa_state_zero_cells(T, g, max_cells, nullptr);
+        need(cudaDeviceSynchronize() == cudaSuccess, "whole zeroing through qsa_state_zero_cells");
+        for (const KvArray& a : ar) need(zero_but(R, a, 0, 0), "an untiered state: qsa_state_zero_cells zeroes it whole");
+        for (const KvArray& a : at) need(zero_but(T, a, 0, 0), "a bound at the end: the whole tiered array");
+    }
+    {
+        // a session of 16,384 cells (near 4,096: every QSA state tiered): the mark through session_zero, the writers'
+        // note and session_zero_bounded
+        qsa_set_kv_format(kv);
+        const int64_t sc = 16384;
+        const uint64_t sb = session_bytes(g, sc);
+        uint8_t* sa = dev<uint8_t>(sb);
+        SessionState S;
+        need(sa != nullptr && session_init(g, sc, 10, sa, S) != 0, "a tiered session");
+        if (!failures) {
+            need(S.kv_dirty == INT64_MAX && S.qsa_states[0].kv_tiered, "a new session's mark is unknown; its states tiered");
+            const auto all_zero = [&](int64_t from, int64_t to, int64_t only_state) {
+                bool ok = cudaDeviceSynchronize() == cudaSuccess;
+                for (int64_t i = 0; i < g.n_qsa_layers(); ++i)
+                    for (const KvArray& a : qsa_kv_arrays(S.qsa_states[i], g)) {
+                        const bool keep = i == only_state && a.row_bytes >= 64;
+                        ok = ok && zero_but(S.qsa_states[i], a, keep ? from : 0, keep ? to : 0);
+                    }
+                return ok;
+            };
+            for (int64_t i = 0; i < g.n_qsa_layers(); ++i) scribble(S.qsa_states[i], 9000, 9100, false);
+            session_zero_bounded(S, g, nullptr, nullptr);   // unknown mark: a whole zeroing
+            need(all_zero(0, 0, -1) && S.kv_dirty == 0, "session_zero_bounded with an unknown mark zeroes everything");
+            // the writers' note: cells [0, 9001) of every state written and noted
+            for (int64_t i = 0; i < g.n_qsa_layers(); ++i) scribble(S.qsa_states[i], 0, 9001, false);
+            session_kv_note(S, 9001);
+            session_kv_note(S, 5000);   // (a lower note keeps the higher mark)
+            need(S.kv_dirty == 9001, "the note raises the mark and never lowers it");
+            session_zero_bounded(S, g, nullptr, nullptr);
+            need(all_zero(0, 0, -1) && S.kv_dirty == 0, "session_zero_bounded after noted writes: every K/V byte zero");
+            // a write the note does not cover stays in the host tier (so the test sees the bound), a full zero clears it
+            scribble(S.qsa_states[3], 0, 50, false);
+            scribble(S.qsa_states[3], 12000, 12050, true);
+            session_kv_note(S, 50);
+            session_zero_bounded(S, g, nullptr, nullptr);
+            need(all_zero(12000, 12050, 3), "session_zero_bounded zeroes the host tier only below the mark");
+            session_zero(S, g, nullptr, nullptr);
+            need(all_zero(0, 0, -1) && S.kv_dirty == 0, "session_zero zeroes everything and sets the mark to 0");
+            std::printf("kv_tier_test: bounded zeroing: state bytewise at 262,144 cells, session mark at 16,384 cells\n");
+        }
+        session_free(S, g);
+        cudaFree(sa);
     }
 
     cudaFree(d_step); cudaFree(d_ids); cudaFree(d_q); cudaFree(d_gate); cudaFree(d_scratch); cudaFree(out_r);

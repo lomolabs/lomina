@@ -227,7 +227,7 @@ if(LAMINA_ENABLE_CUDA)
     add_executable(kv_tier_test tests/core/kv_tier_test.cpp)
     target_link_libraries(kv_tier_test PRIVATE lamina_engine lamina_warnings)
     add_test(NAME kv_tier_test COMMAND kv_tier_test)
-    set_tests_properties(kv_tier_test PROPERTIES LABELS gpu SKIP_RETURN_CODE 77 TIMEOUT 120)
+    set_tests_properties(kv_tier_test PROPERTIES LABELS gpu SKIP_RETURN_CODE 77 TIMEOUT 300)
   endif()
 
   # `lamina generate` (P2.S6).  The FIRST user-facing program: everything under it is a component, and this is

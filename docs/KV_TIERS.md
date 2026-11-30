@@ -75,3 +75,49 @@ Test: `kv_far_stage_test` (tests/core, GPU, exit 77 = skipped): INT8 at 262,144 
 
 - Load per layer and chunk: `(p0 - N) x 1,056 B` host to device; store: the chunk's far cells, device to host; both bulk copies. 87,473 tokens: ~ 2 GB in all; 205,497: ~ 7.5 GB; ~ 0.2 s and ~ 0.6 s at 12.5 GB/s, against 141 s and 396 s of scattered reads at near 4K.
 - Loan: +264 MiB (~ 63 expert slots lent during a staged chunk, refilled after it). The start-up planner halves the prompt chunk if the cache cannot lend `bytes_needed` (generate.cpp, setup_prompt_path): check that INFO still says `prefill_chunk=65536` and that `expert_cache_slots_main` equals the arm without the stage.
+
+## Bounded zeroing (`LAMINA_KV_ZERO_BOUNDED=1`)
+
+Status: default off; on in the q6-quad profile. Off = byte-identical (`session_zero` issues the same memsets; the only addition is a host integer).
+
+### Why
+
+A batch slot's reset (`ops.prepare` -> `session_zero`, then a main-stream synchronize) memsets every QSA state's whole K/V, the host tier too: at near 4,096 and 262,144 cells, 3.0 GiB a slot. A probe measured the host-tier memset at 3.75 GB/s, so ~0.86 s a fresh admission, every other slot's decode held meanwhile. In one run, cold short prompts on q6-quad near 4K + stage reached their first token 0.5-0.8 s later than on dual (cold prompts of 500 tokens 6.5 s against 5.7 s, 2,000 tokens 7.0 against 6.5, 8,000 tokens 8.4 against 7.9).
+
+### What it does
+
+- `SessionState::kv_dirty`: every QSA state's K/V rows of the cells from `kv_dirty` on are zero. 0 after `session_zero` / `session_zero_bounded`; `INT64_MAX` (unknown, the default of a new session) makes the next bounded zeroing a whole one.
+- Every K/V writer raises it to the end of the cells it writes, on the host, before it queues the write (`session_kv_note`):
+  - `Prefill::run`, at each chunk: `p0 + T` (the in-place append and the far stage's store both write cells of `[p0, p0 + T)` only);
+  - `Verifier::run`, for each row of a window: `pos + 1` in the row's session (the batched rows of `run_slot_rows` and the solo window alike; a draft row's cell counts whether it is kept or not). The verify path's only K/V write is `qsa_kv_append_steps` at those rows' step records (graph capture records, it does not run).
+- No other path writes a batch session's K/V:
+  - turn-checkpoint save and load copy the GDN state, the indexer's tail, spare key, one pooled row and block position (`session.cpp` `ckpt_parts`), no K/V;
+  - slot resume writes nothing;
+  - the window commit writes GDN and indexer state;
+  - the MTP drafter writes its own state;
+  - `--batch` refuses `--prompt-split` (generate.cpp, the option checks);
+  - the batch branch returns from `serving.run()` before the solo path builds its prompt cache (`prompt_cache.cpp`, the only other K/V copy into a session).
+- Sessions are never copied by value: the batch sessions are `ss` and one `BatchSession` each behind a `unique_ptr`, always used through pointers and references, so no copy can carry an older mark back. `session_init` sets the mark to unknown.
+- `ops.prepare` with the switch calls `session_zero_bounded`: everything as `session_zero` except each tiered QSA state's K/V (`qsa_state_zero_cells`): each array's VRAM chunks are zeroed whole (the near tier keeps its full memset, and the scale arrays' first 131,072 cells), the host chunks only as far as the whole pages holding cells `[0, kv_dirty)`. The indexer's pooled keys, tail and spare key: whole, as before. An untiered or elastic state, or an unknown mark: `qsa_state_zero` itself.
+- One line a reset, with the switch only: `lamina batch: slot B reset, its host-tier K/V zeroed below cell N (M ms)` (M: the zeroing and the main-stream synchronize). Expected M ~ 1 ms + 12 x max(0, N - N_near) x 1,024 B (+ 32 B a cell past 131,072) at the host memset rate (3.75 GB/s measured), against ~ 860 ms for the whole host tier at near 4,096.
+- Refused (exit 2) without `LAMINA_KV_NEAR_CELLS` or with a value other than 1; ignored (one line) without `--batch`.
+
+### Exactness argument
+
+1. Invariant: at every reset, the K/V rows of the cells from `kv_dirty` on are zero. It holds after the session's first zeroing (start-up, `session_zero`, mark 0). A write to a cell c is noted (mark >= c + 1) before it is queued, so it never lands at or above the mark; the mark only grows until the next zeroing.
+2. So `session_zero_bounded` writes zeros to every row that may be non-zero (whole pages up to the mark, plus the VRAM chunks), and the rows it skips are zero already: afterwards every K/V byte is zero, the state `session_zero` leaves, and the mark is 0 again.
+3. Independently, a cell at or above the mark is never read before it is written in the new request: the selection names only ids <= the query's position (`qsa_select.cu` `block_topk_kernel`), and a request writes cells in order from its start (or from a restored checkpoint, whose cells lie below the mark).
+4. Ordering: a reset runs only from `FlashBatchServe::request()` (`ops.prepare`), before that request's own chunks, on the main stream, as the full memset does today. Every earlier write of that slot came from a `Prefill::run` or a verify run that synchronized before returning. The yield's windows inside another slot's chunk (`read_chunk` -> `step`) only decode the active slots, through `run_slot_rows` (noted), and never reset a slot.
+
+Test: `kv_tier_test` (GPU) adds the following.
+
+- **One tiered INT8 state at 262,144 cells:**
+  - With cells `[0, 140003)` written, `qsa_state_zero_cells` at that bound leaves every array bytewise zero.
+  - With a bound of 100: the VRAM chunks are zeroed whole, cells below the bound are zeroed, and host-tier rows written past the bound stay non-zero (so the test can tell a bounded zeroing from a whole one).
+  - An untiered state, or a bound at the end, falls back to the whole zeroing.
+- **A tiered session at 16,384 cells:**
+  - A new session's mark is unknown, and `session_zero_bounded` then zeroes everything.
+  - The note raises the mark and never lowers it.
+  - After noted writes, `session_zero_bounded` leaves every K/V byte zero and the mark at 0.
+  - A write the note does not cover stays in the host tier.
+  - `session_zero` zeroes everything and resets the mark.
