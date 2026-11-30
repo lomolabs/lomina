@@ -3955,8 +3955,9 @@ int lamina::program::run(int argc, char** argv) {
             prefill.embd_rows = requests[(size_t) b]->image_file.empty() ? nullptr : image_rows[(size_t) b].data();
             if (!drive.join_adapt()) { e = "batch adaptive refill failed"; return false; }
             tier.apply_pending(true); for (TierSlot& t : tiers) t.adapt.apply_pending(true);
-            // LAMINA_KV_FAR_STAGE: a chunk within the near tier never uses the K/V stage, so its loan leaves it out
-            prefill.set_kv_stage(from + n > lamina::core::qsa_kv_tier_near());
+            // LAMINA_KV_FAR_STAGE: a chunk the stage does not pay for (within the near tier, or a few tokens on a long
+            // history) runs in place, so its loan leaves the stage out
+            prefill.set_kv_stage(lamina::prefill::kv_stage_pays(from, n));
             if (!pbuf.take(n, e)) return false;
             if (kvg.on && pbuf.lend && pbuf.loan.first >= 0 && pbuf.loan.first < kvg.top && kvg.lo < kvg.top) {
                 e = "the prompt path's loan reached the slots the elastic K/V took (a bug: unset LAMINA_BATCH_KV_GROW)";

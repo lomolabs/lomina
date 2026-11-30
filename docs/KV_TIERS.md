@@ -54,11 +54,12 @@ The prompt path's attention (`qsa_prefill_attn`, a block per query and KV head) 
 
 - Switch: `LAMINA_KV_FAR_STAGE=1`, only with `LAMINA_KV_NEAR_CELLS`. Refused (exit 2) without the tiers, with `--prompt-split`, or with a value other than 1.
 - The prompt path's buffers get one more chunk-long buffer, the stage: a VRAM copy of one QSA layer's K/V arrays in the state's layout (`qsa_kv_array_bytes`: 264 MiB at 262,144 INT8 cells). It is part of the prompt loan (the expert cache's last slots while a chunk runs), so it costs no decode VRAM. The batched path leaves it out of a chunk's loan when the chunk ends inside the near tier (`Prefill::set_kv_stage`); `bytes_needed` always counts it.
-- A chunk `[p0, p0 + T)` with `p0 + T > N`, for each tiered QSA layer, in stream order on the prompt stream:
+- A chunk `[p0, p0 + T)` that the stage pays for (below), for each tiered QSA layer, in stream order on the prompt stream:
   1. load: cells `[0, p0)` of the layer, state to stage (`qsa_kv_stage_copy`: whole pages in one copy per array; the near part is VRAM to VRAM);
   2. each sub-chunk: the append writes into the stage view (`qsa_kv_stage_view`: the state with its K/V arrays at the stage's, the same page table), and `qsa_prefill_attn` reads the stage view;
   3. store, after the last sub-chunk: cells `[p0, p0 + T)`, stage to state, exactly those cells' rows (a partial page row by row per KV head).
-- The next layer's load overwrites the stage. Indexer, selection, decode and the drafter are unchanged. A chunk that ends inside the near tier runs in place as before.
+- The next layer's load overwrites the stage. Indexer, selection, decode and the drafter are unchanged.
+- Which chunks (`kv_stage_pays(p0, T)`, position-only, the same rule for the loan and the run): past the near tier, and `(p0 - N)+ < 1024 T`, i.e. the two bulk copies move fewer cells than the queries' in-place reads would even if only half of each selection were far. A chunk inside the near tier, and a turn checkpoint's few-token tail on a long history (4 or 19 tokens at 87K: one load would move 1.06 GB to save ~0.1 GB of reads), run in place as before. Both paths are exact, so the rule is a cost choice only.
 
 ### Exactness argument
 
@@ -73,4 +74,4 @@ Test: `kv_far_stage_test` (tests/core, GPU, exit 77 = skipped): INT8 at 262,144 
 ### Cost (to measure)
 
 - Load per layer and chunk: `(p0 - N) x 1,056 B` host to device; store: the chunk's far cells, device to host; both bulk copies. 87,473 tokens: ~ 2 GB in all; 205,497: ~ 7.5 GB; ~ 0.2 s and ~ 0.6 s at 12.5 GB/s, against 141 s and 396 s of scattered reads at near 4K.
-- Loan: +264 MiB (~ 63 expert slots lent during a chunk that reaches past N, refilled after it).
+- Loan: +264 MiB (~ 63 expert slots lent during a staged chunk, refilled after it). The start-up planner halves the prompt chunk if the cache cannot lend `bytes_needed` (generate.cpp, setup_prompt_path): check that INFO still says `prefill_chunk=65536` and that `expert_cache_slots_main` equals the arm without the stage.

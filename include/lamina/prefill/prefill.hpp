@@ -36,6 +36,11 @@ void set_hc_q8(bool on);
 /// and the chunk's cells copied back.  The same kernels over the same bytes.  Before any sizing.
 void set_kv_far_stage(bool on);
 bool kv_far_stage();
+/// LAMINA_KV_FAR_STAGE: whether the chunk [p0, p0 + T) runs on the stage: the switch is on, the chunk reaches past the
+/// near tier, and its two bulk copies per layer (cells [N, p0) in, its own cells out) move fewer cells than its queries'
+/// in-place reads would: (p0 - N)+ < 1024 T, i.e. as if only half of each query's 2,051 selected cells were far.  So a
+/// turn checkpoint's few-token tail chunk on a long history stays in place.  Position-only; both paths are exact.
+bool kv_stage_pays(int64_t p0, int64_t T);
 
 /// The sections `Prefill::profile` times, in the order a layer runs them.
 enum PrefillSection {

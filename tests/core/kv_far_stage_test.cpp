@@ -20,6 +20,7 @@
 #include "lamina/kernels/qsa.hpp"
 #include "lamina/kernels/qsa_decode_attn.hpp"
 #include "lamina/prefill/kernels.hpp"
+#include "lamina/prefill/prefill.hpp"
 
 #include <cuda_runtime.h>
 
@@ -317,6 +318,20 @@ int main() {
     for (const Case& c : cases) {
         run_case(c, node, rng);
         if (failures) break;
+    }
+    // ---- which chunks run on the stage (kv_stage_pays; position-only): past the near tier, and (p0 - N)+ < 1024 T
+    if (!failures) {
+        lamina::prefill::set_kv_far_stage(false);
+        need(!lamina::prefill::kv_stage_pays(0, 65536), "off: no chunk is staged");
+        lamina::prefill::set_kv_far_stage(true);   // (the tiers are on at near 4096 from the last case)
+        need(lamina::prefill::kv_stage_pays(0, 65536), "the first 64K chunk is staged");
+        need(lamina::prefill::kv_stage_pays(65536, 21932), "a long chunk on a long history is staged");
+        need(lamina::prefill::kv_stage_pays(196608, 8884), "the 205K prompt's last chunk is staged");
+        need(lamina::prefill::kv_stage_pays(4000, 200), "a chunk across the near edge is staged");
+        need(!lamina::prefill::kv_stage_pays(0, 4096), "a chunk within the near tier is not");
+        need(!lamina::prefill::kv_stage_pays(87468, 4), "a checkpoint's 4-token tail on 87K is not");
+        need(!lamina::prefill::kv_stage_pays(87468, 19), "a 19-token follow-up chunk on 87K is not");
+        lamina::prefill::set_kv_far_stage(false);
     }
     qsa_set_kv_tiers(0, node);
     if (failures) {

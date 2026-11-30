@@ -319,6 +319,11 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
 void set_hc_q8(bool on) { g_hc_q8 = on; }
 void set_kv_far_stage(bool on) { g_kv_far_stage = on; }
 bool kv_far_stage() { return g_kv_far_stage; }
+bool kv_stage_pays(int64_t p0, int64_t T) {
+    const int64_t near = core::qsa_kv_tier_near();
+    if (!g_kv_far_stage || near <= 0 || T <= 0 || p0 + T <= near) return false;
+    return std::max<int64_t>(p0 - near, 0) < 1024 * T;
+}
 void Prefill::set_kv_stage(bool on) { impl_->stage_on = on; }
 
 void Prefill::set_order(std::vector<int32_t> order) { impl_->order = std::move(order); }
@@ -857,8 +862,9 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                         // LAMINA_KV_FAR_STAGE: a tiered layer's chunk with cells past the near tier runs on the stage,
                         // a VRAM copy of the layer's K/V: at the layer's first sub-chunk its cells before the chunk are
                         // copied in, each sub-chunk appends and attends there, and after the last one the chunk's
-                        // cells go back (docs/KV_TIERS.md).  Off, or a chunk in the near tier: the state's own arrays.
-                        const bool staged = b.kv_stage[0] != nullptr && st.kv_tiered && p0 + T > core::qsa_kv_tier_near();
+                        // cells go back (docs/KV_TIERS.md).  Off, a chunk in the near tier, or a short chunk on a long
+                        // history (kv_stage_pays): the state's own arrays.
+                        const bool staged = b.kv_stage[0] != nullptr && st.kv_tiered && kv_stage_pays(p0, T);
                         const core::QsaState staged_view = staged ? core::qsa_kv_stage_view(st, b.kv_stage) : core::QsaState{};
                         const core::QsaState& kvs = staged ? staged_view : st;
                         mark(kPsQsaProj);
