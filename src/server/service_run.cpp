@@ -848,9 +848,18 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
             };
             auto on_token = [&](int32_t t) -> bool {
                 if (resume.pending()) {   // the pass run again, through the tokens it delivered before its fault
-                    if (resume.take(t)) return true;
-                    resume_differs = true;
-                    return false;
+                    if (!resume.take(t)) {
+                        resume_differs = true;
+                        return false;
+                    }
+                    if (mono_s() - last_out >= kKeepaliveS) {   // (nothing is delivered while it catches up)
+                        last_out = mono_s();
+                        if (!sink("ping", nullptr, nullptr)) {
+                            leaving = true;
+                            return false;
+                        }
+                    }
+                    return true;
                 }
                 const bool go = take_token(t);
                 if (!go) pass_ended = true;
@@ -928,11 +937,12 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
                 throw EngineNonFinite("the model's output became non-finite (NaN) after the reply had started, and the "
                                       "reply run again " + what + " - send the request again");
             }
-            if (nonfinite && !cancel.is_set() && !nonfinite_fatal && n > 0 && resume.enabled) {
-                // LAMINA_BATCH_NAN_RECOVER: the engine ended this request's slot alone (the other slots went on) after
-                // it delivered tokens.  The pass runs again from its prompt when it comes out the same (greedy or
-                // seeded) and its tokens so far were all its own (no stop, budget or marker ended it); those come back
-                // first, are checked one for one and are not delivered again.
+            if (nonfinite && !cancel.is_set() && !nonfinite_fatal && resume.enabled && (n > 0 || !nf.enabled)) {
+                // LAMINA_BATCH_NAN_RECOVER: the engine ended this request's slot alone (the other slots went on).
+                // After the first token (before it, #879's retry when nonfinite_retry is on, else this with nothing to
+                // check) the pass runs again from its prompt when it comes out the same (greedy or seeded) and its
+                // tokens so far were all its own (no stop, budget or marker ended it); those come back first, are
+                // checked one for one and are not delivered again.
                 const double temperature =
                     jget(sampling, "temperature").is_number() ? sampling["temperature"].get<double>() : 0.0;
                 const json& sd = jget(sampling, "seed");

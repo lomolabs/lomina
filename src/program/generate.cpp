@@ -3824,8 +3824,6 @@ int lamina::program::run(int argc, char** argv) {
             return v != nullptr && v[0] == '1' && v[1] == '\0';
         }();
         lamina::program::NanRecovery recov;
-        bool recov_nested = false;    // the window again without the isolated slots is next: no recovery for it
-        bool recov_isolate = false;   // nonfinite_recoverable's answer, given once
         if (nan_recover) {
             if (!ver.set_batch_recover(err)) {
                 std::fprintf(stderr, "lamina batch: %s\n", err.c_str());
@@ -4232,81 +4230,44 @@ int lamina::program::run(int argc, char** argv) {
             };
             print_scan();   // (LAMINA_BATCH_NANSCAN: the first non-finite window's evidence, before any replay)
             if (!nonfinite_slots.empty() && nan_recover) {
-                // LAMINA_BATCH_NAN_RECOVER: the window again, from the state it started from, up to kReplays times
-                const int64_t w = batch_round - 1;
-                auto slot_list = [&] {
-                    std::string t;
-                    for (size_t i = 0; i < nonfinite_slots.size(); ++i) t += (i ? "," : "") + std::to_string(nonfinite_slots[i]);
-                    return t;
-                };
-                if (recov_nested || !recov.allowed(w)) {
-                    ++recov.failed_closed;
-                    std::fprintf(stderr, "lamina batch recover: window %lld slots [%s] non-finite %s: failing closed (%s)\n",
-                                 (long long) w, slot_list().c_str(),
-                                 recov_nested ? "again in the window without the isolated slots"
-                                              : "within the spacing of the last recovery",
-                                 recov.counts().c_str());
-                    recov_nested = false;
-                } else {
-                    bool clean = false;
-                    for (int attempt = 1; attempt <= lamina::program::NanRecovery::kReplays && !clean; ++attempt) {
-                        if (!ver.restore_batch_state(e)) return false;
+                // LAMINA_BATCH_NAN_RECOVER: the window again, from the state it started from (NanRecovery's rule)
+                int window_slots = 0;
+                for (int t = 0; t < n; ++t) window_slots += t == 0 || rows[t] != rows[t - 1] ? 1 : 0;
+                std::string line;
+                const auto outcome = recov.after_nonfinite(batch_round - 1, window_slots, nonfinite_slots,
+                    [&] { return ver.restore_batch_state(e); },
+                    [&] {
                         drive.d.layers = drive.d.experts = 0; drive.d.failed = false;
                         drive_window(&drive, n);
-                        drive.adapt_next = drive.flush_next = false;   // (the first attempt's tail ranked already)
+                        drive.adapt_next = drive.flush_next = false;   // (the first run's tail ranked already)
                         nan_calls0 = drive.calls;
                         if (batch_nanscan) { drive.d.nan_kind = 0; drive.nan_call = -1; }
                         const bool rok = ver.run_slot_rows(rows, n, tokens, positions, &drive_pool_multi, &drive, out, e);
                         if (!drive.join_adapt()) { e = "batch adaptive refill failed"; return false; }
                         if (!rok || drive.d.failed) { if (drive.d.failed && drive.d.fail) e = drive.d.fail; return false; }
-                        ++recov.replays;
+                        return true;
+                    },
+                    [&] {
                         bad_rows = ver.nonfinite_rows(n);
-                        if (bad_rows.empty()) {
-                            clean = true;
-                            ++recov.replayed_ok;
-                            std::fprintf(stderr, "lamina batch recover: window %lld slots [%s] non-finite; replay %d finite: "
-                                                 "the window goes on (%s)\n", (long long) w, slot_list().c_str(), attempt,
-                                         recov.counts().c_str());
-                        } else {
-                            nonfinite_slots.clear();
-                            for (const int row : bad_rows)
-                                if (std::find(nonfinite_slots.begin(), nonfinite_slots.end(), rows[row]) == nonfinite_slots.end())
-                                    nonfinite_slots.push_back(rows[row]);
-                            print_scan();
-                        }
-                    }
-                    recov.recovered(w);
-                    int window_slots = 0;
-                    for (int t = 0; t < n; ++t) window_slots += t == 0 || rows[t] != rows[t - 1] ? 1 : 0;
-                    if (clean) {
-                        nonfinite_slots.clear();
-                    } else if (window_slots >= 2 && (int) nonfinite_slots.size() == window_slots) {
-                        // every slot of the window: a fault common to the window, not one slot's: fail closed
-                        ++recov.failed_closed;
-                        std::fprintf(stderr, "lamina batch recover: window %lld: every slot [%s] still non-finite after "
-                                             "%d replays: failing closed (%s)\n", (long long) w, slot_list().c_str(),
-                                     lamina::program::NanRecovery::kReplays, recov.counts().c_str());
-                    } else {
-                        // the other slots back as before the window; the scheduler ends the non-finite ones and runs the
-                        // window again without them (its next decode call)
-                        if (!ver.restore_batch_state(e)) return false;
-                        ++recov.isolations;
-                        recov_nested = recov_isolate = true;
-                        std::fprintf(stderr, "lamina batch recover: window %lld slots [%s] still non-finite after %d replays: "
-                                             "ending those slots alone (%s)\n", (long long) w, slot_list().c_str(),
-                                     lamina::program::NanRecovery::kReplays, recov.counts().c_str());
-                    }
+                        std::vector<int> slots;
+                        for (const int row : bad_rows)
+                            if (std::find(slots.begin(), slots.end(), rows[row]) == slots.end()) slots.push_back(rows[row]);
+                        print_scan();   // (each non-finite replay's evidence too)
+                        return slots;
+                    },
+                    line);
+                if (!line.empty()) std::fprintf(stderr, "%s\n", line.c_str());
+                if (outcome == lamina::program::NanRecovery::Outcome::error) {
+                    nonfinite_slots.clear();   // an ordinary error now, not a numerical one
+                    return false;
                 }
+                if (outcome == lamina::program::NanRecovery::Outcome::finite) nonfinite_slots.clear();
             }
             if (!nonfinite_slots.empty()) { e = "non-finite batch logits; refusing to continue poisoned state"; return false; }
-            recov_nested = false;   // (a finite window: the isolation, if one was pending, is over)
+            if (nan_recover) recov.finite_window();
             return true;
         };
-        if (nan_recover) ops.nonfinite_recoverable = [&] {
-            const bool r = recov_isolate;
-            recov_isolate = false;
-            return r;
-        };
+        if (nan_recover) ops.nonfinite_recoverable = [&] { return recov.take_isolation(); };
         ops.commit = [&](const int* keep, std::string& e) {
             if (!bstats) return ver.commit_slot_prefixes(keep, e);
             const Clock::time_point c0 = Clock::now();   // LAMINA_BATCH_STATS=1: the window's commit, timed

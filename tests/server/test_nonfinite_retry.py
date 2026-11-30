@@ -234,6 +234,18 @@ class PublicResume(OutputDirectory):
         self.assertEqual(status, 503, raw)
         self.assertIn(b"cannot be run again (it already ran again once)", raw)
 
+    def test_before_the_first_token_the_switch_runs_it_again_when_the_retry_is_off(self):
+        for retry, resumes, retries in ((False, 1, 0), (True, 0, 1)):   # (True: #879's retry, as before)
+            with self.subTest(nonfinite_retry=retry):
+                port = self.server(FAULT, "</think>\n\nRecovered.", nonfinite_retry=retry, **RECOVER)
+                status, ctype, raw = call(port, "POST", "/v1/chat/completions", chat(temperature=0), {})
+                self.assertEqual(status, 200, raw)
+                self.assertIn("Recovered.", parse_body(ctype, raw)["choices"][0]["message"]["content"])
+                request = self.metrics(port)["requests"][0]
+                self.assertEqual(request["nonfinite_failures"], 1)
+                self.assertEqual(request["nonfinite_resumes"], resumes)
+                self.assertEqual(request["nonfinite_retries"], retries)
+
     def test_without_the_switch_the_partial_fault_stays_an_error(self):
         port = self.server(PARTIAL, ANSWER, nonfinite_retry=True)
         status, _, raw = call(port, "POST", "/v1/chat/completions", chat(temperature=0), {})

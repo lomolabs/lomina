@@ -179,29 +179,30 @@ A batch window writes these pieces of slot state before its commit:
 | PLE conv history (`ple.hist`) | Yes, in place, token by token (`native_ple_postops_tokens`). The commit takes its per-row snapshot `hist_snap_`. | Saved before every window (`Verifier::save_batch_state`, one D2D copy per slot on the window's stream, `NG_HIST*NG_HC_DIM` floats) and put back before a replay (`restore_batch_state`). |
 | PLE token window (`ple_prev`, host) | No. The commit advances it. | Nothing to put back. |
 | QSA indexer tail | Yes. The append snapshots it into `batch_tail_` first, and the commit restores it from there too. | Restored from `batch_tail_`. |
-| QSA dead key, open block's pooled row, block position | Yes, by the append. | The commit re-runs the same append on the restored tail with these as the window left them, and its result equals R. So the append writes them from the tail, the rows and the positions alone. The replay is that same case with all T rows. |
+| QSA dead key, pooled rows, block position | The dead key is written only at position 0, never in a decode window. The pooled rows (a completed block's and the spare after it) and the block position are only written, from the tail, the rows and the positions (`native_qsa_indexer.cu`, `append_one`). | Rewritten by the replay's append before anything reads them. |
 | K/V cells at the window's positions | Yes, by position. | Rewritten by the replay with the same values before they are read, as with every rejected draft. |
 | MTP drafter | No. Drafts run after the commit (with `LAMINA_BATCH_CYCLE`, `draft_begin` after a finite decode). | Nothing to put back. |
 | Sampler | Philox(seed, position). The penalty rows are uploaded from the host history before the window. The host history changes only at the commit. | Same draws. |
 | Expert residency, adaptive tier, prefetch | Placement and timing only. An expert's output does not depend on where it runs. | The replay does not rank a second adaptive update (`adapt_next`/`flush_next` cleared). |
 
-`restore_batch_state` also clears `last_batch_`, so nothing of a failed run can be committed. The window again without the isolated slots is a new window. Batch composition does not change a slot's rows, which is the same guarantee every slot finish relies on.
+A replay can come out finite: the argmax kernel writes every row's non-finite flag on every run (`nonfinite[row]` from its accumulator, then the accumulator is reset: `verify_kernels.cu`, `argmax_rows_kernel`), so a replay never reads the first run's flags. `restore_batch_state` also clears `last_batch_`, so nothing of a failed run can be committed. The window again without the isolated slots is a new window. Batch composition does not change a slot's rows, which is the same guarantee every slot finish relies on.
 
 ### Server (`lamina-server`)
 
 The server reads the same switch from its environment or from its config's `"env"`. A non-fatal per-slot `nonfinite` end was already scoped to its own request.
-- **Before the first token**, the #879 retry is unchanged (`nonfinite_retry`).
-- **After the first token**, with the switch on, the request's current pass runs again from its prompt, but only when it can come out the same: temperature 0 (or none), or an explicit `seed` > 0. The model card's default temperature is above 0, so a request must ask for greedy or a seed to be resumable. The tokens the pass already delivered come back first. They are checked one by one and not sent again, so the client reads the same bytes it would have read without the fault.
+- **Before the first token**, the #879 retry is unchanged when `nonfinite_retry` is on. When it is off (the quad configs), the switch runs the pass again itself, with nothing to check.
+- **After the first token**, with the switch on, the request's current pass runs again from its prompt, but only when it can come out the same: temperature 0 (or none), or an explicit `seed` > 0. The model card's default temperature is above 0, so a request must ask for greedy or a seed to be resumable. The tokens the pass already delivered come back first. They are checked one by one and not sent again, so the client reads the same bytes it would have read without the fault. While the run catches up, keep-alive pings go out as during a prompt.
 - **The request ends with a 503 error** when a token differs, when the pass cannot come out the same, when the pass had ended on its own (a stop or a budget), or on a second fault in the same request (`NonfiniteResume::kMax` = 1).
+- **The bound applies to the whole engine.** If the fault comes back while the server runs the request again, less than 256 windows after the isolation, the engine fails closed for every slot, as without the switch. Without the resume, only that one request would have ended. The spacing is what keeps a recurring fault from looping.
 - **Counters:** `/metrics` shows per-request `nonfinite_resumes`, and in its totals `nonfinite_resumes` and `nonfinite_resumes_verified`. They appear only with the switch on.
 
 ### Tests
 
 | Test | Covers |
 |---|---|
-| `tests/program/nan_recovery_test.cpp` | The bounded rule. |
+| `tests/program/nan_recovery_test.cpp` | The adapter's decisions (`NanRecovery::after_nonfinite`, which `generate.cpp` calls with the real restore, run and check), against a mock window: transient cleared by replay 1 or 2; persistent isolated, with one question to the scheduler; every slot failing closed; a second fault within the spacing; the window again failing; a replay or restore error. |
 | `tests/program/flash_batch_test.cpp` (`recover_scenario` 0-4) | Isolation with the other slots going on without a gap; every slot failing closed; the window again failing closed; no recovery failing closed; a one-slot window followed by the next request. |
-| `tests/server/nonfinite_retry_test.cpp` | Prefix verified and skipped; mismatch, unseeded sampling and a second fault ending the request. |
-| `tests/server/test_nonfinite_retry.py` (`PublicResume`, needs a built server and `LAMINA_TEST_GGUF`) | The resumed reply equals a clean one, streamed and not; mismatch -> 503; unseeded -> 503 and seeded -> resumed; second fault -> 503; switch off -> the old error. |
+| `tests/server/nonfinite_retry_test.cpp` | The resume helper: prefix verified and skipped; mismatch, unseeded sampling and a second fault ending the request. |
+| `tests/server/test_nonfinite_retry.py` (`PublicResume`, needs a built server and `LAMINA_TEST_GGUF`) | The resumed reply equals a clean one, streamed and not; mismatch -> 503; unseeded -> 503 and seeded -> resumed; second fault -> 503; before the first token with `nonfinite_retry` off and on; switch off -> the old error. |
 
 The window replays need the GPU: `LAMINA_NAN_INJECT=N[,M...]` makes the Nth (and Mth) call of the batch verifier's non-finite check report row 0. The replays count as calls. So `N` alone is a transient fault cleared by the first replay, and `N,N+1,N+2` makes row 0's slot persistently non-finite and isolates it.
