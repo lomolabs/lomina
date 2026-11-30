@@ -4555,7 +4555,7 @@ int lamina::program::run(int argc, char** argv) {
         };
         lamina::program::FlashBatchServe serving(o.batch, o.max_context, n_vocab, o.prefill_chunk,
             !o.mtp.empty(), o.eos_ids, std::move(ops), lamina::program::serve_io(), batch_drafts);
-        std::fprintf(stderr, "lamina batch: allocated %d independent sessions of %lld cells, vision=%d, MTP=%d; native GPU qualification still required\n",
+        std::fprintf(stderr, "lamina batch: allocated %d independent sessions of %lld cells, vision=%d, MTP=%d\n",
                      o.batch, (long long) o.max_context, o.vision ? 1 : 0, o.mtp.empty() ? 0 : 1);
         uint64_t mtp_accounted = 0;
         if (!o.mtp.empty()) for (auto* d : batch_mtp) mtp_accounted += d->vram_bytes();
