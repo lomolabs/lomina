@@ -792,6 +792,23 @@ if(TARGET cpp-httplib AND TARGET ggml-base)
     target_link_libraries(engine_retiring_test PRIVATE lamina_text Threads::Threads lamina_warnings)
     add_test(NAME engine_retiring_test COMMAND engine_retiring_test)
     set_tests_properties(engine_retiring_test PROPERTIES LABELS cpu TIMEOUT 15)
+    # LAMINA_QUEUE_FIFO=1 scheduler scenarios against a scripted batch engine (the test sets the switch itself; --off
+    # runs the same scenarios with it unset; POSIX: it reads the server's console back through dup2), and the order's
+    # own header-only unit test
+    if(NOT WIN32)
+      add_executable(engine_queue_fifo_test tests/server/engine_queue_fifo_test.cpp src/server/engine.cpp
+                     src/server/engine_batch.cpp src/program/serve_io.cpp)
+      target_include_directories(engine_queue_fifo_test PRIVATE include src/server)
+      target_link_libraries(engine_queue_fifo_test PRIVATE lamina_text Threads::Threads lamina_warnings)
+      add_test(NAME engine_queue_fifo_test COMMAND engine_queue_fifo_test)
+      add_test(NAME engine_queue_fifo_test_off COMMAND engine_queue_fifo_test --off)
+      set_tests_properties(engine_queue_fifo_test engine_queue_fifo_test_off PROPERTIES LABELS cpu TIMEOUT 120)
+    endif()
+    add_executable(slot_queue_test tests/server/slot_queue_test.cpp)
+    target_include_directories(slot_queue_test PRIVATE src/server)
+    target_link_libraries(slot_queue_test PRIVATE lamina_warnings)
+    add_test(NAME slot_queue_test COMMAND slot_queue_test)
+    set_tests_properties(slot_queue_test PROPERTIES LABELS cpu)
   endif()
   # a tool call's parameter values against the tool's schema, whole and streamed (CPU only)
   add_executable(tool_args_test tests/server/tool_args_test.cpp)

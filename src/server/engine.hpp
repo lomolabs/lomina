@@ -9,6 +9,7 @@
 
 #include "json.hpp"
 #include "process.hpp"
+#include "slot_queue.hpp"
 #include "sync.hpp"
 #include "tokenizer.hpp"
 
@@ -263,10 +264,12 @@ private:
     std::condition_variable slot_cv_;
     int waiting_ = 0, admitting_ = 0;
     std::list<WaitEntry*> wait_lens_;
-    // LAMINA_QUEUE_FIFO=1: requests waiting for a batch slot take a ticket; only the oldest ticket may
-    // claim a free slot (a request that finds no queue claims at once). Off: the first waiter to wake takes it.
-    std::list<uint64_t> slot_queue_;
-    uint64_t slot_ticket_ = 0;
+    // LAMINA_QUEUE_FIFO=1: each request takes an arrival number as it reaches the engine, before the
+    // control lines (whose wait is not first come, first served); only the oldest request without a slot may claim a
+    // free one (slot_queue.hpp). Off: the same bookkeeping only feeds the admit line; the first waiter to wake takes
+    // the slot, as before. slot_ticket_: the order in which requests began to wait for a slot; claims_: admissions.
+    SlotContenders contenders_;
+    uint64_t slot_ticket_ = 0, claims_ = 0;
     int64_t ctl_epoch_ = 0;
     std::timed_mutex ctl_;                 ///< one admission or solo request on the control lines at a time
     std::shared_ptr<LineChannel> ctl_lines_;

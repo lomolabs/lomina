@@ -246,13 +246,40 @@ Why every token's arithmetic is unchanged:
 - Without it, requests waiting for a batch slot (all slots busy; `max_queue` > 0) wake on `slot_cv_` and the first to
   take the control lines claims the freed slot: the order is arbitrary (queue probe: 3 of 3 trials out of
   submission order on q6-dual).
-- With it, a request that finds no claimable slot takes a ticket (`slot_queue_`, under `slot_mu_`). Only the oldest
-  ticket may claim a free slot; a request that finds no queue claims at once. Claiming drops the ticket and wakes the
-  others, so the next ticket can take a second free slot at once. A request that leaves while waiting (cancel, queue
-  deadline, engine error) drops its ticket in a destructor. A request that gave way (yield) and comes back takes a new
-  ticket at the back, as before ("the others waiting then go first").
-- Which slot the oldest ticket gets is unchanged (`pick_slot`: the slot holding its conversation, else an empty one,
-  else the least recently used). Output is unaffected: only the order of admission changes.
-- Not ordered: the solo path when the engine is idle, and the control-line order (`LAMINA_ADMIT_SHORT_FIRST`).
-- Test: the queue probe (holders fill every slot, four waiters at +0/1.5/3/4.5 s, an extra request gets 429;
-  FIFO = first-token order equals submission order in every trial).
+- With it, each request takes an arrival number as it reaches the engine (`generate_batched`), before it waits for the
+  control lines. That wait (`ctl_`, a timed mutex polled in 0.5 s slices by `take_control`) is not first come, first
+  served: requests that arrive while an admission reads its prompt win the lines in the order of their poll phase.
+  The first version (9f311ff4) numbered a request only after it held the lines, so that order became the queue's
+  (queue probe: 2 of 3 trials out of order, exactly the ones where three waiters arrived during a
+  holder's prompt read).
+- From its arrival until it holds a slot or the solo path, a request is a contender (`SlotContenders`,
+  `src/server/slot_queue.hpp`, under `slot_mu_`). Only the oldest contender may claim a free slot, and a claim is made
+  only with the control lines held. A contender that may not claim yet, or finds no free slot, waits on `slot_cv_`
+  without the control lines and takes them again only once it may claim, so the ones behind it no longer take the
+  lines on every wakeup. Claiming wakes the others: the next can take a second free slot at once.
+- A request goes solo (engine idle) only if no other request contends. A request that needs a slot again later (a
+  solo leg stopped because another arrived, a slot the engine refused, #1994) contends with the number it came with,
+  so it stays ahead of every later arrival and a decoding stream never waits behind a newcomer's prompt read. A
+  request that leaves at any point (cancel, queue deadline, engine error) gives its place up in a destructor.
+- It takes precedence over `LAMINA_ADMIT_SHORT_FIRST`: with both, slots go in arrival order (a shorter request may
+  still take the control lines first, finds it may not claim, and gives them back). A read that gave way (`BYIELD`,
+  not on Flash-Next: `batch_prompt_yield=0`) keeps its slot and is not a contender.
+- Which slot the oldest contender gets is unchanged (`pick_slot`: the slot holding its conversation, else an empty
+  one, else the least recently used; it returns some free slot whenever one is free). Output is unaffected: the BGEN
+  line, its prompt and its sampling keys are the same; only the time and the slot of the admission change.
+- Admit line (`LAMINA_ADMIT_LOG`, default on; `0`: off), one per admission, printed after `slot_mu_` is released and
+  while the claimer holds the control lines (so the lines come in claim order):
+  `[lamina] admit: claim=<n> arrival=<n> ticket=<n> slot=<b|solo> leg=<k> ahead=<n> waited_ms=<ms> prompt=<tokens>
+  fifo=<0|1> correlation=<id>`. `claim`: the engine-wide admission order. `arrival`: the order requests reached the
+  engine. `ticket`: the order they began to wait for a slot (0: found one at once). `leg`: 2 and up for a stopped
+  solo leg's continuation or a refused slot's retry. `ahead`: older requests still without a slot (0 with the switch
+  on; above 0 shows an overtake with it off). `correlation`: the public `lamina_correlation_id` of the stream, so a
+  client joins the line to its request. The bookkeeping behind it runs with the switch off too, and changes nothing.
+- Tests (CPU): `engine_queue_fifo_test` drives the real engine code against a scripted batch engine: waiters that
+  arrive while an admission holds the control lines (the phase at which the lines come free swept over 6 rounds),
+  slots full, the front waiter's deadline and a cancel, a solo leg promoted when another request arrives; it checks
+  the BGEN order and one admit line per admission. Against 9f311ff4 its first scenario is out of order in 5 or 6 of 6
+  rounds; with this version in none (13 runs, 3 of them under ThreadSanitizer). `engine_queue_fifo_test --off` runs the
+  scenarios with the switch unset (no order asserted). `slot_queue_test` covers the order itself.
+- GPU test: the queue probe, read from the admit lines (claim order of every request in a trial, holders
+  included) rather than from first-token order.

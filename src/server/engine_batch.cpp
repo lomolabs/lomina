@@ -41,14 +41,43 @@ constexpr double kOrphanSlotS = 3.0;                  // #1603: a busy flag nobo
 const std::optional<double> kEngineStallS = timeout_env("LAMINA_ENGINE_STALL_S", 90.0);
 const std::optional<double> kAdmitMaxWaitS = timeout_env("LAMINA_ADMIT_MAX_WAIT_S", 30.0);
 
-/// LAMINA_QUEUE_FIFO=1: requests waiting for a batch slot are admitted in the order they started waiting (a ticket
-/// per waiter; only the oldest may claim a free slot).  Off (default): whichever waiter wakes first claims it.
+/// LAMINA_QUEUE_FIFO=1: batch slots go to requests in the order they reached the engine (an arrival number each,
+/// taken before the control lines; only the oldest request without a slot may claim a free one, and none takes the
+/// solo path past it).  It takes precedence over LAMINA_ADMIT_SHORT_FIRST.  Off (default): whichever waiter wakes
+/// first and takes the control lines claims the slot.
 bool queue_fifo() {
     static const bool on = [] {
         const char* v = std::getenv("LAMINA_QUEUE_FIFO");
         return v != nullptr && std::string(v) == "1";
     }();
     return on;
+}
+
+/// LAMINA_ADMIT_LOG (default on; 0: off): one "[lamina] admit:" line per admission - a slot claimed (BGEN) or the
+/// solo path taken (GEN) - so a measurement reads the true admission order from the log. Logging only.
+bool admit_log() {
+    static const bool on = [] {
+        const char* v = std::getenv("LAMINA_ADMIT_LOG");
+        return v == nullptr || std::string(v) != "0";
+    }();
+    return on;
+}
+
+/// claim=: the admission's number (the engine-wide order); arrival=: the request's number as it reached the engine;
+/// ticket=: the order in which it began to wait for a slot (0: it found one at once); slot=: the slot, or solo;
+/// leg=: this request's admissions so far (2 and up: a stopped solo leg continued, a refused slot retried); ahead=:
+/// older requests still without a slot (with LAMINA_QUEUE_FIFO=1 always 0); waited_ms: since it reached the engine;
+/// correlation=: the public correlation id (the request id without one)
+void say_admit(uint64_t claim, uint64_t arrival, uint64_t ticket, std::optional<int> slot, int leg, size_t ahead,
+               double waited_s, size_t prompt, bool fifo, const Cancel& cancel) {
+    if (!admit_log()) return;
+    const std::string& id = !cancel.correlation_id.empty() ? cancel.correlation_id : cancel.request_id;
+    char buf[192];
+    std::snprintf(buf, sizeof buf, "claim=%llu arrival=%llu ticket=%llu slot=%s leg=%d ahead=%zu waited_ms=%.0f "
+                  "prompt=%zu fifo=%d", (unsigned long long) claim, (unsigned long long) arrival,
+                  (unsigned long long) ticket, slot ? std::to_string(*slot).c_str() : "solo", leg, ahead,
+                  waited_s * 1000.0, prompt, fifo ? 1 : 0);
+    say(std::string("[lamina] admit: ") + buf + " correlation=" + (id.empty() ? std::string("-") : id));
 }
 
 int64_t admit_short_first() {
@@ -562,7 +591,9 @@ bool LaminaEngine::may_go_solo(int64_t left, int times, const std::string& embed
         (off != nullptr && std::string(off) == "0"))
         return false;
     std::lock_guard<std::mutex> lk(slot_mu_);
-    return std::count(slot_busy_->begin(), slot_busy_->end(), true) == 1 && waiting_ == 0;
+    // (LAMINA_QUEUE_FIFO: nor while a request waits for a slot: it came first)
+    return std::count(slot_busy_->begin(), slot_busy_->end(), true) == 1 && waiting_ == 0 &&
+           (!queue_fifo() || contenders_.size() == 0);
 }
 
 bool LaminaEngine::shorter_waiting(size_t plen) {
@@ -599,6 +630,39 @@ void LaminaEngine::generate_batched(const std::vector<int32_t>& ids, int64_t max
         out.push_back(t);
         if (!on_token(t)) throw ConsumerLeft();
     };
+    // this request's arrival number, taken before it waits for the control lines (that wait is not first come, first
+    // served) and kept for its life: LAMINA_QUEUE_FIFO's order and the admit line's arrival=. It contends for a slot
+    // from here until it holds one or the solo path, and again (with the same number) when it needs a slot later; it
+    // gives its place up however it leaves (cancel, queue deadline, engine error)
+    struct Place {
+        LaminaEngine& e;
+        uint64_t seq = 0;
+        bool in = false;
+        int legs = 0;
+        void join() {   // the caller holds slot_mu_
+            if (!in) e.contenders_.join(seq);
+            in = true;
+        }
+        bool leave() {   // the caller holds slot_mu_; true when it was contending
+            const bool was = in && e.contenders_.leave(seq);
+            in = false;
+            return was;
+        }
+        ~Place() {
+            bool was;
+            {
+                std::lock_guard<std::mutex> lk(e.slot_mu_);
+                was = leave();
+            }
+            if (was && queue_fifo()) e.slot_cv_.notify_all();   // the next may claim
+        }
+    } place{*this};
+    const double arrived = mono();
+    {
+        std::lock_guard<std::mutex> lk(slot_mu_);
+        place.seq = contenders_.arrive();
+        place.join();
+    }
     try {
         if (!take_control(cancel, prompt.size(), std::nullopt, true, beat)) return;
     } catch (const ConsumerLeft&) {
@@ -730,6 +794,8 @@ void LaminaEngine::generate_batched(const std::vector<int32_t>& ids, int64_t max
             {
                 std::lock_guard<std::mutex> lk(slot_mu_);
                 alone = std::none_of(slot_busy_->begin(), slot_busy_->end(), [](bool b) { return b; }) && waiting_ == 0;
+                // LAMINA_QUEUE_FIFO: and no other request waits for a slot (one older than this would go first)
+                if (alone && queue_fifo()) alone = contenders_.only(place.seq);
                 if (alone && left > 1 && turn_reuse && embeddings.empty() && !slot_busy_->empty()) {
                     const std::optional<int> pick = pick_slot(prompt);
                     alone = !pick || *pick == 0;
@@ -747,6 +813,20 @@ void LaminaEngine::generate_batched(const std::vector<int32_t>& ids, int64_t max
                                                             : "GENI " + std::to_string(left) + keys + " " + embeddings;
                 last_done_.clear();   // (#879: this request's DONE decides below)
                 check_deadline();
+                {   // admitted on the solo path: no longer a contender for a slot (until it needs one: below)
+                    uint64_t claim;
+                    size_t ahead;
+                    bool was;
+                    {
+                        std::lock_guard<std::mutex> lk(slot_mu_);
+                        claim = ++claims_;
+                        ahead = contenders_.ahead(place.seq);
+                        was = place.leave();
+                    }
+                    if (was && queue_fifo()) slot_cv_.notify_all();
+                    say_admit(claim, place.seq, 0, std::nullopt, ++place.legs, ahead, mono() - arrived, prompt.size(),
+                              queue_fifo(), cancel);
+                }
                 send(head + " " + join_ids(prompt));
                 mark_sent();
                 phase = "solo";
@@ -825,32 +905,24 @@ void LaminaEngine::generate_batched(const std::vector<int32_t>& ids, int64_t max
                     // a free slot (they free themselves at BDONE, which needs no control lines): the one that holds this
                     // prompt's start, else the one used longest ago. With none free the control lines are given back
                     // while waiting: a slot can be held by a read that gave way and needs them to go on
-                    // LAMINA_QUEUE_FIFO: this request's place among the slot waiters (0: none yet); a request that
-                    // leaves while waiting (cancel, deadline, engine error) gives its place up, and the next may go
-                    struct SlotTicket {
-                        LaminaEngine& e;
-                        uint64_t id = 0;
-                        ~SlotTicket() {
-                            if (id == 0) return;
-                            {
-                                std::lock_guard<std::mutex> lk(e.slot_mu_);
-                                e.slot_queue_.remove(id);
-                            }
-                            e.slot_cv_.notify_all();
-                        }
-                    } ticket{*this};
+                    // LAMINA_QUEUE_FIFO: only the oldest request without a slot may claim one (`place`, numbered as it
+                    // reached the engine). One that may not yet, or finds none free, waits without the control lines
+                    // and takes them again only once it may claim: the ones behind it leave them alone meanwhile
+                    uint64_t ticket = 0;   // the admit line's ticket=: when this request began to wait for a slot
                     // the caller holds slot_mu_: a free slot this request may claim now
                     auto claimable = [&]() -> std::optional<int> {
-                        if (queue_fifo() && (ticket.id != 0 ? slot_queue_.front() != ticket.id : !slot_queue_.empty()))
-                            return std::nullopt;
+                        if (queue_fifo() && !contenders_.first(place.seq)) return std::nullopt;
                         return pick_slot(prompt);
                     };
                     for (;;) {
                         check_deadline();
                         bool next_may_go = false;
+                        uint64_t claim = 0;
+                        size_t ahead = 0;
                         {
                             std::lock_guard<std::mutex> lk(slot_mu_);
-                            slot = claimable();
+                            place.join();   // (again, with its own number, after a solo leg or a refused slot)
+                            slot = holding ? claimable() : std::nullopt;   // a claim is made with the control lines held
                             if (slot) {
                                 (*slot_busy_)[(size_t) *slot] = true;
                                 slot_claims_.insert(*slot);
@@ -858,18 +930,17 @@ void LaminaEngine::generate_batched(const std::vector<int32_t>& ids, int64_t max
                                     admit_wait = false;
                                     admitting_ = std::max(0, admitting_ - 1);
                                 }
-                                if (ticket.id != 0) {   // the next ticket may claim another free slot at once
-                                    slot_queue_.remove(ticket.id);
-                                    ticket.id = 0;
-                                    next_may_go = true;
-                                }
-                            } else if (queue_fifo() && ticket.id == 0) {
-                                ticket.id = ++slot_ticket_;
-                                slot_queue_.push_back(ticket.id);
+                                claim = ++claims_;
+                                ahead = contenders_.ahead(place.seq);
+                                next_may_go = place.leave() && queue_fifo();   // the next may claim another free slot
+                            } else if (ticket == 0) {
+                                ticket = ++slot_ticket_;
                             }
                         }
                         if (slot) {
                             if (next_may_go) slot_cv_.notify_all();
+                            say_admit(claim, place.seq, ticket, slot, ++place.legs, ahead, mono() - arrived, prompt.size(),
+                                      queue_fifo(), cancel);
                             break;
                         }
                         {
@@ -897,7 +968,10 @@ void LaminaEngine::generate_batched(const std::vector<int32_t>& ids, int64_t max
                                     char buf[64];
                                     std::snprintf(buf, sizeof buf, "%.0f", mono() - admit_since);
                                     say(std::string("[lamina] parallel: a request has waited ") + buf + " s for a free slot (busy: [" +
-                                        busy + "], in use: [" + claims + "], ending: [" + ending + "]) (issue #1603)");
+                                        busy + "], in use: [" + claims + "], ending: [" + ending + "]) (issue #1603)" +
+                                        (queue_fifo() ? " (first come, first served: " +
+                                                            std::to_string(contenders_.ahead(place.seq)) + " ahead of it)"
+                                                      : std::string()));
                                 }
                                 reap_orphan_slots();
                             }
@@ -907,6 +981,10 @@ void LaminaEngine::generate_batched(const std::vector<int32_t>& ids, int64_t max
                             }
                         }
                         if (cancel.is_set()) return;
+                        if (queue_fifo()) {   // not its turn yet, or no slot free: the control lines stay with the others
+                            std::lock_guard<std::mutex> lk(slot_mu_);
+                            if (!claimable()) continue;
+                        }
                         if (!holding) {
                             if (!take_control(cancel, prompt.size(), std::nullopt, false, beat)) return;
                             holding = true;
