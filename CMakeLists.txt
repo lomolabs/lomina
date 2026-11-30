@@ -121,6 +121,16 @@ target_link_libraries(lamina_plan INTERFACE lamina_warnings)
 add_executable(lamina-plan src/plan/plan_main.cpp)
 target_link_libraries(lamina-plan PRIVATE lamina_plan)
 
+# The precise table builder has no CUDA dependency; keep it available to CPU-only numerical tests.
+add_library(lamina_rope STATIC src/kernels/rope_table.cpp)
+target_include_directories(lamina_rope PUBLIC include)
+target_link_libraries(lamina_rope PUBLIC lamina_warnings)
+if(LAMINA_BUILD_TESTS)
+  add_executable(rope_table_test tests/core/rope_table_test.cpp)
+  target_link_libraries(rope_table_test PRIVATE lamina_rope)
+  add_test(NAME rope_table_test COMMAND rope_table_test)
+endif()
+
 # ---- lamina_core (CUDA) ---------------------------------------------------
 # Only built when CUDA is on, so the targets above keep working on a machine with no toolkit.  The arch guard
 # above has already refused anything older than sm_80 by the time this runs.
@@ -173,7 +183,7 @@ if(LAMINA_ENABLE_CUDA)
                           src/kernels/ngram.cpp
                           src/ngram/ple_reader.cpp
                           src/platform/direct_file.cpp)
-  target_link_libraries(lamina_kernels PUBLIC lamina_core lamina_artifact)
+  target_link_libraries(lamina_kernels PUBLIC lamina_core lamina_artifact lamina_rope)
   # plan v0.3 P6: llama.cpp's block layouts and codebook grids for the i-quant formats (MIT, third_party/ggml)
   target_include_directories(lamina_kernels PRIVATE third_party/ggml third_party/ggml-tq)
   # Match the pinned llama.cpp CUDA arithmetic contract for this adapter only.
@@ -311,6 +321,8 @@ if(LAMINA_ENABLE_CUDA)
 
   # The verify window's batched kernels vs the per-token kernel sequences they replace, bitwise (synthetic data).
   lamina_kernel_test(verify_parity src/kernels/verify_parity.cpp LIBS lamina_prefill lamina_kernels_cpu ARGS --selftest)
+  lamina_kernel_test(rope_table_gpu_parity src/kernels/rope_table_gpu_parity.cpp LIBS lamina_prefill)
+  set_tests_properties(rope_table_gpu_parity PROPERTIES ENVIRONMENT "LAMINA_ROPE_TABLE=1")
 
   # The QSA block scores and top-k against the kernels they replaced, kept in the test: bitwise (synthetic data).
   lamina_kernel_test(qsa_select_parity src/kernels/qsa_select_parity.cu)
@@ -752,7 +764,7 @@ endif()
 
 # The tests that need no GPU (nor a CUDA driver): `ctest -L cpu`, what CI runs (.github/workflows/build.yml)
 if(LAMINA_BUILD_TESTS)
-  foreach(_t suffix_drafter_test bf16_bits_test tool_args_test pool_stress expert_multi_test iq_avx2_parity exact_q6_test
+  foreach(_t suffix_drafter_test bf16_bits_test tool_args_test pool_stress expert_multi_test iq_avx2_parity exact_q6_test rope_table_test
              q8k_quant_parity draft_pass_test adaptive_policy_test expert_profile_save_test prompt_cache_spread_test
              conversation_cache_test control_vector_test deterministic_adapt_help platform_memory_test
              ple_reader_selftest)

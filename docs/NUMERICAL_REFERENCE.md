@@ -41,3 +41,33 @@ build/native_expert_parity --synthetic-exact q4_K/q5_1 q5_K/q8_0 q6_K/q8_0 q8_0/
 The test requires Exact support for every named pair; falling back to Fast is a failure. It compares input
 activation bytes, gate/up/down dots, hidden activation bytes and final expert output against the CPU pool's
 contract. Q8_0's half-integer threshold fixture remains a separate gate.
+
+## Precise RoPE tables
+
+`LAMINA_ROPE_TABLE=1` selects the existing session table for the native decode and prompt rotary kernels. The
+table computes frequencies, positions and trigonometry on the host in float64, then stores FP32 cos/sin values.
+This avoids the long-position error of the analytic fast-math angle. It deliberately changes rounding relative
+to the default analytic path; it is a diagnostic option, not a promise of bitwise agreement with llama.cpp CUDA.
+
+The host builder is also available without CUDA. Its arithmetic is unchanged by the split into `lamina_rope`.
+
+```sh
+cmake --build build --target rope_table_test
+ctest --test-dir build -R '^rope_table_test$' --output-on-failure
+```
+
+The CPU test checks unscaled, linear and YaRN tables at positions 0, 1, 32767, 32768, 131071, 262143 and 262144,
+and requires elastic chunks to match the corresponding full table bitwise. The reference formula uses long
+double where the platform provides extra precision.
+
+```sh
+cmake --build build --target rope_table_gpu_parity
+ctest --test-dir build -R '^rope_table_gpu_parity$' --output-on-failure
+# The CTest registration sets the required environment variable; direct invocation needs it:
+LAMINA_ROPE_TABLE=1 build/rope_table_gpu_parity
+```
+
+The CUDA test requires the table path to be active and checks decode and prompt rotations against the host
+table, with text and unequal image M-RoPE coordinates through position 262144. Untouched head dimensions must
+remain exact. It requires 64 MiB for the device angle tables. GPU compilation and execution are separate gates
+from the CPU table test.
