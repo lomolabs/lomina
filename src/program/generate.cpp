@@ -3320,7 +3320,9 @@ int lamina::program::run(int argc, char** argv) {
             batch_mtp[(size_t) b]->set_max_drafts(1);
         }
         int64_t batch_round = 0;
+        std::vector<int> nonfinite_slots;
         lamina::program::FlashBatchOps ops;
+        ops.nonfinite_slots = [&] { return nonfinite_slots; };
         ops.prepare = [&](int b, const lamina::program::FlashRequest& r, std::string& e) {
             if (!r.image_file.empty() && !o.vision) { e = "vision was not enabled"; return false; }
             auto& session = *batch_sessions[(size_t) b];
@@ -3382,6 +3384,7 @@ int lamina::program::run(int argc, char** argv) {
         };
         ops.decode = [&](const int* rows, int n, const int32_t* tokens, const int64_t* positions,
                          const std::vector<lamina::program::FlashSlot>& slots, int32_t* out, std::string& e) {
+            nonfinite_slots.clear();
             for (int t = 0; t < n;) {
                 const int a = t++, b = rows[a]; while (t < n && rows[t] == b) ++t;
                 const auto& s = slots[(size_t) b]; const int h = s.request.sampling.penalty_last_n;
@@ -3404,7 +3407,12 @@ int lamina::program::run(int argc, char** argv) {
             ++batch_round;
             if (!drive.join_adapt()) { e = "batch adaptive refill failed"; return false; }
             if (!ok || drive.d.failed) { if (drive.d.failed && drive.d.fail) e = drive.d.fail; return false; }
-            if (ver.nonfinite(n) >= 0) { e = "non-finite batch logits; refusing to continue poisoned state"; return false; }
+            for (const int row : ver.nonfinite_rows(n)) {
+                const int slot = rows[row];
+                if (std::find(nonfinite_slots.begin(), nonfinite_slots.end(), slot) == nonfinite_slots.end())
+                    nonfinite_slots.push_back(slot);
+            }
+            if (!nonfinite_slots.empty()) { e = "non-finite batch logits; refusing to continue poisoned state"; return false; }
             return true;
         };
         ops.commit = [&](const int* keep, std::string& e) { return ver.commit_slot_prefixes(keep, e); };

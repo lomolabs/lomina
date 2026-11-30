@@ -72,6 +72,14 @@ struct EngineError : std::invalid_argument {
     using std::invalid_argument::invalid_argument;
 };
 
+/// A terminal numerical failure belongs only to this request; a peer abort is an engine failure.
+inline void throw_terminal_error(const json& figures) {
+    const std::string finish = figures.value("finish", std::string{});
+    const std::string error = figures.value("error_message", std::string{});
+    if (finish == "nonfinite") throw EngineNonFinite(error.empty() ? "the engine's logits became non-finite (#879)" : error);
+    if (finish == "error") throw EngineDied(error.empty() ? "the engine aborted this request" : error);
+}
+
 /// what the engine held after the last text request: its prompt's length, and the prompt with every token it sent
 struct Held {
     size_t prompt_len = 0;
@@ -296,7 +304,7 @@ public:
 
 private:
     std::vector<std::vector<int32_t>> scripts_;
-    std::vector<bool> nonfinite_scripts_; // exact [[LAMINA_MOCK_NONFINITE]] script, mock engine only
+    std::vector<int> terminal_scripts_; // explicit mock-only numerical/peer-abort scripted passes
     double delay_;
     bool cycle_;
     size_t turns_ = 0;

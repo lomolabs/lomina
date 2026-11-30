@@ -75,7 +75,7 @@ class PublicRetry(OutputDirectory):
     def test_false_preserves_error_and_does_not_consume_next_script(self):
         port = self.start(nonfinite_retry=False)
         status, _, raw = call(port, "POST", "/v1/chat/completions", chat(), {})
-        self.assertEqual(status, 400, raw)
+        self.assertEqual(status, 503, raw)
         self.assertIn(b"mock engine non-finite logits (#879)", raw)
         self.assertNotIn(b"twice in a row", raw)
         request = self.metrics(port)["requests"][0]
@@ -86,11 +86,28 @@ class PublicRetry(OutputDirectory):
         self.assertEqual(status, 200, raw)
         self.assertIn("Recovered.", parse_body(ctype, raw)["choices"][0]["message"]["content"])
 
+    def test_batch_terminal_kind_counts_only_the_affected_request(self):
+        for script, failures, message in (
+            ("[[LAMINA_MOCK_BATCH_NONFINITE]]", 1, b"non-finite batch logits; refusing to continue poisoned state"),
+            ("[[LAMINA_MOCK_BATCH_ABORT]]", 0, b"batch engine aborted after another slot's non-finite logits"),
+        ):
+            with self.subTest(script=script):
+                port, proc, log = mock_server(self, "--script", script,
+                    "--config", config_file(nonfinite_retry=False))
+                wait_ready(port, proc, "lamina-server", log)
+                status, _, raw = call(port, "POST", "/v1/chat/completions", chat(), {})
+                self.assertEqual(status, 503, raw)
+                self.assertIn(message, raw)
+                request = self.metrics(port)["requests"][0]
+                self.assertEqual(request["finish"], "error")
+                self.assertEqual(request["nonfinite_failures"], failures)
+                self.assertEqual(request["nonfinite_retries"], 0)
+
     def test_two_failures_stop_after_one_retry(self):
         port, proc, log = mock_server(self, "--script", FAULT, "--script", FAULT, "--script", "</think>\n\nRecovered.")
         wait_ready(port, proc, "lamina-server", log)
         status, _, raw = call(port, "POST", "/v1/chat/completions", chat(), {})
-        self.assertEqual(status, 400, raw)
+        self.assertEqual(status, 503, raw)
         self.assertIn(b"twice in a row", raw)
         request = self.metrics(port)["requests"][0]
         self.assertEqual(request["nonfinite_failures"], 2)

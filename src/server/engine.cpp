@@ -1,4 +1,5 @@
 #include "engine.hpp"
+#include "lamina/program/terminal_error.hpp"
 
 #include "log.hpp"
 #include "lamina/program/engine.hpp"
@@ -402,6 +403,7 @@ void LaminaEngine::parse_done(const std::string& line) {
     for (auto it = pending_.begin(); it != pending_.end(); ++it) fig[it.key()] = it.value();
     pending_ = json::object();
     count_done();
+    if (const std::string error = lamina::program::terminal_error_message(f); !error.empty()) fig["error_message"] = error;
     if (f.size() >= 9) {
         fig["drafts_accepted"] = i(6);
         fig["drafts_offered"] = i(7);
@@ -641,7 +643,7 @@ void LaminaEngine::generate(const std::vector<int32_t>& ids, int64_t max_new, co
         } else if (starts_with(l, "DONE")) {
             parse_done(l);
             done = true;
-            if (jstr(last, "finish") == "nonfinite") throw EngineNonFinite("the engine's logits became non-finite (#879)");
+            throw_terminal_error(last);
             if (embeddings.empty()) {
                 Held h{ids.size(), ids};
                 h.ids.insert(h.ids.end(), sent.begin(), sent.end());
@@ -662,31 +664,40 @@ MockEngine::MockEngine(const Tokenizer& tok, std::vector<std::string> scripts, i
     max_context_ = known_ctx_ = max_context;
     const std::vector<int32_t> end = tok.encode("<|im_end|>", true);
     for (const auto& s : scripts) {
-        nonfinite_scripts_.push_back(s == "[[LAMINA_MOCK_NONFINITE]]");
+        terminal_scripts_.push_back(s == "[[LAMINA_MOCK_NONFINITE]]" ? 1 :
+            s == "[[LAMINA_MOCK_BATCH_NONFINITE]]" ? 2 : s == "[[LAMINA_MOCK_BATCH_ABORT]]" ? 3 : 0);
         std::vector<int32_t> ids = tok.encode(s, true);
         ids.insert(ids.end(), end.begin(), end.end());
         scripts_.push_back(std::move(ids));
     }
-    if (scripts_.empty()) { scripts_.push_back(end); nonfinite_scripts_.push_back(false); }
+    if (scripts_.empty()) { scripts_.push_back(end); terminal_scripts_.push_back(0); }
 }
 
 void MockEngine::generate(const std::vector<int32_t>& ids, int64_t max_new, const json&, Cancel& cancel,
                           const std::string& embeddings, const std::function<bool(int32_t)>& on_token,
                           const std::function<bool()>&) {
     std::vector<int32_t> script;
-    bool nonfinite = false;
+    int terminal = 0;
     {
         std::lock_guard<std::mutex> lk(mu_);
         last_prompt = ids;
         last_embeddings = embeddings;
         const size_t index = cycle_ ? turns_ % scripts_.size() : std::min(turns_, scripts_.size() - 1);
         script = scripts_[index];
-        nonfinite = nonfinite_scripts_[index];
+        terminal = terminal_scripts_[index];
         if (scripts_.size() > 1) ++turns_;
     }
     held.reset();
     drained.clear();
-    if (nonfinite) throw EngineNonFinite("mock engine non-finite logits (#879)");
+    if (terminal == 1) throw EngineNonFinite("mock engine non-finite logits (#879)");
+    if (terminal >= 2) {
+        last = {{"generated", 0}, {"prompt_tokens", ids.size()}, {"prompt_ms", 0.0}, {"decode_ms", 0.0},
+                {"finish", terminal == 2 ? "nonfinite" : "error"},
+                {"error_message", terminal == 2 ? "non-finite batch logits; refusing to continue poisoned state" :
+                                                "batch engine aborted after another slot's non-finite logits"}};
+        ++dones;
+        throw_terminal_error(last);
+    }
     for (int64_t k = 0; k < max_new && k < (int64_t) script.size(); ++k) {
         if (cancel.is_set()) return;
         if (delay_ > 0) std::this_thread::sleep_for(std::chrono::duration<double>(delay_));

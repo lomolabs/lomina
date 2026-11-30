@@ -9,6 +9,7 @@
 // that stops early leaves the engine in step: a solo request is STOPped and read to its DONE, an admission to its BADM,
 // a slot is BSTOPped and freed at its BDONE.
 #include "engine.hpp"
+#include "lamina/program/terminal_error.hpp"
 
 #include "log.hpp"
 #include "vision.hpp"
@@ -360,6 +361,8 @@ void LaminaEngine::apply_bdone(const std::vector<std::string>& f) {
     l["finish"] = f[3];
     l["decode_ms"] = std::atof(f[4].c_str());
     if (digits(f[2])) l["generated"] = std::stoll(f[2]);
+    l.erase("error_message");
+    if (const std::string error = lamina::program::terminal_error_message(f); !error.empty()) l["error_message"] = error;
     for (size_t i = 5; i < f.size(); ++i) {
         constexpr std::string_view key = "scheduling_max_gap_ms=";
         if (f[i].rfind(key, 0) == 0) l["scheduling_max_gap_ms"] = std::atof(f[i].c_str() + key.size());
@@ -687,7 +690,7 @@ void LaminaEngine::generate_batched(const std::vector<int32_t>& ids, int64_t max
                     beat();
                 });
                 phase = "none";   // its DONE is read
-                if (done_finish() == "nonfinite") throw EngineNonFinite("the engine's logits became non-finite (#879)");
+                throw_terminal_error(figures());
                 if (yielded_ && reserved && yielded_->first == *reserved) {
                     slot = reserved;   // gave way: the read goes on in that slot (below)
                     reserved.reset();
@@ -855,7 +858,7 @@ void LaminaEngine::generate_batched(const std::vector<int32_t>& ids, int64_t max
                 }
                 cont = ctl_result_ && ctl_result_->second;
                 phase = cont ? "slot" : "none";
-                if (!cont && done_finish() == "nonfinite") throw EngineNonFinite("the engine's logits became non-finite (#879)");
+                if (!cont) throw_terminal_error(figures());
                 if (!cont && yielded_ && yielded_->first == *slot && !cancel.is_set()) continue;   // gave way: again later
                 break;
             }
@@ -920,9 +923,9 @@ void LaminaEngine::generate_batched(const std::vector<int32_t>& ids, int64_t max
                             h = prompt;
                             h.insert(h.end(), out.begin() + (ptrdiff_t) *gen0, out.end() - 1);
                         }
-                        (*slot_held_)[(size_t) *slot] = f.size() > 3 && f[3] == "nonfinite" ? std::vector<int32_t>{} : h;
+                        (*slot_held_)[(size_t) *slot] = f.size() > 3 && (f[3] == "nonfinite" || f[3] == "error") ? std::vector<int32_t>{} : h;
                     }
-                    if (f.size() > 3 && f[3] == "nonfinite") throw EngineNonFinite("the engine's logits became non-finite (#879)");
+                    throw_terminal_error(figures());
                     if (going_solo && f.size() > 3 && f[3] == "cancel" && !cancel.is_set() && (int64_t) out.size() < max_new &&
                         !(!out.empty() && kEosIds.count(out.back()))) {
                         // the solo path continues it: the engine copies the slot's sessions back and decodes with drafts

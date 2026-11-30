@@ -121,6 +121,8 @@ public:
     /// not to be used, and the sequence state behind them is poisoned.  Read from flags the head's argmax wrote.
     /// LAMINA_NAN_GUARD=0: always -1.  LAMINA_NAN_INJECT=n[,n...]: the n-th call reports token 0 (a test of the path).
     int nonfinite(int T);
+    /// Every bad row of one completed window (one guard/injection event), for request-scoped batch failures.
+    std::vector<int> nonfinite_rows(int T);
 
     /// The residency the window decides the main GPU's hits by: `VerifyHits::res` as `init` and the last `run` found
     /// it.  The pool reads this one (`ExpertDispatch::host_res`), so it leaves exactly the GPU's rows to the GPU.

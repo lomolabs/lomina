@@ -99,4 +99,72 @@ void scenario(bool mtp) {
     std::printf("PASS: CPU protocol scheduler: MTP=%d, %d windows, %d row capacity, four-slot fairness, isolated seeds/history, %d accepted/%d rejected proposal groups, per-slot cancel, mock image admission, row validation\n",mtp?1:0,windows,max_rows,accepted,rejected);
 }
 
-int main() { scenario(false); scenario(true); }
+void terminal_failure_scenario(bool numerical, bool solo, bool during_admission, bool affect_admission = false) {
+    struct Channel {
+        std::mutex mu; std::condition_variable cv; std::deque<std::string> input;
+        bool ended = false; std::string output;
+    } c;
+    ServeIo io; io.in_process = true;
+    io.read_line = [&](std::string& line) {
+        std::unique_lock<std::mutex> lock(c.mu);
+        c.cv.wait(lock, [&] { return c.ended || !c.input.empty(); });
+        if (c.input.empty()) return false;
+        line = std::move(c.input.front()); c.input.pop_front(); return true;
+    };
+    io.end_input = [&] { std::lock_guard<std::mutex> lock(c.mu); c.ended = true; c.cv.notify_all(); };
+    io.write = [&](std::string_view line) { c.output += line; };
+    set_serve_io(io);
+    if (solo) c.input.push_back("GEN 100 1");
+    else for (int b = 0; b < 4; ++b) c.input.push_back("BGEN " + std::to_string(b) + " 100 1");
+    FlashBatchOps ops; int four = 0; std::vector<int> affected;
+    const std::string error = numerical ? "original non-finite batch logits; poisoned state" :
+                                         "ordinary I/O error mentioning non-finite; not a numerical failure";
+    ops.prepare = [](int, const FlashRequest&, std::string&) { return true; };
+    ops.prefill = [](int, int64_t, int64_t, std::string&) { return true; };
+    ops.commit = [](const int*, std::string&) { return true; };
+    ops.nonfinite_slots = [&] { return affected; };
+    ops.decode = [&](const int*, int n, const int32_t* tokens, const int64_t*,
+                     const std::vector<FlashSlot>&, int32_t* picks, std::string& e) {
+        if (n == 4) ++four;
+        if (solo || (n == 4 && four == (during_admission ? 1 : 2))) {
+            if (numerical) affected = solo ? std::vector<int>{0} : std::vector<int>{1, affect_admission ? 3 : 2};
+            e = error; return false;
+        }
+        for (int i = 0; i < n; ++i) picks[i] = tokens[i] + 1;
+        return true;
+    };
+    FlashBatchServe serve(4, 256, 1000, 4, false, {}, std::move(ops), serve_io());
+    assert(serve.run() == 1);
+    std::istringstream lines(c.output); std::string line; int errors = 0, nonfinite = 0, admissions = 0;
+    while (std::getline(lines, line)) {
+        std::istringstream split(line); std::vector<std::string> fields; std::string word;
+        while (split >> word) fields.push_back(word);
+        if (fields.empty()) continue;
+        if (fields[0] == "BADM" && fields.size() > 2 && fields[1] == "3" && fields[2] == "0") ++admissions;
+        if (fields[0] != "DONE" && fields[0] != "BDONE") continue;
+        const std::string finish = fields[fields[0] == "DONE" ? 5 : 3];
+        if (finish != "error" && finish != "nonfinite") continue;
+        const auto message = lamina::program::terminal_error_message(fields);
+        assert(!message.empty());
+        if (finish == "nonfinite") { ++nonfinite; assert(message == error); }
+        else ++errors;
+        if (!solo && fields[0] == "BDONE" && finish == "nonfinite") assert(fields[1] == "1" || fields[1] == "2");
+        if (!solo && fields[0] == "DONE") assert(finish == (numerical && affect_admission ? "nonfinite" : "error"));
+    }
+    assert(nonfinite == (numerical ? solo ? 1 : 2 : 0));
+    assert(errors == (solo ? numerical ? 0 : 1 : numerical ? 2 : 4));
+    assert(!during_admission || solo || admissions == 1);
+    assert(c.output.find("ERR ") == std::string::npos); // tracked requests receive their own terminal record
+    std::printf("PASS scoped terminal failure: numerical=%d solo=%d admission=%d; correct original error and peer scope\n",
+                numerical, solo, during_admission);
+}
+
+int main() {
+    scenario(false); scenario(true);
+    terminal_failure_scenario(true, false, true);
+    terminal_failure_scenario(true, false, false);
+    terminal_failure_scenario(true, false, true, true);
+    terminal_failure_scenario(false, false, true);
+    terminal_failure_scenario(true, true, false);
+    terminal_failure_scenario(false, true, false);
+}

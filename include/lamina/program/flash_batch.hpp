@@ -2,6 +2,7 @@
 // Flash-Next's opt-in scheduler. GPU operations are adapters; the protocol/state machine is CPU-testable.
 #include "lamina/kernels/sampler.hpp"
 #include "lamina/program/serve_io.hpp"
+#include "lamina/program/terminal_error.hpp"
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -28,7 +29,7 @@ struct FlashSlot {
     std::vector<int32_t> history;
     int64_t pos = 0, produced = 0;
     int32_t token = 0, proposal = 0;
-    bool active = false, proposed = false, solo = false, admitting = false;
+    bool active = false, proposed = false, solo = false, admitting = false, reading = false;
     uint64_t stop_epoch = 0, cancel_epoch = 0;
     double prompt_ms = 0, max_gap_ms = 0;
     std::chrono::steady_clock::time_point started, decoded, scheduled;
@@ -39,6 +40,8 @@ struct FlashBatchOps {
     std::function<bool(const int*, int, const int32_t*, const int64_t*, const std::vector<FlashSlot>&,
                        int32_t*, std::string&)> decode;
     std::function<bool(const int*, std::string&)> commit;
+    /// Slots whose own completed window rows were non-finite; an ordinary engine error leaves this empty.
+    std::function<std::vector<int>()> nonfinite_slots;
     std::function<bool(int, int, int, int64_t, int, const int32_t*, int32_t&, bool&, std::string&)> draft;
 };
 
@@ -68,14 +71,28 @@ class FlashBatchServe {
         return quit_ || stop_epochs_[(size_t) b] != s.cancel_epoch ||
             ((admission || s.solo || s.admitting) && stop_epoch_ != s.stop_epoch);
     }
-    void finish(int b, const char* why) {
+    void finish(int b, const char* why, const std::string& error = {}) {
         FlashSlot& s = slots_[(size_t) b];
-        if (s.solo || s.admitting) serve_print("DONE %lld %zu %.3f %.3f %s 0 0 0 0 0\n", (long long) s.produced,
-            s.request.prompt.size(), s.prompt_ms, ms(s.decoded), why);
-        else serve_print("BDONE %d %lld %s %.3f scheduling_max_gap_ms=%.3f\n", b,
-            (long long) s.produced, why, ms(s.decoded), s.max_gap_ms);
+        const std::string note = error.empty() ? "" : " error_hex=" + terminal_error_hex(error);
+        if (s.solo || s.admitting) serve_print("DONE %lld %zu %.3f %.3f %s 0 0 0 0 0%s\n", (long long) s.produced,
+            s.request.prompt.size(), s.prompt_ms, ms(s.decoded), why, note.c_str());
+        else serve_print("BDONE %d %lld %s %.3f scheduling_max_gap_ms=%.3f%s\n", b,
+            (long long) s.produced, why, ms(s.decoded), s.max_gap_ms, note.c_str());
         if (s.admitting) { serve_print("BADM %d 0\n", b); s.admitting = false; }
-        s.active = false;
+        s.active = s.reading = false;
+    }
+    void fail(const std::string& error) {
+        const auto bad = ops_.nonfinite_slots ? ops_.nonfinite_slots() : std::vector<int>{};
+        bool terminal = false;
+        for (int b = 0; b < (int) slots_.size(); ++b) {
+            const auto& s = slots_[(size_t) b];
+            if (!s.active && !s.reading) continue;
+            const bool numerical = std::find(bad.begin(), bad.end(), b) != bad.end();
+            finish(b, numerical ? "nonfinite" : "error", numerical || bad.empty() ? error :
+                   "batch engine aborted after another slot's non-finite logits");
+            terminal = true;
+        }
+        if (!terminal) serve_print("ERR %s\n", error.c_str());
     }
     bool step(std::string& err) {
         int rows[8], first[4]{}, count[4]{}, keep[4]{};
@@ -169,8 +186,8 @@ class FlashBatchServe {
         }
         FlashSlot& s = slots_[(size_t) b]; s = FlashSlot{}; s.request = std::move(r);
         s.stop_epoch = queued.stop_epoch; s.cancel_epoch = queued.cancel_epochs[(size_t) b];
-        s.started = Clock::now(); s.solo = !adm; s.admitting = adm;
-        if (!ops_.prepare(b, s.request, err)) { serve_print("ERR %s\n", err.c_str()); err.clear(); return true; }
+        s.started = Clock::now(); s.solo = !adm; s.admitting = adm; s.reading = true;
+        if (!ops_.prepare(b, s.request, err)) { s.reading = s.admitting = false; serve_print("ERR %s\n", err.c_str()); err.clear(); return true; }
         const int64_t total = (int64_t) s.request.prompt.size() - 1;
         for (int64_t p0 = 0; p0 < total;) {
             if (cancelled(b, s, true)) break;
@@ -187,10 +204,11 @@ class FlashBatchServe {
             serve_print("DONE 0 %zu %.3f 0 %s 0 0 0 0 0\n", s.request.prompt.size(), s.prompt_ms,
                 cancelled(b, s, true) ? "cancel" : "length");
             if (adm) serve_print("BADM %d 0\n", b);
+            s.reading = s.admitting = false;
             return true;
         }
         s.history.assign(s.request.prompt.begin(), s.request.prompt.end() - 1);
-        s.pos = total; s.token = (int32_t) s.request.prompt.back(); s.active = true;
+        s.pos = total; s.token = (int32_t) s.request.prompt.back(); s.active = true; s.reading = false;
         if (adm) return step(err); // control lines return after the admission's first token
         while (s.active && !quit_) if (!step(err)) return false;
         return true;
@@ -234,7 +252,7 @@ public:
                 if (!lines_.empty()) { line = std::move(lines_.front()); lines_.pop_front(); }
                 else if (eof_) break;
             }
-            if (!line.text.empty() ? !request(line, err) : !step(err)) { serve_print("ERR %s\n", err.c_str()); return 1; }
+            if (!line.text.empty() ? !request(line, err) : !step(err)) { fail(err); return 1; }
         }
         for (int b = 0; b < (int) slots_.size(); ++b) if (slots_[(size_t) b].active) finish(b, "cancel");
         return 0;
