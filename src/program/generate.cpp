@@ -3749,6 +3749,24 @@ int lamina::program::run(int argc, char** argv) {
             if (!o.mtp.empty()) { batch_mtp[(size_t) b]->set_prompt_len((int64_t) r.prompt.size()); batch_mtp[(size_t) b]->set_sampling(r.sampling); }
             return true;
         };
+        // LAMINA_BATCH_SLOT_RESUME=1: a request whose prompt extends exactly what the slot's sessions hold (the fed
+        // tokens of its last text-only request, FlashBatchServe keeps them) continues those sessions: no reset, only
+        // the rest of the prompt is read. The server promotes a lone request into a slot with its prompt and what it
+        // generated; without this the slot read all of it again (253,947 tokens in one test). The K/V, the GDN state, the
+        // indexer and the drafter's K/V are the ones the stream was decoding with. Text only: identity positions.
+        if (const char* rv = std::getenv("LAMINA_BATCH_SLOT_RESUME"); rv != nullptr && rv[0] == '1' && rv[1] == '\0' && !kvg.on)
+            ops.resume = [&](int b, const lamina::program::FlashRequest& r, std::string& e) {
+                slot_stage[(size_t) b] = SlotStage{};
+                if (!r.image_file.empty()) { e = "a resumed slot takes text only"; return false; }
+                requests[(size_t) b] = &r;
+                image_rows[(size_t) b].assign(r.prompt.size(), nullptr);
+                images[(size_t) b].clear();
+                if (!o.mtp.empty()) {
+                    batch_mtp[(size_t) b]->set_prompt_len((int64_t) r.prompt.size());
+                    batch_mtp[(size_t) b]->set_sampling(r.sampling);
+                }
+                return true;
+            };
         ops.prefill = [&](int b, int64_t from, int64_t n, std::string& e) {
             if (kvg_failed) { e = "the elastic K/V failed earlier; the expert tier may be half-changed"; return false; }
             if (kvg.on && from == 0) {

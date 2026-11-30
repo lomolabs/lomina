@@ -732,6 +732,15 @@ void LaminaEngine::generate_batched(const std::vector<int32_t>& ids, int64_t max
                     carry_leg(carry, tl_last);   // #1869: the slot's admission and BDONE replace these figures
                     prompt = ids;                // promoted: it continues in a batch slot from here
                     prompt.insert(prompt.end(), out.begin(), out.end());
+                    // LAMINA_BATCH_SLOT_RESUME=1: the engine ran the solo leg in its slot 0, whose sessions hold this
+                    // stream; held there, pick_slot gives slot 0 back to it and the engine resumes instead of reading
+                    // the whole prompt again (another request's prompt does not start with it and prefers a free slot)
+                    if (const char* rv = std::getenv("LAMINA_BATCH_SLOT_RESUME");
+                        rv != nullptr && std::string(rv) == "1" && prompt.size() > 1) {
+                        std::lock_guard<std::mutex> lk(slot_mu_);
+                        if (!slot_busy_->empty() && !(*slot_busy_)[0])
+                            (*slot_held_)[0] = std::vector<int32_t>(prompt.begin(), prompt.end() - 1);
+                    }
                 }
             }
             json* live = nullptr;

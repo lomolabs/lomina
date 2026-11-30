@@ -251,8 +251,71 @@ void multi_draft_scenario(int nslots, int max_drafts, int64_t max_new, int64_t e
                 nslots,max_drafts,(long long)max_new,(long long)eos_token,windows,max_window);
 }
 
+
+// LAMINA_BATCH_SLOT_RESUME: a prompt that extends exactly what a slot's sessions hold resumes them (no reset) and only
+// the rest is read; anything else is prepared and read from the start, as without the option.
+void resume_scenario(bool with_resume) {
+    struct Channel {
+        std::mutex m; std::condition_variable cv; std::deque<std::string> input; bool ended=false; std::string output;
+        void push(std::string s) { std::lock_guard<std::mutex> l(m); input.push_back(std::move(s)); cv.notify_all(); }
+    } c;
+    ServeIo io; io.in_process=true;
+    io.read_line=[&](std::string& s) { std::unique_lock<std::mutex> l(c.m); c.cv.wait(l,[&]{return c.ended||!c.input.empty();});
+        if(c.input.empty())return false;
+        s=std::move(c.input.front());
+        c.input.pop_front();
+        return true; };
+    io.end_input=[&] { std::lock_guard<std::mutex> l(c.m);c.ended=true;c.cv.notify_all(); };
+    int dones=0;
+    io.write=[&](std::string_view s) { c.output+=s; if(s.rfind("DONE ",0)==0 && ++dones==4)c.push("QUIT"); };
+    set_serve_io(io);
+    std::vector<int32_t> state;                       // slot 0's fed tokens, as its sessions would hold them
+    std::vector<int32_t> pending;
+    std::vector<std::string> calls;                    // prepare / resume, in order
+    std::vector<int64_t> prompt_now;                   // the request being read
+    std::vector<int64_t> first_prefill;                // per request: where its prompt read started (-1: none)
+    FlashBatchOps ops;
+    ops.prepare=[&](int b,const FlashRequest& r,std::string&) { assert(b==0); state.clear(); prompt_now=r.prompt; calls.push_back("prepare");
+        first_prefill.push_back(-1); return true; };
+    if(with_resume) ops.resume=[&](int b,const FlashRequest& r,std::string&) { assert(b==0);
+        assert(state.size()<r.prompt.size());
+        for(size_t i=0;i<state.size();++i)assert((int64_t)state[i]==r.prompt[i]);   // the held tokens are the prompt's start
+        prompt_now=r.prompt; calls.push_back("resume"); first_prefill.push_back(-1); return true; };
+    ops.prefill=[&](int b,int64_t from,int64_t n,std::string&) { assert(b==0&&from==(int64_t)state.size());
+        if(first_prefill.back()<0)first_prefill.back()=from;
+        for(int64_t i=0;i<n;++i)state.push_back((int32_t)prompt_now[(size_t)(from+i)]);
+        return true; };
+    ops.decode=[&](const int* rows,int n,const int32_t* tok,const int64_t* pos,const std::vector<FlashSlot>&,int32_t* out,std::string&) {
+        pending.clear();
+        for(int i=0;i<n;++i) { assert(rows[i]==0); assert(pos[i]==(int64_t)state.size()+(int64_t)pending.size());
+            pending.push_back(tok[i]); out[i]=tok[i]+1; }
+        return true; };
+    ops.commit=[&](const int* keep,std::string&) { for(int i=0;i<keep[0];++i)state.push_back(pending[(size_t)i]); return true; };
+    ops.draft=[&](int,int,int,int64_t,int,const int32_t*,int,int32_t*,int& n_out,std::string&) { n_out=0; return true; };
+    // 1: a first request; it generates 6,7,8 and holds 1..7 (the last pick, 8, is not fed)
+    c.push("GEN 3 1,2,3,4,5");
+    // 2: the server's promotion of a lone request: its prompt and what it generated -> resume, nothing to read
+    c.push("GEN 2 1,2,3,4,5,6,7,8");
+    // 3: a prompt that extends what slot 0 holds (1..9 fed after request 2) -> resume, read only from 9
+    c.push("GEN 1 1,2,3,4,5,6,7,8,9,10,11,12");
+    // 4: a different conversation -> prepared and read from the start
+    c.push("GEN 1 7,7,7,7");
+    FlashBatchServe serve(1,4096,1000,4,false,{},std::move(ops),serve_io());
+    assert(serve.run()==0);
+    if(with_resume) {
+        assert((calls==std::vector<std::string>{"prepare","resume","resume","prepare"}));
+        assert(first_prefill[0]==0 && first_prefill[1]==-1 && first_prefill[2]==9 && first_prefill[3]==0);
+    } else {
+        assert((calls==std::vector<std::string>{"prepare","prepare","prepare","prepare"}));
+        assert(first_prefill[0]==0 && first_prefill[1]==0 && first_prefill[2]==0 && first_prefill[3]==0);
+    }
+    assert(c.output.find("T 6\nT 7\nT 8\n")!=std::string::npos);
+    std::printf("PASS slot resume=%d: %s\n", with_resume?1:0, with_resume?"held prefix resumed, only the rest read":"unchanged");
+}
+
 int main() {
     scenario(false); scenario(true);
+    resume_scenario(false); resume_scenario(true);
     multi_draft_scenario(1, 3, 61, -1, false);
     multi_draft_scenario(1, 7, 61, -1, false);
     multi_draft_scenario(2, 3, 61, -1, false);

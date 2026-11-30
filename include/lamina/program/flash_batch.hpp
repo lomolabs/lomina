@@ -10,6 +10,7 @@
 #include <charconv>
 #include <condition_variable>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <deque>
 #include <functional>
@@ -54,11 +55,17 @@ struct FlashBatchOps {
     std::function<bool(int, int, int, int64_t, int, const int32_t*, int, int32_t*, int&, std::string&)> draft;
     /// Optional: the slot's own decode-stage figures as space-separated key=value fields for its BDONE line.
     std::function<std::string(int)> report;
+    /// Optional (LAMINA_BATCH_SLOT_RESUME=1): prepare a request whose prompt extends exactly what the slot's sessions
+    /// already hold (the fed tokens of its last text-only request) WITHOUT resetting them; only the rest is prefilled.
+    /// The server promotes a lone (solo) request into a slot with its prompt and what it generated: slot 0 holds that.
+    std::function<bool(int, const FlashRequest&, std::string&)> resume;
 };
 
 class FlashBatchServe {
     using Clock = std::chrono::steady_clock;
     std::vector<FlashSlot> slots_;
+    std::vector<std::vector<int32_t>> held_;   // per slot: the fed tokens its sessions hold (keep_held)
+    std::vector<bool> held_ok_;
     FlashBatchOps ops_;
     const ServeIo& io_;
     int64_t context_, vocab_, chunk_;
@@ -83,8 +90,17 @@ class FlashBatchServe {
         return quit_ || stop_epochs_[(size_t) b] != s.cancel_epoch ||
             ((admission || s.solo || s.admitting) && stop_epoch_ != s.stop_epoch);
     }
+    // The fed tokens a slot's sessions hold after its last request (exactly positions [0, history.size())), kept only
+    // for a text-only request that ended normally: a later prompt that extends them resumes instead of re-reading.
+    void keep_held(int b, const char* why, bool fatal) {
+        const FlashSlot& s = slots_[(size_t) b];
+        const std::string w = why ? why : "";
+        held_ok_[(size_t) b] = !fatal && s.request.image_file.empty() && (w == "stop" || w == "length" || w == "cancel");
+        if (held_ok_[(size_t) b]) held_[(size_t) b] = s.history; else held_[(size_t) b].clear();
+    }
     void finish(int b, const char* why, const std::string& error = {}, bool fatal = false) {
         FlashSlot& s = slots_[(size_t) b];
+        keep_held(b, why, fatal);
         const std::string note = std::string(fatal ? " engine_fatal=1" : "") +
             (error.empty() ? "" : " error_hex=" + terminal_error_hex(error));
         if (s.solo || s.admitting) serve_print("DONE %lld %zu %.3f %.3f %s 0 0 0 0 0%s\n", (long long) s.produced,
@@ -176,7 +192,7 @@ class FlashBatchServe {
                     s.request.prompt.size(), s.prompt_ms, ms(s.decoded), why ? why : "length");
                 serve_print("BADM %d %d\n", b, why ? 0 : 1);
                 s.admitting = false;
-                if (why) s.active = false;
+                if (why) { keep_held(b, why, false); s.active = false; }
             } else if (why) finish(b, why);
         }
         return true;
@@ -223,12 +239,23 @@ class FlashBatchServe {
         if (r.prompt.empty() || r.prompt.size() > (size_t) context_ || r.max_new > context_ - (int64_t) r.prompt.size()) {
             serve_print("ERR invalid prompt, vocabulary id, or per-slot context limit\n"); return true;
         }
+        // the slot's sessions hold exactly the start of this prompt: resume them and read only the rest (opt-in)
+        const std::vector<int32_t>& held = held_[(size_t) b];
+        const int64_t reuse = ops_.resume && !image && held_ok_[(size_t) b] && !held.empty() && held.size() < r.prompt.size() &&
+                                      std::equal(held.begin(), held.end(), r.prompt.begin(),
+                                                 [](int32_t h, int64_t t) { return (int64_t) h == t; })
+                                  ? (int64_t) held.size() : 0;
+        held_ok_[(size_t) b] = false; held_[(size_t) b].clear();   // from here on the slot belongs to this request
         FlashSlot& s = slots_[(size_t) b]; s = FlashSlot{}; s.request = std::move(r);
         s.stop_epoch = queued.stop_epoch; s.cancel_epoch = queued.cancel_epochs[(size_t) b];
         s.started = Clock::now(); s.solo = !adm; s.admitting = adm; s.reading = true;
-        if (!ops_.prepare(b, s.request, err)) { s.reading = s.admitting = false; serve_print("ERR %s\n", err.c_str()); err.clear(); return true; }
+        if (!(reuse ? ops_.resume(b, s.request, err) : ops_.prepare(b, s.request, err))) {
+            s.reading = s.admitting = false; serve_print("ERR %s\n", err.c_str()); err.clear(); return true;
+        }
+        if (reuse) std::fprintf(stderr, "lamina batch: slot %d resumes %lld held tokens of a %zu-token prompt\n", b,
+                                (long long) reuse, s.request.prompt.size());
         const int64_t total = (int64_t) s.request.prompt.size() - 1;
-        for (int64_t p0 = 0; p0 < total;) {
+        for (int64_t p0 = reuse; p0 < total;) {
             if (cancelled(b, s, true)) break;
             const int64_t n = std::min(chunk_, total - p0);
             if (!ops_.prefill(b, p0, n, err)) return false;
@@ -255,7 +282,8 @@ class FlashBatchServe {
 public:
     FlashBatchServe(int slots, int64_t context, int64_t vocab, int64_t chunk, bool mtp,
                     std::vector<int64_t> eos, FlashBatchOps ops, const ServeIo& io, int max_drafts = 1)
-        : slots_((size_t) slots), ops_(std::move(ops)), io_(io), context_(context), vocab_(vocab),
+        : slots_((size_t) slots), held_((size_t) slots), held_ok_((size_t) slots, false), ops_(std::move(ops)), io_(io),
+          context_(context), vocab_(vocab),
           chunk_(std::max<int64_t>(1, chunk)), eos_(std::move(eos)), mtp_(mtp),
           max_drafts_(std::clamp(max_drafts, 1, FlashSlot::kMaxDrafts)) {}
     int run() {
