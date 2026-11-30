@@ -1,6 +1,7 @@
 // src/core/expert_source.cpp - the adapter.  See the header for the three clauses of the contract.
 #include "lamina/core/expert_source.hpp"
 #include "lamina/core/second_gpu.hpp"
+#include "lamina/core/expert_activation.hpp"
 #include "lamina/artifact/gguf_reader.hpp"
 #include "lamina/kernels/cpu/expert_layout.hpp"
 
@@ -298,15 +299,30 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     void (*submit2)(void*) = [](void* p) {
         Submit2& s = *(Submit2*) p;
         GpuPlanSink& S = *s.d->plan;
-        // the layer's gate/up activations as the tiers' kernels take them: Q8_K rows under --expert-math exact on a
-        // K-quant layer, else q8_1
+        // Match the selected GPU arithmetic contract: exact K-quants take
+        // Q8_K, exact Q8_0 takes native CPU Q8_0, and the fast path takes Q8_1.
         const auto& nf = lamina::kernels::cpu::expert_layout().fmt[(size_t) s.d->layers];
-        const bool xk = lamina::kernels::gpu_expert_act(nf.gu_act) == 15;
-        const uint8_t* xa = xk ? S.xk : S.x1;
-        const int64_t xs = xk ? S.xk_stride : (int64_t) (lamina::kernels::cpu::H / 32) * 36;
+        const int activation = lamina::kernels::gpu_expert_act(nf.gu_act);
+        ExpertActivationRows input;
+        try {
+            if (activation == 8 && (nf.gu_act != 8 || S.xk != nullptr)) {
+                throw std::invalid_argument("exact Q8_0 tier requires the native CPU activation rows");
+            }
+            // Exact Q8_0 layers already quantized these native CPU rows above,
+            // before any pool task or tier submission. S.x1 instead holds Q8_1
+            // (36 bytes/block), which an exact Q8_0 kernel must not interpret.
+            input = secondary_activation_rows(activation, nf.n_embd,
+                {S.xk, S.xk_stride},
+                {s.d->nact_multi.data(), lamina::kernels::cpu::kNativeActBytes},
+                {S.x1, (int64_t) (lamina::kernels::cpu::H / 32) * 36});
+        } catch (const std::exception& e) {
+            s.d->tier_err = e.what();
+            s.ok = false;
+            return;
+        }
         for (int t = 0; t < s.d->n_tiers && s.ok; ++t) {   // (the last tier first measured within 1.4% either way)
             if (s.n_groups[t] <= 0) continue;
-            s.ok = xa != nullptr && s.d->tiers[t].gpu->submit(s.d->layers, xa, xs, s.n_tok, s.k, s.slots[t],
+            s.ok = s.d->tiers[t].gpu->submit(s.d->layers, input.data, input.stride, s.n_tok, s.k, s.slots[t],
                                                                s.starts[t], s.entries[t], s.n_groups[t], s.out,
                                                                S.tier_flag[t], S.ring, s.d->tier_err);
             if (s.ok) S.tier_ring[t] = S.ring;

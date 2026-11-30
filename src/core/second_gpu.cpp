@@ -1,5 +1,6 @@
 // src/core/second_gpu.cpp - see include/lamina/core/second_gpu.hpp.
 #include "lamina/core/second_gpu.hpp"
+#include "lamina/core/expert_activation.hpp"
 
 #include "lamina/core/cuda_host.hpp"
 #include "lamina/kernels/cpu/expert_layout.hpp"
@@ -164,12 +165,12 @@ bool SecondGpu::graph_for(int gu_type, int d_type, int gu_act, int d_act, int gr
             // one kernel copies the plan and the activations in (a copy node costs ~15 us on this link: one each
             // made a share's rows ~10 us later); the grouped kernels read the group count from the plan and skip the
             // groups past it
-            const int64_t act_bytes = L.gu_act == 15 ? (n_embd_ / 256) * 292 : (n_embd_ / 32) * 36;
+            const int64_t act_bytes = expert_activation_row_bytes(L.gu_act, n_embd_);
             const lamina::kernels::MappedCopy in[2] = {{d_plan_, m_plan_, (int64_t) P.bytes / 4},
                                                        {d_xq_, m_x_, (max_t_ * act_bytes / 4 + 3) & ~3ll}};
             lamina::kernels::copy_from_mapped_multi(in, 2, s_);
         }
-        const int64_t xq_stride = L.gu_act == 15 ? (n_embd_ / 256) * 292 : (n_embd_ / 32) * 36;
+        const int64_t xq_stride = expert_activation_row_bytes(L.gu_act, n_embd_);
         lamina::kernels::native_expert_grouped(L, p64 + part * cap_, pi + P.starts[part], pi + part, pi + P.dst,
                                                pi + P.tok, groups, cap_, d_xq_, xq_stride, d_scratch_, d_rows_, s_);
         lamina::kernels::native_expert_rows_out(d_rows_, pi + part, pi + P.starts[part], pi + P.dst, n_embd_, cap_,
@@ -233,9 +234,15 @@ bool SecondGpu::submit(int64_t layer, const uint8_t* x, int64_t x_stride, int n_
     p64[2 * cap_ + 2] = ng[1] > 0 ? (unsigned long long) flag : 0;
     const auto& f = lamina::kernels::cpu::expert_layout().fmt[(size_t) layer];
     const int gu_act = lamina::kernels::gpu_expert_act(f.gu_act), d_act = lamina::kernels::gpu_expert_act(f.d_act);
-    const int64_t act_bytes = gu_act == 15 ? (n_embd_ / 256) * 292 : (n_embd_ / 32) * 36;
-    for (int t = 0; t < n_tok; ++t)
-        std::memcpy(h_x_ + (size_t) t * act_bytes, x + (size_t) t * x_stride, (size_t) act_bytes);
+    try {
+        // ev_ completed above, so no earlier GPU graph still reads h_x_. Copy
+        // all source rows now, before returning to the pool/next layer, then the
+        // graph reads only this tier's staging with the same packed row width.
+        copy_expert_activation_rows(h_x_, max_t_, {x, x_stride}, n_tok, gu_act, n_embd_);
+    } catch (const std::exception& e) {
+        err = std::string("second GPU: ") + e.what();
+        return false;
+    }
     DeviceScope scope(dev_, main_);
     cudaGraphExec_t own = nullptr, pre = nullptr;
     if ((ng[0] > 0 && !graph_for(f.gu_type, f.d_type, gu_act, d_act, bucket(ng[0]), 0, true, own, err)) ||
