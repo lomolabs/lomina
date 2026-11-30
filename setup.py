@@ -118,7 +118,7 @@ QWEN38_27B_MMPROJ = File("qwen38_27b", "mmproj-F16.gguf", "models/qwen38-27b-UD-
 # BF16 one: ISTA-DASLab's mmproj-Qwen3.8-Flash-Next-BF16.gguf through tools/mmproj_q8.py, published with the draft layer
 FLASH_MMPROJ = File("draft", "mmproj-Qwen3.8-Flash-Next-Q8_0.gguf", "models/mmproj/mmproj-Qwen3.8-Flash-Next-Q8_0.gguf",
                     616703328, "2486a2e7bd834a0494fd1f5b324f66b78f7836cb0c6644b090be7ed1c58527c3")
-# The MTP draft layer of both Flash-Next quants (the repository's README describes it)
+# The MTP draft layer of both Flash-Next quants (LAMINA.md, upstream's README, describes it)
 DRAFT = [
     File("draft", name, f"mtp/rt-distilled/{name}", size, sha)
     for name, size, sha in (

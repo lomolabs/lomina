@@ -2,10 +2,11 @@
 
 ## Reporting a vulnerability
 
-Report what should stay private until it is fixed through GitHub's private vulnerability reporting: the repository's
-**Security** tab, **Report a vulnerability**. Say what you found, how to reproduce it (the request, the config keys
-involved, the commit) and what an attacker gains. Findings that are safe to discuss in public can go to an
-[issue](https://github.com/eddoursul/Lamina/issues). Fixes go into `main`.
+Lomina is lomo.dev's fork of Lamina. Report a vulnerability in Lomina to lomo.dev through the
+[contact form](https://lomo.dev/contact/) and keep it private until it is fixed. Say what you found, how to
+reproduce it (the request, the config keys involved, the commit) and what an attacker gains. When it is in code
+that Lomina takes from Lamina unchanged ([docs/PATCHES.md](docs/PATCHES.md) lists what Lomina changed), report it to
+[Lamina](https://github.com/eddoursul/Lamina) as well. Fixes go into `main`.
 
 ## What the server exposes
 

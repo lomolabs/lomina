@@ -1,6 +1,6 @@
 # Setup
 
-What a PC needs: [the README](../README.md#what-you-need). This page covers what setup does, the release binaries, the
+What a PC needs: [Lamina's README](../LAMINA.md#what-you-need). This page covers what setup does, the release binaries, the
 config it writes, the GPUs, the engine options worth knowing, Qwen3.6-35B-A3B and Qwen3.8-27B, and Docker.
 
 ## Setup
@@ -70,6 +70,7 @@ MSVC; nvcc keeps MSVC's cl): Visual Studio's "C++ Clang Compiler for Windows" or
 
 ## Release binaries
 
+These are Lamina's releases, without Lomina's changes; Lomina has no binary releases, so build it from source.
 Each [release](https://github.com/eddoursul/Lamina/releases) has the programs built for Windows and Linux, on x64 and
 arm64, in two downloads a platform:
 
@@ -98,7 +99,7 @@ runtime archive they take the CUDA 13 libraries of the system (`LD_LIBRARY_PATH`
 native build for the PC's CPU and `--vision gpu` (the encoder with CUDA) need setup's build. The arm64 programs are
 built and their CPU tests run on each release, not yet run with a GPU.
 
-The releases come from the GitHub workflow `.github/workflows/build.yml` at a `v*` tag; it also builds every push to
+Lamina's releases come from its GitHub workflow `.github/workflows/build.yml` (not in this repository) at a `v*` tag; it also builds every push to
 `main` and every pull request, and runs the tests that need no GPU. Its steps are `.github/ci.py`'s, which runs on a PC
 the same way (`toolkit`, `build`, `test`, `package`).
 

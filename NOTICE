@@ -1,0 +1,27 @@
+Lomina, by lomo.dev (https://lomo.dev)
+Copyright (c) 2026 lomo.dev
+
+Lomina is a performance-tuned fork of Lamina (https://github.com/eddoursul/Lamina), which is a fork of Strata
+(https://github.com/Niko1221/Strata). Lamina and Strata are MIT-licensed. LICENSE ("Copyright (c) 2026 Niko1221 and
+the Strata contributors") is upstream's file, unchanged, and applies to the whole work. Lomina is not affiliated with
+or endorsed by the Lamina or Strata authors.
+
+Lamina's files come from its commit 26052602f00aa4339fd5b26076e6e3a73a852b28, imported as one commit. Upstream's CI
+workflow and a few passages of documentation and comments are left out; LAMINA.md is upstream's README, unchanged.
+
+Lomina's changes, by lomo.dev, are provided under the same MIT License:
+  - the 70 commits between the import commit and the release commit: the 67 of the engine series and three after
+    it;
+  - README.md, docs/PATCHES.md, docs/figures/ and this file;
+  - short edits that point readers to Lomina or to LAMINA.md: SECURITY.md, CONTRIBUTING.md, docs/SETUP.md,
+    docs/USING.md and four scripts in examples/.
+
+Third-party code:
+  - ggml / llama.cpp (MIT License, Copyright (c) 2023-2026 The ggml authors). The build fetches llama.cpp at commit
+    3cf03257f219afbe7334045ff7c6a06ac68c627d; third_party/ggml/ and src/server/vendor/ carry its license as upstream
+    ships them. Lomina's exact GPU expert dots use the helpers upstream transcribed from llama.cpp's vecdotq.cuh
+    (src/kernels/cuda/iq_dot.cuh).
+  - Every other third-party notice in the tree is upstream's and unchanged.
+
+Model weights are not included or redistributed. Qwen3.8-Flash-Next and its GGUF quantizations are subject to their
+publishers' licenses.

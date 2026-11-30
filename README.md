@@ -1,141 +1,217 @@
-# Lamina
+# Lomina
 
-Lamina runs [Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next), a 125-billion-parameter
-mixture-of-experts model, on one PC with NVIDIA GPUs and plenty of RAM, and
-[Qwen3.6-35B-A3B](https://huggingface.co/Qwen/Qwen3.6-35B-A3B) and
-[Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) on one GPU or a few. It serves them through the OpenAI and
-Anthropic APIs and its own web app, for chat, coding agents and pictures.
+Lomina is [lomo.dev](https://lomo.dev)'s tuned fork of [Lamina](https://github.com/eddoursul/Lamina). It serves
+Qwen3.8-Flash-Next, a mixture-of-experts model with 125 billion parameters besides its per-layer embedding tables, as
+two or four full-context streams on a ThinkStation P920 announced in 2017, with an RTX 3090 (24 GB) and an RTX 3060
+(12 GB). Consumer cards, no NVLink between them. We measured it against llama.cpp on the same weights.
 
-The experts live in RAM and run where it is fastest: the GPUs keep the ones the model uses most and the CPU computes
-the rest beside them. Each step decodes several tokens at once: a draft layer proposes them and one pass of the model
-checks them all, so the text is the model's own. How it works: [docs/HOW_IT_WORKS.md](docs/HOW_IT_WORKS.md).
+**[Read the report](https://perf.lomo.dev/notes/system-performance-workbench/)** |
+[PDF](https://perf.lomo.dev/downloads/system-performance-workbench.pdf) |
+[All patches](docs/PATCHES.md) |
+[lomo.dev](https://lomo.dev) |
+[Work with us](https://lomo.dev/contact/)
 
-Lamina is a fork of [Strata](https://github.com/Niko1221/Strata) by Niko1221 and its contributors. Since 2026-10-29 it
-follows its own course: NVIDIA GPUs only, extra GPUs as further expert tiers, and a draft layer trained on the engine's
-own output. Its speeds against llama.cpp and Strata on one PC are in [docs/COMPARISON.md](docs/COMPARISON.md).
+[![One stream against llama.cpp --fit: decode speed and energy per output token](docs/figures/t45-llamacpp-ratios-wide.svg)](https://perf.lomo.dev/notes/system-performance-workbench/#against-llama-cpp)
 
-## What you need
+*One stream, the same box and weights, against llama.cpp --fit, the faster llama.cpp setup that loaded. MTP drafts on
+our side only. The report calls this engine Lamina, its upstream's name; it is the build in this repository.*
 
-- **An NVIDIA GPU** of compute capability 8.0 or newer (RTX 30, 40 or 50 series, or the workstation cards of those
-  generations), with a driver for CUDA 13. The model runs on one GPU that nothing else uses: no display, no other
-  program. Up to three more GPUs become further expert tiers, and these may drive the display. The engine is developed
-  on an RTX 3090 (24 GB), with an RTX 5070 Ti (16 GB) and a second RTX 3090 as tiers. A smaller card holds fewer
-  experts and runs slower. Qwen3.6-35B-A3B and Qwen3.8-27B take more GPUs differently: their layers are split over the
-  fewest that hold the whole model. Qwen3.8-27B, a dense model, needs ~36 GB of VRAM at its full context (262,144
-  tokens, K and V in 8 bits): two GPUs, such as a 24 GB and a 16 GB one.
-- **RAM** for the experts, which are pinned while the model runs:
+Better hardware was not an option for this box, so we tuned the software and the Linux system instead. The hard part
+is keeping two unequal GPUs and the CPU busy at the same time. The speed and memory changes sit behind environment
+switches that are off by default.
 
-  | Model file | RAM taken | Download |
-  | --- | --- | --- |
-  | Qwen3.8-Flash-Next, ISTA-DASLab's GSQ-RCO IQ3_S | ~53 GB | ~86 GB |
-  | Qwen3.8-Flash-Next, unsloth's UD-Q4_K_XL | ~81 GB | ~114 GB |
-  | Qwen3.6-35B-A3B, unsloth's UD-Q4_K_XL | ~22 GB on one GPU, ~2 GB split over GPUs that hold it | ~24 GB |
-  | Qwen3.8-27B, unsloth's UD-Q6_K_M | ~2 GB | ~24 GB |
+## Results
 
-  The engine also runs unsloth's other Flash-Next quants, all but UD-IQ1_S and BF16: UD-IQ1_M, UD-Q2_0, UD-IQ2_XS,
-  UD-Q2_K_XL, UD-IQ3_XXS, UD-Q3_K_XL, UD-IQ4_XS, UD-Q5_K_XL, UD-Q6_K_XL and Q8_0, whose experts take ~35 GB (UD-IQ1_M)
-  to ~128 GB (Q8_0) of RAM, and [Agention's Gyro-L](https://huggingface.co/agentionai/Qwen3.8-Flash-Next-Gyro-GGUF).
-  Setup downloads none of them: [docs/SETUP.md](docs/SETUP.md) says how to run one. The engine compares the experts
-  with the PC's RAM before it loads them: it stops when they do not fit, and warns when little would be left.
+| What | Result |
+| --- | --- |
+| Precision | routed experts from 4-bit to 6-bit (gate and up 4.5 to 6.56 bits per weight, down 6.0 to 8.5; Unsloth's UD-Q4_K_XL to UD-Q6_K_XL), on 16 cores where our Strata build ran 4-bit on 36 |
+| Accuracy | Q6 minus Q4 is +0.1 points over 4,791 paired items in seven suites (95% CI -0.45 to +0.63): no measurable difference |
+| Two streams | +85% throughput on 60% fewer cores: 102.5 and 103.6 tok/s on 16 cores, against 55.6 tok/s for our first 40-core configuration and +15% over our best 40-core result, 6-bit both times |
+| Four streams | 126.8 tok/s together, 1.41x our Strata build's one stream, on 16 cores instead of 36; cached second turns of four 32K conversations, the first turns 18.2 tok/s (two different measuring setups) |
+| Against llama.cpp | one stream decodes 3.87x to 4.73x faster than llama.cpp --fit, same file, cores and power caps; 4.70x and 4.73x on the like-for-like 4K prompt; MTP drafts on our side only |
+| Energy | 2.17x to 7.38x less energy per output token than llama.cpp --fit, prompt read included; MTP drafts on our side only |
+| Close to llama.cpp | the same top next token as llama.cpp --fit at 97.75% of positions; mean KL divergence 0.0038 nats (a lower bound), where llama.cpp's own two placements differ by 0.0020 |
+| Same output | 0 skipped experts; 797 temperature-0 answers compared at different numbers of requests in flight, from 1 to 5: all byte-identical |
 
-- **An SSD**: Flash-Next reads a 28.8 GB table of per-layer embeddings from the model file at every token.
-- **A 64-bit x86 CPU with AVX2** (AVX-512 is used when it is there), or a 64-bit Arm CPU with Armv8.2's dot product
-  and FP16 instructions, where the experts run on ggml's dot products (built and its CPU tests run, not yet run with a
-  GPU). The CPU computes the experts no GPU holds, so its cores and the RAM's bandwidth set much of the speed.
-- **Windows 10 / 11 or Linux**, and Python 3.10 or newer for setup.
-- **To build:** the CUDA toolkit 13.0 or newer, Visual Studio 2022's C++ tools (Windows; on Arm also LLVM's clang-cl)
-  or GCC (Linux), and Git. The [releases](https://github.com/eddoursul/Lamina/releases) have the programs built for
-  RTX 30, 40 and 50 GPUs.
+The conditions behind each line are in the report. "Exact" in this repository means: on the checked cases, at
+temperature 0, the engine gives its reference output byte for byte. "Exact math" and `--expert-math exact` below mean
+something narrower: an expert gives the same bits on either GPU and on the CPU. Some GPU files are built with fast math, to match
+llama.cpp's CUDA arithmetic. The int8 KV cache and the BF16 read of the mixing matrices do round; the report measures
+both.
 
-## Install
+[![What went up: bits per weight in the three weight groups that differ between the two files](docs/figures/p1-precision-up-wide.svg)](https://perf.lomo.dev/notes/system-performance-workbench/#results)
+
+## The box
+
+- Lenovo ThinkStation P920: 2x Xeon Gold 6138 (40 cores), six DDR4-2400 channels per socket
+- RTX 3090 24 GB and RTX 3060 12 GB on PCIe 3.0, no NVLink
+- 16 of the 40 cores for the engine, 8 per socket; the other 24 run other work
+- GPU power capped about 12% below stock, 460 of 520 W
+- Model: Qwen3.8-Flash-Next, Unsloth's UD-Q6_K_XL
+
+## What we changed in the engine
+
+67 commits on upstream Lamina commit
+[26052602](https://github.com/eddoursul/Lamina/commit/26052602f00aa4339fd5b26076e6e3a73a852b28), the engine the report
+measured, and three after the series: a format fix in a test tool that a CodeQL scan found, a log line, and docs
+brought up to date. Each one is listed, with a link, in [docs/PATCHES.md](docs/PATCHES.md). From commit 17 on, most
+commit messages explain the change and why the output stays exact; the first 16 carry a subject line only.
+
+- **Exact math on both GPUs and the CPU.** Exact contracts for the Q6_K and Q8_0 expert layers of the 6-bit file, so an
+  expert gives the same bits on either GPU and on the CPU. GPU expert dots from word loads and dp4a
+  (`LAMINA_EXACT_DP4A`).
+- **The CPU expert pool and memory placement.** The expert arena on 2 MiB huge pages (`LAMINA_ARENA_HUGEPAGES`), split
+  per NUMA node with each node's experts drained locally (`LAMINA_ARENA_NUMA_SPLIT`), software prefetch in the CPU
+  expert kernels with an exact Q6_K row kernel (`LAMINA_KQ_PREFETCH`), and the spare core running a pool worker
+  (`LAMINA_POOL_NO_SPARE`).
+- **Batch slots for two and four streams.** Isolated batch slots with fair prompt scheduling (`--batch`), MTP drafts
+  per slot, and slots that share one copy of the draft weights (`LAMINA_BATCH_MTP_SHARE`).
+- **Two GPU lanes.** A batch window split at the slot boundary (`LAMINA_BATCH_SPLIT`), its two halves run side by side
+  on two GPU lanes (`LAMINA_BATCH_CONCURRENT`), and three- and four-slot windows split too
+  (`LAMINA_BATCH_SPLIT_MULTI`).
+- **Prompt reuse across chat turns.** A slot resumes what it already holds (`LAMINA_BATCH_SLOT_RESUME`) and restores a
+  turn checkpoint when the next turn agrees with it (`LAMINA_BATCH_TURN_REUSE`).
+- **Two-tier K/V.** Near cells in VRAM, far cells in pinned host memory, so four full-context streams fit on two
+  consumer GPUs (`LAMINA_KV_NEAR_CELLS`, `LAMINA_KV_FAR_STAGE`, `LAMINA_KV_ZERO_BOUNDED`).
+- **Admission and long prompts.** First come, first served slot admission (`LAMINA_QUEUE_FIFO`) and decode windows
+  inside a long prompt read (`LAMINA_PREFILL_YIELD_MS`).
+- **Non-finite windows.** A non-finite batch window is replayed, isolated and resumed, and never continued from a
+  replay (`LAMINA_BATCH_NAN_RECOVER`).
+- **Stop markers.** A stop marker's text waits for the next token, so a reply that would loop on the marker ends
+  (`LAMINA_MARKER_HOLD`).
+- **Counters.** Window, pool, selection and prompt-chunk counters, all diagnostics only.
+
+Some fixes and server changes in the series apply without a switch.
+
+[![Two streams, step by step, from the first configuration to the current profile](docs/figures/r2-two-stream-steps-wide.svg)](https://perf.lomo.dev/notes/system-performance-workbench/#the-method)
+
+The report runs two profiles: q6-dual (two streams) and q6-quad (four streams).
+
+| Change | Switch | q6-dual | q6-quad |
+| --- | --- | --- | --- |
+| Exact GPU expert dots from word loads and dp4a | `LAMINA_EXACT_DP4A` | 4 | 4 |
+| Expert arena on 2 MiB transparent huge pages | `LAMINA_ARENA_HUGEPAGES` | 1 | 1 |
+| Expert arena split per NUMA node, each node's experts drained locally | `LAMINA_ARENA_NUMA_SPLIT` | 1 | 1 |
+| Software prefetch in the CPU expert kernels, exact Q6_K row kernel | `LAMINA_KQ_PREFETCH` | 1 | 1 |
+| The spare core runs a pool worker | `LAMINA_POOL_NO_SPARE` | 1 | 1 |
+| Batch slots share the MTP draft weights | `LAMINA_BATCH_MTP_SHARE` | 1 | 1 |
+| Slot resume and multi-turn prompt reuse | `LAMINA_BATCH_SLOT_RESUME`, `LAMINA_BATCH_TURN_REUSE` | 1 | 1 |
+| Split batch windows on two GPU lanes | `LAMINA_BATCH_SPLIT`, `LAMINA_BATCH_CONCURRENT` | 1 | 1 |
+| Split three- and four-slot windows too | `LAMINA_BATCH_SPLIT_MULTI` | | 1 |
+| First come, first served slot admission | `LAMINA_QUEUE_FIFO` | | 1 |
+| Decode windows inside a long prompt read | `LAMINA_PREFILL_YIELD_MS` | | 500 |
+| Two-tier K/V: near cells in VRAM, far cells in pinned host memory | `LAMINA_KV_NEAR_CELLS` | | 32768 |
+| The far stage and bounded zeroing for the two-tier K/V | `LAMINA_KV_FAR_STAGE`, `LAMINA_KV_ZERO_BOUNDED` | | 1 |
+| Recover from a non-finite batch window | `LAMINA_BATCH_NAN_RECOVER` | | 1 |
+| A stop marker's text waits for the next token | `LAMINA_MARKER_HOLD` | 1 | 1 |
+
+Both profiles also set upstream's `LAMINA_KQ256` and `LAMINA_POOL_FUSED`. In the series but not in these profiles,
+among others: elastic K/V per slot (`LAMINA_BATCH_KV_GROW`), overlapped drafts (`LAMINA_BATCH_CYCLE`), finer pool parts
+(`LAMINA_POOL_DOWN_SPLIT`), FP32 GDN correction (`LAMINA_GDN_FP32_CORRECTION`), the lane fallbacks
+(`LAMINA_BATCH_CONCURRENT_MIN_ROWS`, `LAMINA_BATCH_NAN_FALLBACK`) and the counters (`LAMINA_BATCH_STATS`,
+`LAMINA_BATCH_NANSCAN`, `LAMINA_KV_SEL_STATS`, `LAMINA_PREFILL_TIMING`).
+
+Longer write-ups: [FLASH_BATCH](docs/FLASH_BATCH.md), [CONCURRENCY](docs/CONCURRENCY.md),
+[KV_TIERS](docs/KV_TIERS.md), [MARKER_HOLD](docs/MARKER_HOLD.md),
+[NUMERICAL_REFERENCE](docs/NUMERICAL_REFERENCE.md). Where a write-up has a status line, it says which profile turns
+the switch on; the measured numbers are in the report.
+
+## What we changed in Linux
+
+The host settings are not in the repository; the NUMA split and the huge pages above also need their engine
+switches. The report measures most of them with A/B runs interleaved in one session. Pinning ran once per server start
+and is reported as a range, interrupt placement is a count, and the power caps are a setting without a measured
+effect.
+
+- Thread pinning: the engine on 16 of the 40 cores, 8 per socket.
+- NUMA placement: each socket's threads read memory local to that socket, together with the engine's NUMA split.
+- Huge pages: how the kernel backs the expert arena, and what page walks cost without them.
+- Hardware prefetchers kept on: switching them off on the engine cores costs 12.2-17.3% of decode speed.
+- Interrupts: GPU interrupt handlers run on cores other than the engine's.
+- GPU power caps about 12% below stock.
+
+## How we tested
+
+**The exactness rule.**
+
+- Temperature-0 output stays byte-identical by default. Every switch is off by default, and with a switch unset its
+  new code does not run.
+- Placement and memory switches (huge pages, the NUMA split, the spare core, shared draft weights) change no value.
+  Each expert row is still computed whole, and the host adds the rows in a fixed order.
+- Switches that compute the same values another way must give the same bits. `kq_parity` checks the prefetching CPU
+  kernels bit for bit; for the dp4a GPU dots, `native_expert_parity --bench` prints output hashes to compare by hand.
+- Every speed change is checked against temperature-0 output hashes of a reference set before it goes into a profile.
+- Turn reuse and slot resume are a possible exception: on an earlier build, long follow-up turns resumed from
+  saved state differed from a cold re-read of the same conversation in 7 of 8 conversations. The two sides also
+  differed in build and settings, and the cause is not isolated.
+- The marker hold ends a reply that would loop on a stop marker; every other reply stays byte-identical.
+- Our profiles run upstream's `--expert-math exact`. Upstream's default is `fast`. `LAMINA_GDN_FP32_CORRECTION` changes
+  rounding and stays out of our profiles.
+
+**Tests in the tree.** Lomina adds 22 test files under [tests/](tests/) and extends `tests/server/test_http.py`:
+CPU exactness tests (`exact_q6_test`, `rope_table_test`, `secondary_activation_test`), the K/V tiers (`kv_tier_test`,
+`kv_far_stage_test`, `kv_elastic_subset_test`, which need a GPU and exit with 77 without one), the batch scheduler
+with a recorded baseline (`flash_batch_test`, `flash_batch_combined_test`, `flash_batch_yield_test`), non-finite
+handling (`nan_recovery_test`, `nan_scan_test`, `nonfinite_retry_test`), the counters (`batch_stats_test`,
+`sel_stats_test`), the server's slot queue and admission order (`slot_queue_test`, `engine_queue_fifo_test`,
+`engine_retiring_test`, `terminal_error_test`), the MTP adapter (`test_batch_mtp_adapter.py`) and the server's HTTP
+behaviour (`test_marker_hold.py`, `test_nonfinite_retry.py`, `test_vision_cache.py`). The parity tools `kq_parity`
+and `numa_test` are in `src/kernels/cpu`.
+
+**On the box.** Temperature-0 output hashes of a reference set for every speed change; 797 answers compared at
+different numbers of requests in flight; seven accuracy suites, Q4 against Q6 (GSM8K, IFEval, MMLU-Pro, HumanEval+,
+MBPP+, BFCL, RULER); next-token agreement with llama.cpp on the same weights, teacher-forced; energy per output token
+from RAPL (each socket's package and DRAM) plus both GPUs' board power. Method and results:
+[the report](https://perf.lomo.dev/notes/system-performance-workbench/).
+
+[![Q4 against Q6, suite by suite: every interval includes zero](docs/figures/a11-accuracy-q4-q6-wide.svg)](https://perf.lomo.dev/notes/system-performance-workbench/#same-output-measured-quality)
+
+## Build and run
+
+Lomina builds and runs like Lamina. [LAMINA.md](LAMINA.md), upstream's README, has the full steps; clone this
+repository instead of upstream.
 
 ```
-git clone https://github.com/eddoursul/Lamina
-cd Lamina
-setup.bat --model iq3_s          (Windows)
-./setup.sh --model iq3_s         (Linux)
+git clone https://github.com/lomolabs/lomina
+cd lomina
+./setup.sh --model ud-q4_k_xl
 ```
 
-Setup builds the engine and the image encoder for this PC's GPUs, downloads the model's files at pinned revisions and
-checks them, prepares them, and writes a config and a launcher. `--model ud-q4_k_xl`, `--model qwen36-ud-q4_k_xl` and
-`--model qwen38-27b-ud-q6_k_m` set up the others; `--check` says what the PC has and what a model needs, without
-changing anything. Setup asks nothing and installs no system software: it names what is missing. A release's programs,
-extracted into `bin` in the clone, spare the build: `--no-build` ([docs/SETUP.md](docs/SETUP.md#release-binaries)).
-Details: [docs/SETUP.md](docs/SETUP.md).
+Setup builds the engine for this PC's GPUs and prepares the 4-bit model with a config and a launcher. Without
+`--model` it builds the engine only.
 
-## Run
+Setup does not fetch the 6-bit file. Download Unsloth's UD-Q6_K_XL GGUF of Qwen3.8-Flash-Next yourself, copy the
+generated config, name the file after `--native` and give it a port of its own
+([docs/SETUP.md](docs/SETUP.md)). Add `"--expert-math", "exact"` to the config's `args` and the switches to its `env`
+block, for example:
 
 ```
-run-iq3_s.bat                    (Windows)
-./run-iq3_s.sh                   (Linux)
+"env": {
+  "LAMINA_ARENA_HUGEPAGES": "1",
+  "LAMINA_ARENA_NUMA_SPLIT": "1",
+  "LAMINA_KQ_PREFETCH": "1",
+  "LAMINA_POOL_NO_SPARE": "1"
+}
 ```
 
-The model loads in a minute or so. Then:
+Batch slots for two or four streams: [docs/FLASH_BATCH.md](docs/FLASH_BATCH.md).
 
-- **http://127.0.0.1:8081** is the web app: chat with pictures, the monitor, settings.
-- **http://127.0.0.1:8081/v1** is the API, for any OpenAI- or Anthropic-compatible client, coding agents such as
-  Claude Code, Codex CLI, OpenCode and pi included. Chat completions, Messages, Responses and the models list are
-  there, with tool calls, streaming and pictures.
+## Scope
 
-How to connect clients, the config's keys, images, image generation, MCP tools and serving on a network:
-[docs/USING.md](docs/USING.md).
+Tuned and measured on one box: Linux, the P920, an RTX 3090 and an RTX 3060. The code builds and runs where Lamina
+does, but our switch settings come from that box. Measure on yours before you copy them.
 
-## A fixed chat template
+## Credits and license
 
-The server renders prompts with the chat template in the model's file. Lamina also carries
-[froggeric's fixed template for Qwen 3.5, 3.6 and 3.8](https://huggingface.co/froggeric/Qwen-Fixed-Chat-Templates)
-(v22.5) in `data/chat-template-froggeric-v22.5.jinja`. To enable it, add this key to the model's config,
-`lamina-<model>.json`, and start the server again:
+Lomina is a fork of Lamina by Eddoursul, which is a fork of [Strata](https://github.com/Niko1221/Strata) by Niko1221
+and its contributors. Both are MIT-licensed. This repository starts from Lamina's tree at commit
+[26052602](https://github.com/eddoursul/Lamina/commit/26052602f00aa4339fd5b26076e6e3a73a852b28), imported as one
+commit; Lamina's own history is in its repository, and [NOTICE](NOTICE) says what the import leaves out.
+[LICENSE](LICENSE) is upstream's file, unchanged. NOTICE also lists what Lomina adds and under which terms.
+Security reports: [SECURITY.md](SECURITY.md).
 
-```json
-"chat_template_file": "data/chat-template-froggeric-v22.5.jinja"
-```
+## About lomo.dev
 
-A relative path starts at the config's `cwd`. The server's log then says
-`[lamina] chat template: ...data/chat-template-froggeric-v22.5.jinja`. Remove the key to go back to the model's own
-template. A conversation's history renders as it does under the model's template but for its system turn and the warnings
-below, and a cached conversation is read again once. It has been tested on Qwen3.8-Flash-Next, on both model files.
-
-What it changes:
-
-- **The default effort.** A request that names no reasoning effort runs at `medium` instead of `xhigh`, with no effort
-  sentence in the prompt, and thinks less. `high` still means `xhigh`. A config's `"reasoning_effort": "high"` keeps
-  `xhigh` as the default.
-- **The tool instructions.** The system turn says more about how to call tools. Under a coding agent's prompt the model
-  invents fewer instructions when a conversation opens with a greeting, though not on every prompt
-  (`"short_opening_tokens"` in [docs/USING.md](docs/USING.md#behaviour) covers that case on its own).
-- **Tool errors.** A tool result the template takes for an error (from its first 120 characters: `"error":`,
-  `command not found`, a non-zero exit code, ...) gets a `⚠️ SYSTEM WARNING` line telling the model to retry differently.
-  A tool that prints such text without failing gets the line too.
-- **Tags in a message.** `<|think_off|>`, `<|think_on|>`, `<|think_low|>`, `<|think_medium|>` and `<|think_xhigh|>` in a
-  message set the thinking for that turn and the later ones, and are removed from the text.
-
-## Documentation
-
-- [docs/SETUP.md](docs/SETUP.md): setup, the configs, choosing the GPUs, Qwen3.6 and Qwen3.8-27B, Docker.
-- [docs/USING.md](docs/USING.md): the server, its API and web app, clients, pictures, image generation, MCP tools.
-- [docs/HOW_IT_WORKS.md](docs/HOW_IT_WORKS.md): the engine.
-- [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md): when something goes wrong.
-- [docs/COMPARISON.md](docs/COMPARISON.md): speeds, memory and agreement with llama.cpp, against llama.cpp and
-  Strata.
-- [examples/](examples/README.md): the configs of the PC Lamina is developed on.
-- [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md): reporting problems, pull requests, what the
-  server exposes.
-
-## License and credits
-
-Lamina is under the MIT license ([LICENSE](LICENSE)), as Strata is. Some parts carry their own: `third_party/ggml`
-(MIT, llama.cpp's), the web app's font, [Outfit](https://github.com/Outfitio/Outfit-Fonts) (SIL Open Font License 1.1,
-`src/server/web/fonts/OFL.txt`), froggeric's chat template (Apache-2.0, unmodified,
-`data/chat-template-froggeric-v22.5.LICENSE`), and what lamina-server takes from llama.cpp's checkout (its Jinja engine,
-cpp-httplib, nlohmann/json, stb_image: MIT). It builds on:
-
-- [Strata](https://github.com/Niko1221/Strata) by Niko1221 and its contributors: the engine Lamina grew from, with ideas
-  Strata took from [Splash](https://github.com/incoai/splash), [ninfer](https://github.com/Neroued/ninfer) and
-  [HyperQwen](https://github.com/syv-ai/HyperQwen).
-- [llama.cpp and ggml](https://github.com/ggml-org/llama.cpp) (MIT): the CPU and CUDA kernels it shares, the prompt
-  path's matrix products, the image encoder, the GGUF tools. Setup downloads it at a pinned commit.
-- The models: [Qwen](https://huggingface.co/Qwen)'s, under their licenses, in the quantizations of
-  [ISTA-DASLab](https://huggingface.co/ISTA-DASLab) and [unsloth](https://huggingface.co/unsloth).
-- The draft layer, [eddoursul/Lamina-Qwen3.8-Flash-Next-MTP](https://huggingface.co/eddoursul/Lamina-Qwen3.8-Flash-Next-MTP):
-  Qwen's MTP layer, its dense part trained on this engine's output, under the Qwen license.
+We do performance analysis and tuning of Linux systems and LLM inference, and we start from the hardware you have. We
+also build [Lomo CodeSecurity](https://cs.lomo.dev), a local AppSec workbench. More at [lomo.dev](https://lomo.dev);
+to work with us, use the [contact form](https://lomo.dev/contact/).

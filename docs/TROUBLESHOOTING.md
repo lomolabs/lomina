@@ -32,8 +32,8 @@ data folder is an older or damaged copy. Move it away and run setup again to dow
 RAM and locks them there for the GPUs (the server's window says when). Wait; the next starts are faster while the
 model file stays in the OS file cache.
 
-**"not enough RAM: the model's experts take ...".** The experts stay locked in RAM while the model runs (the README's
-table), and this PC's RAM cannot hold them beside the ~4 GiB the system needs. Use a smaller quant: IQ3_S takes ~28 GB
+**"not enough RAM: the model's experts take ...".** The experts stay locked in RAM while the model runs (the table in
+[LAMINA.md](../LAMINA.md)), and this PC's RAM cannot hold them beside the ~4 GiB the system needs. Use a smaller quant: IQ3_S takes ~28 GB
 less than UD-Q4_K_XL. With GPUs of ample VRAM, `--vram-pin-gib` keeps some experts there instead of in RAM. Qwen3.6's
 experts take RAM only when they do not all fit in VRAM: more GPUs (`--second-gpu`) or a shorter context avoid it.
 
