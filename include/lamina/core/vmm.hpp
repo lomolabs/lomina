@@ -19,6 +19,10 @@ uint64_t vmm_granularity();
 /// A new physical chunk on the current device (0: out of memory), and its release.
 VmmChunk vmm_chunk_new();
 void vmm_chunk_free(VmmChunk h);
+/// LAMINA_KV_NEAR_CELLS (layer.hpp, the K/V tiers): a physical chunk of the same size in pinned host memory on NUMA
+/// node `node` (CU_MEM_LOCATION_TYPE_HOST_NUMA), which the device reads and writes through the range it is mapped in.
+/// 0: not supported here (the host granularity must divide the device's) or out of memory.
+VmmChunk vmm_chunk_new_host(int node);
 
 class VmmRange {
 public:

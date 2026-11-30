@@ -180,6 +180,9 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     // ---- the layer's own K/V (dense attention: no indexer state is read), FP16 or INT8 (qsa_draft_kv_format)
     const lamina::kernels::QsaShapes s = lamina::kernels::qsa_shapes(g);
     const int64_t max_cells = ss.qsa_states[0].max_cells;
+    // the K/V tiers (LAMINA_KV_NEAR_CELLS) leave the drafter's K/V in VRAM unless LAMINA_KV_TIER_DRAFT=1: it reads its
+    // last --mtp-window cells densely every draft step, the newest cells, which a long context puts in the host tier
+    const KvTierPause draft_in_vram(!qsa_kv_tier_draft());
     const uint64_t sb = qsa_state_bytes(g, max_cells, false, qsa_draft_kv_format());
     if (cudaMalloc(&state_arena_, sb) != cudaSuccess) { err = "mtp: the K/V state does not fit"; return false; }
     if (qsa_state_init(g, max_cells, state_arena_, st_, &ss.qsa_states[0], qsa_draft_kv_format()) == 0) {

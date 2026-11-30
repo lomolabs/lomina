@@ -165,6 +165,41 @@ bool pool_grow(ElasticPool& p, int64_t cells, const std::function<VmmChunk()>& t
         }
     return mapped_all;
 }
+// ---- the K/V tiers (LAMINA_KV_NEAR_CELLS): fixed, mapped once; the ranges live as long as the process
+int64_t g_kv_tier_near = 0;
+int g_kv_tier_node = 0;
+bool g_kv_tier_draft = false, g_kv_tier_paused = false;
+uint64_t g_kv_tier_dev = 0, g_kv_tier_host = 0;
+std::vector<VmmRange*>& tier_ranges() { static auto* v = new std::vector<VmmRange*>; return *v; }
+bool tiered(int64_t max_cells) {
+    return !g_kv_elastic && !g_kv_tier_paused && g_kv_tier_near > 0 && g_kv_tier_near < max_cells;
+}
+/// One K/V array of `bytes`, its first `near_bytes` (rounded up to whole chunks) in VRAM, the rest on the host.
+uint8_t* tier_alloc(uint64_t bytes, uint64_t near_bytes) {
+    const uint64_t G = vmm_granularity();
+    auto* r = new VmmRange;
+    if (G == 0 || !r->reserve(bytes)) { delete r; return nullptr; }
+    const int64_t near = std::min<int64_t>(r->chunks(), (int64_t) ((near_bytes + G - 1) / G));
+    // map_range backs a chunk `take` cannot give with a new VRAM chunk; a far chunk must be host memory, so a host
+    // chunk that could not be had fails the whole array instead
+    bool host_short = false;
+    const auto host = [&host_short] {
+        const VmmChunk h = vmm_chunk_new_host(g_kv_tier_node);
+        host_short |= h == 0;
+        return h;
+    };
+    if (!r->map_range(0, near, [] { return (VmmChunk) 0; }) || !r->map_range(near, r->chunks(), host) || host_short ||
+        r->mapped_count() != r->chunks()) {
+        std::fprintf(stderr, "lamina: the K/V tiers could not map %lld chunks (%lld near, node %d%s)\n",
+                     (long long) r->chunks(), (long long) near, g_kv_tier_node, host_short ? ", no host chunk" : "");
+        delete r;
+        return nullptr;
+    }
+    g_kv_tier_dev += (uint64_t) near * G;
+    g_kv_tier_host += (uint64_t) (r->chunks() - near) * G;
+    tier_ranges().push_back(r);
+    return r->base();
+}
 }  // namespace
 
 void qsa_set_kv_elastic(bool enabled, int64_t init_cells) {
@@ -172,6 +207,17 @@ void qsa_set_kv_elastic(bool enabled, int64_t init_cells) {
     if (init_cells > 0) g_kv_elastic_init = init_cells;
 }
 bool qsa_kv_elastic() { return g_kv_elastic; }
+void qsa_set_kv_tiers(int64_t near_cells, int far_node, bool draft) {
+    g_kv_tier_near = near_cells > 0 && vmm_available() ? near_cells : 0;
+    g_kv_tier_node = far_node;
+    g_kv_tier_draft = draft;
+}
+bool qsa_kv_tier_draft() { return g_kv_tier_draft; }
+KvTierPause::KvTierPause(bool on) : prev(g_kv_tier_paused) { g_kv_tier_paused = prev || on; }
+KvTierPause::~KvTierPause() { g_kv_tier_paused = prev; }
+int64_t qsa_kv_tier_near() { return g_kv_tier_near; }
+uint64_t qsa_kv_tier_device_bytes() { return g_kv_tier_dev; }
+uint64_t qsa_kv_tier_host_bytes() { return g_kv_tier_host; }
 namespace {
 // every pool (nullptr) or exactly the listed ones
 template <class F> void each_pool(const std::vector<int32_t>* pools, F f) {
@@ -255,7 +301,7 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
     const QsaShapes s = qsa_shapes(g);
     const int64_t pages = (max_cells + s.page_size - 1) / s.page_size;
     uint64_t n = 0;
-    if (!g_kv_elastic)   // the K/V pools (the elastic ones are in their own VMM range)
+    if (!g_kv_elastic && !tiered(max_cells))   // the K/V pools (the elastic and the tiered ones have their own ranges)
         for (const uint64_t b : kv_row_bytes(kv, (uint64_t) s.head_dim))
             n += align_up16((uint64_t) pages * s.n_head_kv * s.page_size * b);
 n += (uint64_t) pages * 4;
@@ -304,6 +350,17 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         for (const uint64_t o : pool->off) a.push_back(pool->range.base() + o);
         st.kv_elastic = (int32_t) g_pools.size();
         g_pools.push_back(std::move(pool));
+    } else if (tiered(max_cells)) {
+        // the K/V tiers: each pool array in a range of its own, pages [0, near) in VRAM, the rest on the host; the
+        // indexer's pooled keys stay in the state's arena (they are read whole every step)
+        const int64_t near_pages = std::min<int64_t>(pages, (g_kv_tier_near + s.page_size - 1) / s.page_size);
+        for (const uint64_t b : kv_row_bytes(kv, (uint64_t) s.head_dim)) {
+            const uint64_t per_page = (uint64_t) s.n_head_kv * s.page_size * b;
+            uint8_t* p = tier_alloc((uint64_t) pages * per_page, (uint64_t) near_pages * per_page);
+            if (p == nullptr) return 0;
+            a.push_back(p);
+        }
+        a.push_back((uint8_t*) c.take<float>((uint64_t) ((max_cells / s.idx_block) + 2) * s.idx_dim));
     } else {
         for (const uint64_t b : kv_row_bytes(kv, (uint64_t) s.head_dim))
             a.push_back(c.take_bytes((uint64_t) pages * s.n_head_kv * s.page_size * b));

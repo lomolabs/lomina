@@ -82,6 +82,26 @@ VmmChunk vmm_chunk_new() {
     return (VmmChunk) h;
 }
 
+VmmChunk vmm_chunk_new_host(int node) {
+    const Api& a = api();
+    if (!a.ok) return 0;
+    CUmemAllocationProp prop{};
+    prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+    prop.location.type = CU_MEM_LOCATION_TYPE_HOST_NUMA;
+    prop.location.id = node;
+    // the host granularity must divide the device chunk (checked once per process; a node is fixed per process)
+    static const bool fits = [&prop, &a] {
+        decltype(&cuMemGetAllocationGranularity) granularity = nullptr;
+        size_t g = 0;
+        return resolve("cuMemGetAllocationGranularity", granularity) &&
+               granularity(&g, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM) == CUDA_SUCCESS && g != 0 && a.gran % g == 0;
+    }();
+    if (!fits) return 0;
+    CUmemGenericAllocationHandle h = 0;
+    if (a.create(&h, (size_t) a.gran, &prop, 0) != CUDA_SUCCESS) return 0;
+    return (VmmChunk) h;
+}
+
 void vmm_chunk_free(VmmChunk h) {
     if (h != 0 && api().ok) api().release((CUmemGenericAllocationHandle) h);
 }

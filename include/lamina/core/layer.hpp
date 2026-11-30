@@ -142,6 +142,29 @@ uint64_t qsa_kv_cell_bytes(const ModelGeometry& g, KvFormat kv);
 /// move, so the captured graphs stay valid.  Set before sizing and initializing the session and the drafter.
 void qsa_set_kv_elastic(bool enabled, int64_t init_cells);
 bool qsa_kv_elastic();
+/// THE K/V TIERS (LAMINA_KV_NEAR_CELLS; docs/KV_TIERS.md).  Each state whose context is longer than
+/// `near_cells` gets its K/V pools (codes and scales; not the indexer's keys, the page table or the rotary tables) in
+/// one CUDA virtual-memory range per array: the chunks holding pages [0, near) are device memory, the rest pinned host
+/// memory on NUMA node `far_node`, all mapped once before READY and never changed.  The page table is the identity,
+/// so cells [0, near) of a sequence are in VRAM and later cells are read and written over PCIe.  The addresses are
+/// ordinary device pointers: no kernel changes, every value the same.  0 (default): off.  Not with the elastic K/V.
+/// Set before sizing and initializing the sessions and the drafter.
+void qsa_set_kv_tiers(int64_t near_cells, int far_node, bool draft = false);
+/// The MTP drafter's state is tiered only with `draft` (LAMINA_KV_TIER_DRAFT=1): it attends densely to its last
+/// --mtp-window cells, the newest ones, which a long context puts in the host tier.  The drafter brackets its sizing and
+/// init with a pause (KvTierPause) when it is off.
+bool qsa_kv_tier_draft();
+struct KvTierPause {
+    explicit KvTierPause(bool on);
+    ~KvTierPause();
+    KvTierPause(const KvTierPause&) = delete;
+    KvTierPause& operator=(const KvTierPause&) = delete;
+    bool prev;
+};
+int64_t qsa_kv_tier_near();
+/// Bytes the tiered states took so far: in VRAM and in host memory.
+uint64_t qsa_kv_tier_device_bytes();
+uint64_t qsa_kv_tier_host_bytes();
 /// Cells every elastic state can hold now (INT64_MAX when none is elastic).
 int64_t qsa_kv_elastic_cells();
 /// Chunks still to map for every elastic state to hold `cells` cells.

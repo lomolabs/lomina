@@ -1970,6 +1970,27 @@ int lamina::program::run(int argc, char** argv) {
         lamina::core::qsa_set_kv_elastic(on, iv != nullptr && std::atoll(iv) > 0 ? std::atoll(iv) : 16384);
         lamina::core::ExpertCache::set_vmm(on);
     }
+    // ---- the K/V tiers (LAMINA_KV_NEAR_CELLS=N; docs/KV_TIERS.md): every state longer than N cells keeps
+    // its K/V pages [0, N) in VRAM and the rest in pinned host memory (NUMA node LAMINA_KV_FAR_NODE, default 0, the
+    // main GPU's), mapped once before READY.  Fixed memory, the same values; cells past N cost PCIe reads.  Not with
+    // the elastic K/V.  Unset: off, nothing changes.
+    if (const char* nv = std::getenv("LAMINA_KV_NEAR_CELLS"); nv != nullptr && nv[0] != '\0' && std::atoll(nv) > 0) {
+        const char* fv = std::getenv("LAMINA_KV_FAR_NODE");
+        const int node = fv != nullptr && fv[0] != '\0' ? std::atoi(fv) : 0;
+        if (lamina::core::qsa_kv_elastic()) {
+            std::fprintf(stderr, "lamina: LAMINA_KV_NEAR_CELLS refused: not with the elastic K/V (--kv-grow)\n");
+            return 2;
+        }
+        if (!lamina::core::vmm_available()) {
+            std::fprintf(stderr, "lamina: LAMINA_KV_NEAR_CELLS refused: CUDA virtual memory is not available\n");
+            return 2;
+        }
+        const char* dv = std::getenv("LAMINA_KV_TIER_DRAFT");
+        const bool draft = dv != nullptr && std::string(dv) == "1";
+        lamina::core::qsa_set_kv_tiers(std::atoll(nv), node, draft);
+        std::fprintf(stderr, "lamina: K/V tiers on: cells below %lld in VRAM, the rest in host memory on node %d; "
+                     "the drafter's K/V %s\n", (long long) std::atoll(nv), node, draft ? "tiered too" : "in VRAM");
+    }
 
     void* sbuf = nullptr;
     if (cudaMalloc(&sbuf, lamina::core::session_bytes(g, o.max_context)) != cudaSuccess) {
@@ -4068,6 +4089,11 @@ int lamina::program::run(int argc, char** argv) {
         const uint64_t draft_logits = o.mtp.empty() ? 0 : (uint64_t) o.batch * o.max_window() * n_vocab * sizeof(float);
         serve_print("INFO kv=%s spec=%d expert_slots=%lld expert_cache_mib=%lld engine=%s fork=lamina batch_prompt_yield=0\n",
                     o.kv.c_str(), o.spec, (long long) xcache.slots(), (long long) (xcache.bytes() >> 20), LAMINA_VERSION);
+        if (lamina::core::qsa_kv_tier_near() > 0)   // the K/V tiers (sessions and drafters): only when they are on
+            serve_print("INFO kv_tier_near_cells=%lld kv_tier_device_bytes=%llu kv_tier_host_bytes=%llu\n",
+                        (long long) lamina::core::qsa_kv_tier_near(),
+                        (unsigned long long) lamina::core::qsa_kv_tier_device_bytes(),
+                        (unsigned long long) lamina::core::qsa_kv_tier_host_bytes());
         serve_print("INFO session_arena_bytes=%llu vision_position_bytes=%llu penalty_row_bytes=%llu "
                     "mtp_accounted_bytes=%llu mtp_logits_bytes=%llu mtp_row_staging_bytes=%llu rope_shared=1 mtp_weights_duplicated=%d\n",
                     (unsigned long long) session_arenas, (unsigned long long) vision_bytes,
