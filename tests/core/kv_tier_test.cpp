@@ -145,9 +145,10 @@ int main() {
     need(tab_r == tab_t, "the same page table (the identity)");
     if (failures) return 1;
 
-    // ---- attention: 4 queries at position 200000, each over its selection of sorted distinct cells from both tiers
+    // ---- attention: 4 queries at position 200000, each over its 2,051 selected sorted distinct cells from both tiers
     // (codes: VRAM below `near`; scales: VRAM below 131072, one 2 MiB chunk of 16 B cells)
-    const int64_t n_q = 4, pos = 200000, cap = 2048, HD = 256;
+    // the capacity the engine sizes its selections with (verify.cpp): top-k cells plus an incomplete block, 2,051
+    const int64_t n_q = 4, pos = 200000, cap = K::qsa_selection_width(K::kTopkMaxCells, s), HD = 256;
     std::vector<int32_t> step((size_t) (n_q * K::kStepCount));
     for (int64_t q = 0; q < n_q; ++q) K::qsa_step_fill(step.data() + q * K::kStepCount, pos, s);
     const int32_t width = step[K::kStepWidth];
