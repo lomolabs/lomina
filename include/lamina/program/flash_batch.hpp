@@ -5,6 +5,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <charconv>
 #include <condition_variable>
 #include <cmath>
 #include <cstdlib>
@@ -28,6 +29,7 @@ struct FlashSlot {
     int64_t pos = 0, produced = 0;
     int32_t token = 0, proposal = 0;
     bool active = false, proposed = false, solo = false, admitting = false;
+    uint64_t stop_epoch = 0, cancel_epoch = 0;
     double prompt_ms = 0, max_gap_ms = 0;
     std::chrono::steady_clock::time_point started, decoded, scheduled;
 };
@@ -48,20 +50,31 @@ class FlashBatchServe {
     int64_t context_, vocab_, chunk_;
     std::vector<int64_t> eos_;
     bool mtp_;
-    std::array<std::atomic<bool>, 4> stops_{};
-    std::atomic<bool> stop_{false}, quit_{false};
+    std::array<std::atomic<uint64_t>, 4> stop_epochs_{};
+    std::atomic<uint64_t> stop_epoch_{0};
+    std::atomic<bool> quit_{false};
     std::mutex mutex_;
     std::condition_variable cv_;
-    std::deque<std::string> lines_;
+    struct InputLine {
+        std::string text;
+        uint64_t stop_epoch = 0;
+        std::array<uint64_t, 4> cancel_epochs{};
+    };
+    std::deque<InputLine> lines_;
     bool eof_ = false;
     static double ms(Clock::time_point a) { return std::chrono::duration<double, std::milli>(Clock::now() - a).count(); }
     bool eos(int32_t t) const { return std::find(eos_.begin(), eos_.end(), t) != eos_.end(); }
+    bool cancelled(int b, const FlashSlot& s, bool admission = false) const {
+        return quit_ || stop_epochs_[(size_t) b] != s.cancel_epoch ||
+            ((admission || s.solo || s.admitting) && stop_epoch_ != s.stop_epoch);
+    }
     void finish(int b, const char* why) {
         FlashSlot& s = slots_[(size_t) b];
-        if (s.solo) serve_print("DONE %lld %zu %.3f %.3f %s 0 0 0 0 0\n", (long long) s.produced,
+        if (s.solo || s.admitting) serve_print("DONE %lld %zu %.3f %.3f %s 0 0 0 0 0\n", (long long) s.produced,
             s.request.prompt.size(), s.prompt_ms, ms(s.decoded), why);
         else serve_print("BDONE %d %lld %s %.3f scheduling_max_gap_ms=%.3f\n", b,
             (long long) s.produced, why, ms(s.decoded), s.max_gap_ms);
+        if (s.admitting) { serve_print("BADM %d 0\n", b); s.admitting = false; }
         s.active = false;
     }
     bool step(std::string& err) {
@@ -70,7 +83,7 @@ class FlashBatchServe {
         for (int b = 0; b < (int) slots_.size(); ++b) {
             FlashSlot& s = slots_[(size_t) b];
             if (!s.active) continue;
-            if (quit_ || stops_[(size_t) b] || (s.solo && stop_)) { finish(b, "cancel"); continue; }
+            if (cancelled(b, s)) { finish(b, "cancel"); continue; }
             if (s.pos >= context_) { finish(b, "length"); continue; }
             const auto now = Clock::now();
             s.max_gap_ms = std::max(s.max_gap_ms, std::chrono::duration<double, std::milli>(now - s.scheduled).count());
@@ -99,7 +112,7 @@ class FlashBatchServe {
             }
             const int64_t old_pos = s.pos; s.pos += k; s.proposed = false;
             const char* why = eos(s.token) ? "stop" : s.produced >= s.request.max_new || s.pos >= context_ ? "length" : nullptr;
-            if (!why && (quit_ || stops_[(size_t) b] || (s.solo && stop_))) why = "cancel";
+            if (!why && cancelled(b, s)) why = "cancel";
             if (!why && mtp_ && !ops_.draft(b, a, count[b], old_pos, k - 1, picks + a,
                                            s.proposal, s.proposed, err)) return false;
             if (s.admitting) {
@@ -112,7 +125,8 @@ class FlashBatchServe {
         }
         return true;
     }
-    bool request(const std::string& line, std::string& err) {
+    bool request(const InputLine& queued, std::string& err) {
+        const std::string& line = queued.text;
         std::istringstream in(line); std::string cmd, word; in >> cmd;
         const bool adm = cmd == "BGEN" || cmd == "BGENI", image = cmd == "GENI" || cmd == "BGENI";
         if (!adm && cmd != "GEN" && cmd != "GENI") { serve_print("ERR expected GEN/GENI or BGEN/BGENI\n"); return true; }
@@ -154,11 +168,12 @@ class FlashBatchServe {
             serve_print("ERR invalid prompt, vocabulary id, or per-slot context limit\n"); return true;
         }
         FlashSlot& s = slots_[(size_t) b]; s = FlashSlot{}; s.request = std::move(r);
+        s.stop_epoch = queued.stop_epoch; s.cancel_epoch = queued.cancel_epochs[(size_t) b];
         s.started = Clock::now(); s.solo = !adm; s.admitting = adm;
         if (!ops_.prepare(b, s.request, err)) { serve_print("ERR %s\n", err.c_str()); err.clear(); return true; }
         const int64_t total = (int64_t) s.request.prompt.size() - 1;
         for (int64_t p0 = 0; p0 < total;) {
-            if (stop_ || stops_[(size_t) b] || quit_) break;
+            if (cancelled(b, s, true)) break;
             const int64_t n = std::min(chunk_, total - p0);
             if (!ops_.prefill(b, p0, n, err)) return false;
             p0 += n;
@@ -168,9 +183,9 @@ class FlashBatchServe {
             if (!step(err)) return false; // every decoding slot runs between bounded prompt chunks
         }
         s.prompt_ms = ms(s.started); s.decoded = s.scheduled = Clock::now();
-        if (stop_ || stops_[(size_t) b] || quit_ || s.request.max_new == 0) {
+        if (cancelled(b, s, true) || s.request.max_new == 0) {
             serve_print("DONE 0 %zu %.3f 0 %s 0 0 0 0 0\n", s.request.prompt.size(), s.prompt_ms,
-                stop_ || stops_[(size_t) b] || quit_ ? "cancel" : "length");
+                cancelled(b, s, true) ? "cancel" : "length");
             if (adm) serve_print("BADM %d 0\n", b);
             return true;
         }
@@ -190,24 +205,20 @@ public:
             std::string line;
             while (io_.read_line(line)) {
                 if (!line.empty() && line.back() == '\r') line.pop_back();
-                // Clear stale cancellation when a request enters the input queue, before a following STOP.
-                // Clearing it when execution starts would lose cancellation delivered during admission wait.
-                if (line.rfind("GEN ", 0) == 0 || line.rfind("GENI ", 0) == 0 ||
-                    line.rfind("BGEN ", 0) == 0 || line.rfind("BGENI ", 0) == 0) {
-                    stop_ = false;
-                    if (line[0] == 'B') {
-                        const auto space = line.find(' '); const int b = std::atoi(line.c_str() + space + 1);
-                        if (b >= 0 && b < (int) slots_.size()) stops_[(size_t) b] = false;
-                    }
-                }
-                if (line == "STOP") { stop_ = true; continue; }
+                // Cancellation is a monotonic epoch. A later (even rejected) admission cannot
+                // erase an active request's STOP, while a request queued after it starts fresh.
+                if (line == "STOP") { ++stop_epoch_; continue; }
                 if (line.rfind("BSTOP ", 0) == 0) {
-                    const int b = std::atoi(line.c_str() + 6);
-                    if (b >= 0 && b < (int) slots_.size()) stops_[(size_t) b] = true;
+                    int b = -1;
+                    const auto parsed = std::from_chars(line.data() + 6, line.data() + line.size(), b);
+                    if (parsed.ec == std::errc{} && parsed.ptr == line.data() + line.size() &&
+                        b >= 0 && b < (int) slots_.size()) ++stop_epochs_[(size_t) b];
                     continue;
                 }
                 if (line == "QUIT") { quit_ = true; cv_.notify_one(); break; }
-                std::lock_guard<std::mutex> lock(mutex_); lines_.push_back(line); cv_.notify_one();
+                InputLine queued; queued.text = line; queued.stop_epoch = stop_epoch_;
+                for (size_t b = 0; b < stop_epochs_.size(); ++b) queued.cancel_epochs[b] = stop_epochs_[b];
+                std::lock_guard<std::mutex> lock(mutex_); lines_.push_back(std::move(queued)); cv_.notify_one();
             }
             std::lock_guard<std::mutex> lock(mutex_); eof_ = true; cv_.notify_one();
         });
@@ -215,7 +226,7 @@ public:
         serve_print("INFO batch_slots=%zu slot_cache=0 context=%lld batch_window=8 batch_mtp=%d prefill_chunk=%lld\n", slots_.size(), (long long) context_, mtp_ ? 1 : 0, (long long) chunk_);
         serve_print("READY %lld stop\n", (long long) context_);
         while (!quit_) {
-            std::string line, err; bool busy = false;
+            InputLine line; std::string err; bool busy = false;
             for (const auto& s : slots_) busy = busy || s.active;
             {
                 std::unique_lock<std::mutex> lock(mutex_);
@@ -223,7 +234,7 @@ public:
                 if (!lines_.empty()) { line = std::move(lines_.front()); lines_.pop_front(); }
                 else if (eof_) break;
             }
-            if (!line.empty() ? !request(line, err) : !step(err)) { serve_print("ERR %s\n", err.c_str()); return 1; }
+            if (!line.text.empty() ? !request(line, err) : !step(err)) { serve_print("ERR %s\n", err.c_str()); return 1; }
         }
         for (int b = 0; b < (int) slots_.size(); ++b) if (slots_[(size_t) b].active) finish(b, "cancel");
         return 0;

@@ -1,3 +1,8 @@
+// CTest's default Release build defines NDEBUG. Keep the checks and serve.run()
+// active there; the latter is the production scheduler invocation under test.
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
 #include "lamina/program/flash_batch.hpp"
 #include "lamina/core/batch_rows.hpp"
 #include <cassert>
@@ -49,7 +54,13 @@ void scenario(bool mtp) {
             assert(slots[b].request.sampling.seed==(uint64_t)(100+b));
         }
         if(active.size()==4) { ++four_windows;
-            if(four_windows==3&&!cancel_sent) { c.push("BSTOP 2");cancel_sent=true; }
+            if(four_windows==3&&!cancel_sent) {
+                // Malformed cancellation must not turn into slot zero via atoi.
+                c.push("BSTOP not-a-slot");
+                c.push("BSTOP 2");
+                // A rejected admission cannot clear the cancellation of its busy slot.
+                c.push("BGEN 2 1 seed=102 21");cancel_sent=true;
+            }
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(1));return true; };
     ops.commit=[&](const int* keep,std::string&) {
