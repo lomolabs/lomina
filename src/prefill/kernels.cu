@@ -617,14 +617,16 @@ __device__ __forceinline__ float gex2(float x) {   // 2^x, subnormal results flu
 }
 
 // prep warp 0: K K^T from FP16 K, which it keeps for the walk; prep warp 1: Q K^T as hi(Q) hi(K) with FP32 sums plus
-// (hi(Q) lo(K) + lo(Q) hi(K)) / 2^11 with FP16 sums (twice the rate), keeping hi(Q)
-template <bool QK>
+// (hi(Q) lo(K) + lo(Q) hi(K)) / 2^11, keeping hi(Q). Default: FP16 correction sums (twice the rate);
+// LAMINA_GDN_FP32_CORRECTION=1 uses FP32 correction sums, with the same FP16 inputs and shared memory.
+template <bool QK, bool FP32_CORRECTION>
 __device__ __forceinline__ void gdn_dots(const GdnIn& in, GdnOut& out, GdnScratch& x, int lane) {
     const int g = lane >> 2, q = lane & 3;
     const float(*m)[GKP] = QK ? in.q : in.k;
     __half(*m16)[GKH] = QK ? out.q : out.k;
     float acc[2][2][4] = {};   // [n tile][k step parity]
     uint32_t cor[2][2][2] = {};
+    float cor32[2][2][4] = {};
 #pragma unroll
     for (int kt = 0; kt < S / 16; ++kt) {
         const int c = 16 * kt + 2 * q;
@@ -650,8 +652,13 @@ __device__ __forceinline__ void gdn_dots(const GdnIn& in, GdnOut& out, GdnScratc
             gsplit(k1.x, k1.y, b1, l1);
             gmma(acc[nt][kt & 1], a, b0, b1);
             if (QK) {
-                gmmah(cor[nt][kt & 1], al, b0, b1);
-                gmmah(cor[nt][kt & 1], a, l0, l1);
+                if constexpr (FP32_CORRECTION) {
+                    gmma(cor32[nt][kt & 1], al, b0, b1);
+                    gmma(cor32[nt][kt & 1], a, l0, l1);
+                } else {
+                    gmmah(cor[nt][kt & 1], al, b0, b1);
+                    gmmah(cor[nt][kt & 1], a, l0, l1);
+                }
             }
         }
     }
@@ -662,8 +669,14 @@ __device__ __forceinline__ void gdn_dots(const GdnIn& in, GdnOut& out, GdnScratc
         for (int h = 0; h < 2; ++h) {   // accumulator pair h: row g + 8 h, columns 2 q, 2 q + 1
             float r0 = acc[nt][0][2 * h] + acc[nt][1][2 * h], r1 = acc[nt][0][2 * h + 1] + acc[nt][1][2 * h + 1];
             if (QK) {
-                const float2 c0 = __half22float2(*reinterpret_cast<const __half2*>(&cor[nt][0][h]));
-                const float2 c1 = __half22float2(*reinterpret_cast<const __half2*>(&cor[nt][1][h]));
+                float2 c0, c1;
+                if constexpr (FP32_CORRECTION) {
+                    c0 = make_float2(cor32[nt][0][2 * h], cor32[nt][0][2 * h + 1]);
+                    c1 = make_float2(cor32[nt][1][2 * h], cor32[nt][1][2 * h + 1]);
+                } else {
+                    c0 = __half22float2(*reinterpret_cast<const __half2*>(&cor[nt][0][h]));
+                    c1 = __half22float2(*reinterpret_cast<const __half2*>(&cor[nt][1][h]));
+                }
                 r0 += (c0.x + c1.x) * (1.0f / 2048.0f);
                 r1 += (c0.y + c1.y) * (1.0f / 2048.0f);
             }
@@ -673,6 +686,7 @@ __device__ __forceinline__ void gdn_dots(const GdnIn& in, GdnOut& out, GdnScratc
 }
 
 // a chunk's T, P, scales and FP16 K, Q from its staged inputs, by the prep threads (pt: 0 .. 63)
+template <bool FP32_CORRECTION>
 __device__ __forceinline__ void gdn_prep(const GdnIn& in, GdnOut& out, GdnScratch& x, int pt) {
     const int lane = pt & 31, jj = pt >> 4, tt = pt & 15;   // 48 threads: value head jj, its token or column tt
     {   // gamma: the gates' running sum (0 past the prompt's end)
@@ -684,8 +698,8 @@ __device__ __forceinline__ void gdn_prep(const GdnIn& in, GdnOut& out, GdnScratc
         }
         if (jj < VPK) x.gm[jj][tt] = gv;
     }
-    if (pt >> 5) gdn_dots<true>(in, out, x, lane);
-    else gdn_dots<false>(in, out, x, lane);
+    if (pt >> 5) gdn_dots<true, FP32_CORRECTION>(in, out, x, lane);
+    else gdn_dots<false, FP32_CORRECTION>(in, out, x, lane);
     asm volatile("bar.sync 1, 64;\n" ::: "memory");
     if (jj < VPK) {   // row tt: A (FP32), P (FP16 pairs), the scales; branch-free, the row's dots loaded first
         constexpr float LOG2E = 1.4426950408889634f;
@@ -728,6 +742,7 @@ __device__ __forceinline__ void gdn_prep(const GdnIn& in, GdnOut& out, GdnScratc
     }
 }
 
+template <bool FP32_CORRECTION>
 __global__ void __launch_bounds__(GWALK + GPREP + GLOAD, 1) gdn_chunk_kernel(float* __restrict__ state,
                                                                              const float* __restrict__ h,
                                                                              const float* __restrict__ gate,
@@ -791,10 +806,10 @@ __global__ void __launch_bounds__(GWALK + GPREP + GLOAD, 1) gdn_chunk_kernel(flo
     }
     if (tid >= GWALK) {   // the prep warps: chunk c + 1 while c is walked
         __syncthreads();
-        gdn_prep(in[0], ob[0], px, tid - GWALK);
+        gdn_prep<FP32_CORRECTION>(in[0], ob[0], px, tid - GWALK);
         for (int ch = 0; ch < nch; ++ch) {
             __syncthreads();
-            if (ch + 1 < nch) gdn_prep(in[(ch + 1) & 1], ob[(ch + 1) % 3], px, tid - GWALK);
+            if (ch + 1 < nch) gdn_prep<FP32_CORRECTION>(in[(ch + 1) & 1], ob[(ch + 1) % 3], px, tid - GWALK);
         }
         return;
     }
@@ -992,19 +1007,42 @@ void gdn_conv(float* history, const float* qkv, const float* conv_w, float* h, i
     check("gdn_conv");
 }
 void gdn_scan(float* state, const float* h, const float* gate, const float* beta, float* y, int64_t T, void* stream) {
+    static const bool fp32 = [] {
+        const char* e = std::getenv("LAMINA_GDN_FP32_CORRECTION");
+        return e != nullptr && e[0] == '1' && e[1] == '\0';
+    }();
+    gdn_scan(state, h, gate, beta, y, T, stream, fp32);
+}
+void gdn_scan(float* state, const float* h, const float* gate, const float* beta, float* y, int64_t T, void* stream,
+              bool fp32_correction) {
     if (T <= 0) return;
-    static std::atomic<bool> smem_set[64] = {};   // 97 KB, opted in on each device (a split prompt path runs on two)
+    // The two template instances have separate attributes; shared-memory geometry is unchanged.
+    static std::atomic<bool> smem_set[2][64] = {};
     int dev = 0;
-    cudaGetDevice(&dev);
-    if (dev < 0 || dev >= 64 || (!smem_set[dev].load() && cudaFuncSetAttribute(gdn_chunk_kernel,
-                                                                                cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                                                                GDN_SMEM) != cudaSuccess)) {
-        std::fprintf(stderr, "gdn_scan: the kernel's shared memory\n");
+    cudaError_t error = cudaGetDevice(&dev);
+    if (error != cudaSuccess || dev < 0 || dev >= 64) {
+        std::fprintf(stderr, "gdn_scan: device %d: %s\n", dev, cudaGetErrorString(error));
         std::exit(1);
     }
-    smem_set[dev].store(true);
-    gdn_chunk_kernel<<<dim3(HK, S / GCW), GWALK + GPREP + GLOAD, GDN_SMEM, (cudaStream_t) stream>>>(state, h, gate, beta,
-                                                                                                   y, (int) T);
+    auto& ready = smem_set[fp32_correction ? 1 : 0][dev];
+    if (!ready.load()) {
+        error = fp32_correction ? cudaFuncSetAttribute(gdn_chunk_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                                       GDN_SMEM)
+                                : cudaFuncSetAttribute(gdn_chunk_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                                       GDN_SMEM);
+    }
+    if (error != cudaSuccess) {
+        std::fprintf(stderr, "gdn_scan: the kernel's shared memory (FP32 correction %d): %s\n",
+                     (int) fp32_correction, cudaGetErrorString(error));
+        std::exit(1);
+    }
+    ready.store(true);
+    if (fp32_correction)
+        gdn_chunk_kernel<true><<<dim3(HK, S / GCW), GWALK + GPREP + GLOAD, GDN_SMEM, (cudaStream_t) stream>>>(state, h,
+                                                                                              gate, beta, y, (int) T);
+    else
+        gdn_chunk_kernel<false><<<dim3(HK, S / GCW), GWALK + GPREP + GLOAD, GDN_SMEM, (cudaStream_t) stream>>>(state, h,
+                                                                                              gate, beta, y, (int) T);
     check("gdn_scan");
 }
 void gdn_out_norm(float* y, const float* z, const float* gamma, float eps, uint16_t* y16, int64_t T, void* stream,

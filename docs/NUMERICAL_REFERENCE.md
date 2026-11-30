@@ -71,3 +71,29 @@ The CUDA test requires the table path to be active and checks decode and prompt 
 table, with text and unequal image M-RoPE coordinates through position 262144. Untouched head dimensions must
 remain exact. It requires 64 MiB for the device angle tables. GPU compilation and execution are separate gates
 from the CPU table test.
+
+## Opt-in FP32 GDN correction sums
+
+`LAMINA_GDN_FP32_CORRECTION=1` selects an experimental variant of the chunkwise prompt GDN kernel. It changes
+only the accumulation of the QK high/low FP16 cross terms from FP16 sums to FP32 sums. The high/low split,
+K/Q/T/P operands, FP16 tensor-core products and FP32 recurrent state keep their existing formats. The shared
+memory layout is unchanged. The default kernel retains the FP16 correction sums.
+
+The environment setting is read once before graph capture; set it before starting the process. This does not
+make the whole GDN computation FP32. It may change rounding and register use and needs a quality/speed comparison
+on the intended GPU before use in production.
+
+```sh
+cmake --build build --target verify_parity
+ctest --test-dir build -R '^verify_parity$' --output-on-failure
+```
+
+The GDN fixture runs both correction precisions on identical inputs and initial state, reports each output/state
+error against decode, and retains the existing 4e-3 relative bound. It covers 1..1024 tokens, 15/16/17-token chunk
+boundaries and a 1024-token case with weak decay. It also requires bitwise conv output/history and agreement
+between the output norm's FP16-only and FP32-returning forms. Nonfinite values fail the error metric.
+
+Before enabling the option, compare both modes' model next-token distributions against the pinned llama.cpp
+reference along the same continuation (mean KL and argmax agreement), and measure long-prompt latency and memory
+on the same GPU. The default's before/after `--window-hashes` must remain bitwise equal on fixed `--spec-follow`
+tokens, a fixed expert cache and `--adapt-every 0`. The candidate is not GPU-qualified by its source or CPU tests.

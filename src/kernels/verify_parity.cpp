@@ -1541,23 +1541,24 @@ int test_prefill_gdn(std::mt19937& rng, cudaStream_t s) {
     up(d_w, w);
     up(d_gamma, gamma);
     int bad = 0;
-    double worst_y = 0, worst_s = 0;
-    for (int T : {1, 2, 3, 5, 37, 300}) {
+    double worst_y[2] = {}, worst_s[2] = {};
+    for (int T : {1, 2, 3, 5, 15, 16, 17, 37, 300, 1024}) {
         std::vector<float> qkv((size_t) T * C), gate((size_t) T * HV), beta((size_t) T * HV), z((size_t) T * ZV);
         for (auto& x : qkv) x = nd(rng);
         for (auto& x : hist) x = nd(rng);
         for (auto& x : state) x = 0.1f * nd(rng);
-        for (auto& x : gate) x = uni(-2.0f, 0.0f);
+        // The longer case retains more history, so recurrence drift has a chance to accumulate.
+        for (auto& x : gate) x = T == 1024 ? uni(-0.02f, -0.0001f) : uni(-2.0f, 0.0f);
         for (auto& x : beta) x = uni(0.0f, 1.0f);
         for (auto& x : z) x = nd(rng);
         float *d_qkv = dev<float>(qkv.size()), *d_gate = dev<float>(gate.size()), *d_beta = dev<float>(beta.size()),
               *d_z = dev<float>(z.size());
         up(d_qkv, qkv); up(d_gate, gate); up(d_beta, beta); up(d_z, z);
-        float* d_hist[2];
-        float* d_state[2];
-        float* d_h[2];
-        float* d_y[2];
-        for (int p = 0; p < 2; ++p) {
+        float* d_hist[3];
+        float* d_state[3];
+        float* d_h[3];
+        float* d_y[3];
+        for (int p = 0; p < 3; ++p) {
             d_hist[p] = dev<float>(hist.size());
             d_state[p] = dev<float>(state.size());
             d_h[p] = dev<float>(qkv.size());
@@ -1579,34 +1580,37 @@ int test_prefill_gdn(std::mt19937& rng, cudaStream_t s) {
             lamina::kernels::gdn_step_norm_multi(d_state[0], d_h[0] + t0 * C, C, d_gate + t0 * HV, d_beta + t0 * HV,
                                                  d_z + t0 * ZV, d_gamma, eps, d_y[0] + t0 * ZV, HK, HV, n, d_counts + i, s);
         }
-        // the prompt path, all T at once
-        lamina::prefill::gdn_conv(d_hist[1], d_qkv, d_w, d_h[1], T, eps, s);
-        lamina::prefill::gdn_scan(d_state[1], d_h[1], d_gate, d_beta, d_y[1], T, s);
-        lamina::prefill::gdn_out_norm(d_y[1], d_z, d_gamma, eps, d_y16, T, s);   // the engine's: FP16 only
-        lamina::prefill::gdn_out_norm(d_y[1], d_z, d_gamma, eps, d_y16b, T, s, true);   // and FP32, in place
-        check(cudaStreamSynchronize(s), "prefill gdn");
-        const bool y16_same = down(d_y16, z.size()) == down(d_y16b, z.size());
-        if (!y16_same) std::fprintf(stderr, "  FP16 y: the norm's two forms differ\n");
         // the recurrence in FP16 products: within a bound of the decode steps (largest |difference| over largest
         // |value|); the conv, its history and the norm's two forms bitwise
         auto rel = [](const std::vector<float>& a, const std::vector<float>& r) {
             double md = 0, mv = 0;
             for (size_t i = 0; i < a.size(); ++i) {
+                if (!std::isfinite(a[i]) || !std::isfinite(r[i])) return (double) INFINITY;
                 md = std::max(md, std::fabs((double) a[i] - r[i]));
                 mv = std::max(mv, std::fabs((double) r[i]));
             }
             return mv > 0 ? md / mv : md;
         };
-        const double ey = rel(down(d_y[1], z.size()), down(d_y[0], z.size())),
-                     es = rel(down(d_state[1], state.size()), down(d_state[0], state.size()));
-        worst_y = std::max(worst_y, ey);
-        worst_s = std::max(worst_s, es);
-        const int b = !y16_same + bitwise_diff(down(d_h[0], qkv.size()), down(d_h[1], qkv.size()), "conv output") +
-                      (ey > 4e-3) + (es > 4e-3) +
-                      bitwise_diff(down(d_hist[0], hist.size()), down(d_hist[1], hist.size()), "conv history");
-        if (b) std::fprintf(stderr, "prefill gdn: T %d differs\n", T);
-        bad += b;
-        for (int p = 0; p < 2; ++p) {
+        // Both correction precisions receive the SAME prompt, initial state and history.
+        for (int p = 1; p <= 2; ++p) {
+            lamina::prefill::gdn_conv(d_hist[p], d_qkv, d_w, d_h[p], T, eps, s);
+            lamina::prefill::gdn_scan(d_state[p], d_h[p], d_gate, d_beta, d_y[p], T, s, p == 2);
+            lamina::prefill::gdn_out_norm(d_y[p], d_z, d_gamma, eps, d_y16, T, s);
+            lamina::prefill::gdn_out_norm(d_y[p], d_z, d_gamma, eps, d_y16b, T, s, true);
+            check(cudaStreamSynchronize(s), "prefill gdn");
+            const bool y16_same = down(d_y16, z.size()) == down(d_y16b, z.size());
+            const double ey = rel(down(d_y[p], z.size()), down(d_y[0], z.size())),
+                         es = rel(down(d_state[p], state.size()), down(d_state[0], state.size()));
+            worst_y[p - 1] = std::max(worst_y[p - 1], ey);
+            worst_s[p - 1] = std::max(worst_s[p - 1], es);
+            const int b = !y16_same + bitwise_diff(down(d_h[0], qkv.size()), down(d_h[p], qkv.size()), "conv output") +
+                          (!std::isfinite(ey) || ey > 4e-3) + (!std::isfinite(es) || es > 4e-3) +
+                          bitwise_diff(down(d_hist[0], hist.size()), down(d_hist[p], hist.size()), "conv history");
+            std::printf("  prefill_gdn T=%d QK-correction=%s output=%.3g state=%.3g %s\n",
+                        T, p == 2 ? "FP32" : "FP16", ey, es, b ? "FAIL" : "ok");
+            bad += b;
+        }
+        for (int p = 0; p < 3; ++p) {
             cudaFree(d_hist[p]);
             cudaFree(d_state[p]);
             cudaFree(d_h[p]);
@@ -1619,8 +1623,8 @@ int test_prefill_gdn(std::mt19937& rng, cudaStream_t s) {
     }
     cudaFree(d_w);
     cudaFree(d_gamma);
-    std::printf("prefill_gdn: %s (1-300 tokens; the recurrence within %.2g / %.2g of the decode steps' output / state)\n",
-                bad ? "MISMATCH" : "the conv bitwise", worst_y, worst_s);
+    std::printf("prefill_gdn: %s (1-1024 tokens; FP16 correction output/state %.2g/%.2g; FP32 %.2g/%.2g)\n",
+                bad ? "MISMATCH" : "the conv bitwise", worst_y[0], worst_s[0], worst_y[1], worst_s[1]);
     return bad;
 }
 
