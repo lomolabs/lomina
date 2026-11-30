@@ -1445,5 +1445,232 @@ __device__ __forceinline__ float row_dot_q5_1_q8_1_dp4a(const uint8_t* row, cons
     return __shfl_sync(mask, result, 0, 8);
 }
 
+
+// ---------------------------------------------------------------- the packed exact dots for NE entries at once (=4)
+// One row against NE activations: each weight word is loaded once and its integer products formed for every entry;
+// every entry keeps its own accumulators and runs exactly the single-entry form's FP32 operations in the same order
+// (the entries' chains never mix), so each result is bitwise the NE = 1 value.
+template<bool Q5, int U, int NE>
+__device__ __forceinline__ void row_dot_k_q8_k_dp4a_n(const uint8_t* row, size_t block_stride,
+                                                      const block_q8_K* const (&xs)[NE], int nb, int lane,
+                                                      bool fma_mins, float (&res)[NE]) {
+    using W = typename std::conditional<Q5, block_q5_K, block_q4_K>::type;
+    const int l = lane & 7;
+    float acc[NE], acc_m[NE], summs[NE];
+#pragma unroll
+    for (int n = 0; n < NE; ++n) acc[n] = acc_m[n] = summs[n] = 0.0f;
+#pragma unroll U
+    for (int kbx = 0; kbx < nb; ++kbx) {
+        const W* w = (const W*) (row + (size_t) kbx * block_stride);
+        uint8_t sc[8], mn[8];
+        unpack_k_scales_mins(w->scales, sc, mn);
+        uint32_t qh4 = 0;
+        if constexpr (Q5) qh4 = ld32_a4(w->qh + 4 * l);
+        int32_t si[NE];
+#pragma unroll
+        for (int n = 0; n < NE; ++n) si[n] = 0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t q = ld32_a4(w->qs + j * 32 + 4 * l);
+            uint32_t qlo = q & 0x0f0f0f0fu;
+            uint32_t qhi = (q >> 4) & 0x0f0f0f0fu;
+            if constexpr (Q5) {
+                qlo |= ((qh4 >> (2 * j + 0)) & 0x01010101u) << 4;
+                qhi |= ((qh4 >> (2 * j + 1)) & 0x01010101u) << 4;
+            }
+#pragma unroll
+            for (int n = 0; n < NE; ++n) {
+                const block_q8_K* a = xs[n] + kbx;
+                const int lo = __dp4a((int) qlo, (int) ld32_a4(a->qs + j * 64 + 4 * l), 0);
+                const int hi = __dp4a((int) qhi, (int) ld32_a4(a->qs + j * 64 + 32 + 4 * l), 0);
+                si[n] += (int32_t) sc[2 * j + 0] * lo + (int32_t) sc[2 * j + 1] * hi;
+            }
+        }
+        const float2 dm = __half22float2(w->dm);
+#pragma unroll
+        for (int n = 0; n < NE; ++n) {
+            const block_q8_K* a = xs[n] + kbx;
+            const float d = __fmul_rn(a->d, dm.x);
+            acc[n] = fmaf(d, (float) si[n], acc[n]);
+            int32_t mi = 0;
+            if (l < 4) {
+                const int group = l * 4;
+                const int qsum0 = (int) a->bsums[group + 0] + (int) a->bsums[group + 1];
+                const int qsum1 = (int) a->bsums[group + 2] + (int) a->bsums[group + 3];
+                mi = (int32_t) mn[2 * l + 0] * qsum0 + (int32_t) mn[2 * l + 1] * qsum1;
+            }
+            if constexpr (Q5) {
+                const int32_t mi0 = __shfl_sync(0xffffffffu, mi, 0, 8);
+                const int32_t mi1 = __shfl_sync(0xffffffffu, mi, 1, 8);
+                const int32_t mi2 = __shfl_sync(0xffffffffu, mi, 2, 8);
+                const int32_t mi3 = __shfl_sync(0xffffffffu, mi, 3, 8);
+                if (l == 0) {
+                    const int32_t t01 = mi0 + mi1;
+                    const int32_t t23 = mi2 + mi3;
+                    const int32_t total = t01 + t23;
+                    const float dmin = -__fmul_rn(a->d, dm.y);
+                    summs[n] = fma_mins ? fmaf(dmin, (float) total, summs[n])
+                                        : __fadd_rn(summs[n], __fmul_rn(dmin, (float) total));
+                }
+            } else if (l < 4) {
+                const float dmin = -__fmul_rn(a->d, dm.y);
+                acc_m[n] = fmaf(dmin, (float) mi, acc_m[n]);
+            }
+        }
+    }
+    const unsigned mask = 0xffffffffu;
+#pragma unroll
+    for (int n = 0; n < NE; ++n) {
+        const float v = acc[n];
+        const float a0 = __shfl_sync(mask, v, 0, 8), a1 = __shfl_sync(mask, v, 1, 8);
+        const float a2 = __shfl_sync(mask, v, 2, 8), a3 = __shfl_sync(mask, v, 3, 8);
+        const float a4 = __shfl_sync(mask, v, 4, 8), a5 = __shfl_sync(mask, v, 5, 8);
+        const float a6 = __shfl_sync(mask, v, 6, 8), a7 = __shfl_sync(mask, v, 7, 8);
+        const float m0 = __shfl_sync(mask, l < 4 ? acc_m[n] : 0.0f, 0, 8);
+        const float m1 = __shfl_sync(mask, l < 4 ? acc_m[n] : 0.0f, 1, 8);
+        const float m2 = __shfl_sync(mask, l < 4 ? acc_m[n] : 0.0f, 2, 8);
+        const float m3 = __shfl_sync(mask, l < 4 ? acc_m[n] : 0.0f, 3, 8);
+        float result = 0.0f;
+        if (l == 0) {
+            const float r0 = __fadd_rn(a0, a4), r1 = __fadd_rn(a1, a5);
+            const float r2 = __fadd_rn(a2, a6), r3 = __fadd_rn(a3, a7);
+            const float main = __fadd_rn(__fadd_rn(r0, r2), __fadd_rn(r1, r3));
+            if constexpr (Q5) result = __fadd_rn(main, summs[n]);
+            else {
+                const float minsum = __fadd_rn(__fadd_rn(m0, m2), __fadd_rn(m1, m3));
+                result = __fadd_rn(main, minsum);
+            }
+        }
+        res[n] = __shfl_sync(mask, result, 0, 8);
+    }
+}
+
+__device__ __forceinline__ float hsum8_group(float acc, int l) {
+    const unsigned mask = 0xffffffffu;
+    const float a0 = __shfl_sync(mask, acc, 0, 8), a1 = __shfl_sync(mask, acc, 1, 8);
+    const float a2 = __shfl_sync(mask, acc, 2, 8), a3 = __shfl_sync(mask, acc, 3, 8);
+    const float a4 = __shfl_sync(mask, acc, 4, 8), a5 = __shfl_sync(mask, acc, 5, 8);
+    const float a6 = __shfl_sync(mask, acc, 6, 8), a7 = __shfl_sync(mask, acc, 7, 8);
+    float result = 0.0f;
+    if (l == 0) {
+        const float r0 = __fadd_rn(a0, a4), r1 = __fadd_rn(a1, a5);
+        const float r2 = __fadd_rn(a2, a6), r3 = __fadd_rn(a3, a7);
+        result = __fadd_rn(__fadd_rn(r0, r2), __fadd_rn(r1, r3));
+    }
+    return __shfl_sync(mask, result, 0, 8);
+}
+
+template<int U, int NE>
+__device__ __forceinline__ void row_dot_q6_k_q8_k_dp4a_n(const uint8_t* row, size_t block_stride,
+                                                       const block_q8_K* const (&xs)[NE], int nb, int lane,
+                                                       float (&res)[NE]) {
+    const int l = lane & 7;
+    float acc[NE];
+#pragma unroll
+    for (int n = 0; n < NE; ++n) acc[n] = 0.0f;
+#pragma unroll U
+    for (int b = 0; b < nb; ++b) {
+        const auto* w = (const block_q6_K*) (row + (size_t) b * block_stride);
+        int32_t sum[NE];
+#pragma unroll
+        for (int n = 0; n < NE; ++n) sum[n] = 0;
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const uint32_t h4 = ld32_a2(w->qh + j * 32 + 4 * l);
+#pragma unroll
+            for (int g = 0; g < 4; ++g) {
+                const uint32_t l4 = ld32_a2(w->ql + j * 64 + (g & 1) * 32 + 4 * l);
+                const uint32_t low = (l4 >> (g >= 2 ? 4 : 0)) & 0x0f0f0f0fu;
+                const uint32_t high = ((h4 >> (2 * g)) & 0x03030303u) << 4;
+                const int32_t s = (int32_t) w->scales[j * 8 + 2 * g + l / 4];
+#pragma unroll
+                for (int n = 0; n < NE; ++n) {
+                    const int dot = __dp4a((int) (low | high), (int) ld32_a4(xs[n][b].qs + j * 128 + g * 32 + 4 * l), 0);
+                    sum[n] += s * dot;
+                }
+            }
+        }
+        const float wd = __half2float(w->d);
+#pragma unroll
+        for (int n = 0; n < NE; ++n) {
+            const int32_t si = sum[n] - 32 * ((int32_t) w->scales[2 * l] * xs[n][b].bsums[2 * l] +
+                                              (int32_t) w->scales[2 * l + 1] * xs[n][b].bsums[2 * l + 1]);
+            const float d = __fmul_rn(xs[n][b].d, wd);
+            acc[n] = __fmaf_rn(d, (float) si, acc[n]);
+        }
+    }
+#pragma unroll
+    for (int n = 0; n < NE; ++n) res[n] = hsum8_group(acc[n], l);
+}
+
+template<int U, int NE>
+__device__ __forceinline__ void row_dot_q8_0_q8_0_dp4a_n(const uint8_t* row, size_t row_stride,
+                                                       const block_q8_0* const (&xs)[NE], int nb, int lane,
+                                                       float (&res)[NE]) {
+    const int l = lane & 7;
+    float acc[NE];
+#pragma unroll
+    for (int n = 0; n < NE; ++n) acc[n] = 0.0f;
+#pragma unroll U
+    for (int kbx = 0; kbx < nb; ++kbx) {
+        const auto* w = (const block_q8_0*) (row + (size_t) kbx * row_stride);
+        const int wq = (int) ld32_a2(w->qs + 4 * l);
+        const float wd = __half2float(w->d);
+#pragma unroll
+        for (int n = 0; n < NE; ++n) {
+            const block_q8_0* a = xs[n] + kbx;
+            const int32_t si = __dp4a(wq, (int) ld32_a2(a->qs + 4 * l), 0);
+            const float d = __fmul_rn(wd, __half2float(a->d));
+            acc[n] = fmaf(d, (float) si, acc[n]);
+        }
+    }
+#pragma unroll
+    for (int n = 0; n < NE; ++n) res[n] = hsum8_group(acc[n], l);
+}
+
+template<int U, int NE>
+__device__ __forceinline__ void row_dot_q5_1_q8_1_dp4a_n(const uint8_t* row, const block_q8_1* const (&xs)[NE], int nb,
+                                                       int lane, float (&res)[NE]) {
+    const int l = lane & 7;
+    float acc[NE], summs[NE];
+#pragma unroll
+    for (int n = 0; n < NE; ++n) acc[n] = summs[n] = 0.0f;
+    const block_q5_1* w = (const block_q5_1*) row;
+    const int qbase = l * 4, qoff = (l & 3) * 4, qshift = l < 4 ? 0 : 4;
+#pragma unroll U
+    for (int ib = 0; ib < nb; ++ib) {
+        const uint32_t qh = (uint32_t) get_int_b4(w[ib].qh, 0);
+        const uint32_t q4 = (ld32_a4(w[ib].qs + qoff) >> qshift) & 0x0f0f0f0fu;
+        const uint32_t h = (qh >> qbase) & 0xfu;
+        const uint32_t hb = ((h & 1u) | ((h & 2u) << 7) | ((h & 4u) << 14) | ((h & 8u) << 21)) << 4;
+        const int wq = (int) (q4 | hb);
+        const float2 dm5 = __half22float2(w[ib].dm);
+#pragma unroll
+        for (int n = 0; n < NE; ++n) {
+            const int sumi = __dp4a(wq, (int) ld32_a4((const int8_t*) xs[n][ib].qs + qbase), 0);
+            const float2 ds8 = __half22float2(xs[n][ib].ds);
+            const float d5d8 = __fmul_rn(dm5.x, ds8.x);
+            acc[n] = __fmaf_rn((float) sumi, d5d8, acc[n]);
+            if (l == 0) summs[n] = __fadd_rn(summs[n], __fmul_rn(dm5.y, ds8.y));
+        }
+    }
+    const unsigned mask = 0xffffffffu;
+#pragma unroll
+    for (int n = 0; n < NE; ++n) {
+        const float a0 = __shfl_sync(mask, acc[n], 0, 8), a1 = __shfl_sync(mask, acc[n], 1, 8);
+        const float a2 = __shfl_sync(mask, acc[n], 2, 8), a3 = __shfl_sync(mask, acc[n], 3, 8);
+        const float a4 = __shfl_sync(mask, acc[n], 4, 8), a5 = __shfl_sync(mask, acc[n], 5, 8);
+        const float a6 = __shfl_sync(mask, acc[n], 6, 8), a7 = __shfl_sync(mask, acc[n], 7, 8);
+        float result = 0.0f;
+        if (l == 0) {
+            const float lo0 = __fadd_rn(a0, a4), lo1 = __fadd_rn(a1, a5);
+            const float lo2 = __fadd_rn(a2, a6), lo3 = __fadd_rn(a3, a7);
+            const float left = __fadd_rn(__fadd_rn(lo0, lo2), __fadd_rn(lo1, lo3));
+            result = __fadd_rn(left, summs[n]);
+        }
+        res[n] = __shfl_sync(mask, result, 0, 8);
+    }
+}
+
 }  // namespace
 }  // namespace lamina::kernels
