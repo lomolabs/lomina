@@ -23,6 +23,7 @@
 
 #include <atomic>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
@@ -43,13 +44,25 @@ constexpr int MAXT = 8;   // the verify window's tokens per group (kVerifyMaxT)
 // READ ON FIRST USE, NOT AT LOAD.  lamina-server applies its config's "env" (setenv) after the program has started and
 // runs the engine in the same process, so a variable read by a static initializer misses it: an earlier build read it at
 // load, and its profiles ran without the prefetch (in one run the pool's time per expert moved only by the spare core).
+//
+// LAMINA_KQ_PREFETCH_BYTES=N (with LAMINA_KQ_PREFETCH=1; for a sweep): the distance instead of 4096, 64 to 65536 bytes,
+// rounded down to a cache line.  Unset, or not a number in that range: 4096, as before (the latter said once).  Only
+// how far ahead the same lines are hinted changes; the loads, the dots and their order do not.
 std::atomic<int64_t> g_prefetch_set{-1};   // kq256_set_prefetch (tests) overrides the environment
 size_t prefetch_bytes() {
     const int64_t set = g_prefetch_set.load(std::memory_order_relaxed);
     if (set >= 0) return (size_t) set;
     static const size_t from_env = [] {
-        const char* v = std::getenv("LAMINA_KQ_PREFETCH");
-        return v != nullptr && std::strcmp(v, "1") == 0 ? (size_t) 4096 : (size_t) 0;
+        const char* on = std::getenv("LAMINA_KQ_PREFETCH");
+        const char* bytes = std::getenv("LAMINA_KQ_PREFETCH_BYTES");
+        if (on != nullptr && std::strcmp(on, "1") == 0 && bytes != nullptr && bytes[0] != '\0') {
+            char* end = nullptr;
+            const long long v = std::strtoll(bytes, &end, 10);
+            if (end == bytes || *end != '\0' || v < 64 || v > 65536)
+                std::fprintf(stderr, "lamina: LAMINA_KQ_PREFETCH_BYTES=%s is not 64..65536: the prefetch stays 4096 "
+                                     "bytes ahead\n", bytes);
+        }
+        return kq256_prefetch_from(on, bytes);
     }();
     return from_env;
 }
@@ -305,6 +318,14 @@ void dot_rows(int type, const uint8_t* row, int n, const void* const* act, int n
 
 bool kq256_supported(int type) { return type == 14 || type == 12 || type == 7 || type == 8; }
 size_t kq256_prefetch() { return prefetch_bytes(); }
+size_t kq256_prefetch_from(const char* on, const char* bytes) {
+    if (on == nullptr || std::strcmp(on, "1") != 0) return 0;
+    if (bytes == nullptr || bytes[0] == '\0') return 4096;
+    char* end = nullptr;
+    const long long v = std::strtoll(bytes, &end, 10);
+    if (end == bytes || *end != '\0' || v < 64 || v > 65536) return 4096;
+    return (size_t) v / 64 * 64;
+}
 void kq256_set_prefetch(size_t bytes) { g_prefetch_set.store((int64_t) bytes, std::memory_order_relaxed); }
 
 void kq256_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt,

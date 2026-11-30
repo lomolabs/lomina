@@ -61,7 +61,7 @@ int check(int type, int n, std::mt19937& rng) {
         for (int t = 0; t < T; ++t)
             tc->vec_dot(n, &ref[(size_t) r * T + t], 0, blob.data() + (size_t) r * row, 0, act[(size_t) t], 0, 1);
     int bad = 0;
-    for (const size_t pf : {(size_t) 0, (size_t) 4096}) {
+    for (const size_t pf : {(size_t) 0, (size_t) 4096, (size_t) 16384}) {   // (the distance never changes a bit)
         cpu::kq256_set_prefetch(pf);
         for (const int nt : {1, 2, 3, 5, 8}) {
             std::vector<std::vector<float>> out((size_t) nt, std::vector<float>((size_t) R, NAN));
@@ -85,7 +85,7 @@ int check(int type, int n, std::mt19937& rng) {
     }
     cpu::set_native_exact_swiglu(false);
     cpu::kq256_set_prefetch(0);
-    std::printf("  %-8s n=%-5d %s\n", ggml_type_name((ggml_type) type), n, bad ? "*** DIFFERS ***" : "bit-exact (1-8 tokens, prefetch 0/4096)");
+    std::printf("  %-8s n=%-5d %s\n", ggml_type_name((ggml_type) type), n, bad ? "*** DIFFERS ***" : "bit-exact (1-8 tokens, prefetch 0/4096/16384)");
     return bad ? 1 : 0;
 }
 
@@ -144,9 +144,27 @@ int main(int argc, char** argv) {
     // lamina-server sets its config's "env" after start (setenv) and runs the engine in-process: the switch must be read
     // on first use, so set here, after the program started, it has to take effect
     setenv("LAMINA_KQ_PREFETCH", "1", 1);
-    if (cpu::kq256_prefetch() != 4096) {
+    const size_t want_pf = cpu::kq256_prefetch_from("1", std::getenv("LAMINA_KQ_PREFETCH_BYTES"));
+    if (cpu::kq256_prefetch() != want_pf) {
         std::printf("kq_parity: LAMINA_KQ_PREFETCH=1 set after start was not seen (read at load?)\n");
         return 1;
+    }
+    {   // LAMINA_KQ_PREFETCH_BYTES's rule
+        int rule_bad = 0;
+        rule_bad += cpu::kq256_prefetch_from(nullptr, "8192") != 0;
+        rule_bad += cpu::kq256_prefetch_from("0", "8192") != 0;
+        rule_bad += cpu::kq256_prefetch_from("1", nullptr) != 4096;
+        rule_bad += cpu::kq256_prefetch_from("1", "") != 4096;
+        rule_bad += cpu::kq256_prefetch_from("1", "8192") != 8192;
+        rule_bad += cpu::kq256_prefetch_from("1", "1000") != 960;
+        rule_bad += cpu::kq256_prefetch_from("1", "64") != 64;
+        rule_bad += cpu::kq256_prefetch_from("1", "65536") != 65536;
+        rule_bad += cpu::kq256_prefetch_from("1", "32") != 4096;
+        rule_bad += cpu::kq256_prefetch_from("1", "70000") != 4096;
+        rule_bad += cpu::kq256_prefetch_from("1", "8k") != 4096;
+        std::printf("  %-40s %s (in use: %zu bytes)\n", "LAMINA_KQ_PREFETCH_BYTES rule", rule_bad ? "*** NO ***" : "yes",
+                    cpu::kq256_prefetch());
+        if (rule_bad) return 1;
     }
     ggml_cpu_init();
     if (argc > 1 && std::string(argv[1]) == "--bench") { bench(); return 0; }

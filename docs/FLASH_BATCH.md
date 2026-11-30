@@ -123,3 +123,11 @@ Why every value is unchanged:
 The one-phase block is unchanged. Not yet run on the GPU.
 
 With `LAMINA_BATCH_STATS=1`, `draft` counts each round from its launch to its collect, overlap included, and `gap` still measures the whole host time between windows: the gain shows as a smaller `gap`.
+
+## The CPU pool's prefetch distance (`LAMINA_KQ_PREFETCH_BYTES`)
+
+With `LAMINA_KQ_PREFETCH=1` the AVX2 expert kernels (`kq_avx2.cpp`: Q6_K, Q4_K and Q8_0 gate/up, Q5_1 and Q8_0 down) hint each weight block's lines 4096 bytes ahead. `LAMINA_KQ_PREFETCH_BYTES=N` sets that distance for a sweep:
+- 64 to 65536, rounded down to a cache line;
+- unset, or not a number in range, it stays 4096; an invalid value is reported once on stderr.
+
+It is read on first use, like `LAMINA_KQ_PREFETCH`. A prefetch is only a hint: the loads, the dots and their order do not change. `kq_parity` checks the kernels bit for bit at 0, 4096 and 16384 bytes, and checks the variable's rule. The pool's rate per busy thread (`LAMINA_BATCH_STATS=1`) shows whether a distance helps under the pool's own load.

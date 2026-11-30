@@ -11,8 +11,11 @@ namespace lamina::kernels::cpu {
 
 /// The GGML types these kernels compute: Q6_K (14), Q4_K (12), Q5_1 (7), Q8_0 (8).
 bool kq256_supported(int ggml_type);
-/// How far ahead (bytes) the kernels prefetch the weight rows: 4096 with LAMINA_KQ_PREFETCH=1, else 0 (none).
+/// How far ahead (bytes) the kernels prefetch the weight rows: with LAMINA_KQ_PREFETCH=1, LAMINA_KQ_PREFETCH_BYTES
+/// (64..65536, rounded down to a cache line) or else 4096; without it 0 (none).  Read on first use.
 size_t kq256_prefetch();
+/// That rule for the two variables' values (nullptr: unset): what kq256_prefetch returns for them.
+size_t kq256_prefetch_from(const char* prefetch, const char* bytes);
 /// Tests only: set that distance (0: none).  Not thread-safe against running kernels.
 void kq256_set_prefetch(size_t bytes);
 /// ff[t][r] = silu(gate_r . a[t]) * (up_r . a[t]), rows [r0, r1); gate rows at blob, up rows at blob + up_off.
