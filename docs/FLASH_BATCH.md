@@ -39,6 +39,11 @@ Unset, or Q <= 0: `FlashBatchOps::prefill_yield` stays empty and the scheduler c
 - a slot that ends, a read cancelled, and a window that fails inside a chunk;
 - the gates.
 
+With the other switches of the series:
+
+- `LAMINA_KV_FAR_STAGE=1` (docs/KV_TIERS.md, "Far stage"): a window may run between the sub-chunks of a staged QSA layer, while the stage holds that layer's K/V and the chunk's new cells are not yet stored back. The stage is the prompt path's own buffer, carved from the same loan: `set_kv_stage(kv_stage_pays(from, n))` comes before `pbuf.take`, so the lent, not-resident slots cover it, and without a loan it sits in the prompt path's own allocation. A window reads no expert from it, the frozen tiers write nothing into it, and only the reading slot's own state lacks the chunk's cells until the store. The reading slot is never in a window, and its turn checkpoint is taken after the chunk. The load, appends, attention and store are the same launches in the same stream order, with the stream drained at each safe point.
+- `LAMINA_BATCH_STATS=1`: windows inside a chunk are counted with the others of their active-slot count, with the lent experts on the CPU. The `slot N read ...` line gives how many there were. After such a window the adapter marks prompt work again (`BatchGapClock::prompt`), so a `gap` never holds a stretch of the chunk. `flash_batch_combined_test` checks that, and that it would fail without the mark. Counters only: no value changes.
+
 CPU controls run with `ctest -L cpu` when configured with tests, or directly:
 
 ```sh

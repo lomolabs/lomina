@@ -3819,10 +3819,8 @@ int lamina::program::run(int argc, char** argv) {
             return std::string(line);
         };
         // LAMINA_BATCH_STATS=1: when the last window ended, its active slots, and whether a prompt chunk ran since
-        // (then the next window's gap is a prompt read's, not counted)
-        Clock::time_point stats_end{};
-        int stats_slots = 0;
-        bool stats_prompt = true;
+        // (then the next window's gap is a prompt read's, not counted): core::BatchGapClock
+        lamina::core::BatchGapClock stats_gap;
         double stats_drafted = 0;   // the slot drafters' summed draft ms when the last window started
         // LAMINA_BATCH_TURN_REUSE=1 (opt-in; text only; not with the elastic K/V): every slot keeps up to
         // LAMINA_BATCH_TURN_REUSE_DEPTH (1 to 4, default 1) turn checkpoints - its sessions' fixed-size state (session_ckpt_*: every GDN layer's recurrence and conv history,
@@ -3958,7 +3956,7 @@ int lamina::program::run(int argc, char** argv) {
                 return true;
             };
         ops.prefill = [&](int b, int64_t from, int64_t n, std::string& e) {
-            stats_prompt = true;   // LAMINA_BATCH_STATS: the next window's gap holds this chunk (not counted)
+            stats_gap.prompt();   // LAMINA_BATCH_STATS: the next window's gap holds this chunk (not counted)
             if (kvg_failed) { e = "the elastic K/V failed earlier; the expert tier may be half-changed"; return false; }
             if (turn.depth > 0 && turn.reading[(size_t) b]) {
                 // a resumed or restored read's first chunk: the drafter writes its cells from max(from, its first); one
@@ -4045,8 +4043,8 @@ int lamina::program::run(int argc, char** argv) {
                           hit0 = drive.d.cache_hits + drive.d.tier_entries, look0 = hit0 + drive.d.cache_refused;
             // LAMINA_BATCH_STATS=1: the host time since the last window ended (its commit, the drafts, the scheduler,
             // this window's set-up), when no prompt chunk ran in between and the engine was not idle (a gap of more
-            // than kStatsIdleMs is a pause between requests, not counted); then the pool's counters before the window
-            constexpr double kStatsIdleMs = 50.0;
+            // than BatchGapClock::kIdleMs is a pause between requests, not counted); then the pool's counters before
+            // the window
             lamina::core::BatchWindow sw;
             int64_t calls0 = 0, parts0 = 0, stolen0 = 0, bytes0 = 0;
             uint64_t busy0 = 0, spin0 = 0, phase0 = 0;
@@ -4055,10 +4053,10 @@ int lamina::program::run(int argc, char** argv) {
                 double drafted = 0;   // every slot drafter's draft time so far (MtpDrafter::draft)
                 if (!o.mtp.empty())
                     for (int b = 0; b < o.batch; ++b) drafted += batch_mtp[(size_t) b]->ms_draft;
-                const double gap = std::chrono::duration<double, std::milli>(stage_t0 - stats_end).count();
-                if (!stats_prompt && stats_end != Clock::time_point{} && gap < kStatsIdleMs) {
-                    bstats->add_gap(stats_slots, gap);
-                    bstats->add_draft(stats_slots, drafted - stats_drafted);
+                const double gap = stats_gap.gap_ms(stage_t0);
+                if (gap >= 0) {
+                    bstats->add_gap(stats_gap.slots(), gap);
+                    bstats->add_draft(stats_gap.slots(), drafted - stats_drafted);
                 }
                 stats_drafted = drafted;
                 calls0 = drive.calls;
@@ -4104,9 +4102,7 @@ int lamina::program::run(int argc, char** argv) {
                     sw.stolen = (int64_t) pool.numa_stolen() - stolen0;
                     sw.bytes = pool.multi_bytes - bytes0;
                     bstats->add_window(sw);
-                    stats_end = stage_t1;
-                    stats_slots = runs;
-                    stats_prompt = false;
+                    stats_gap.ended(stage_t1, runs);
                 }
             }
             ++batch_round;
@@ -4124,7 +4120,7 @@ int lamina::program::run(int argc, char** argv) {
             if (!bstats) return ver.commit_slot_prefixes(keep, e);
             const Clock::time_point c0 = Clock::now();   // LAMINA_BATCH_STATS=1: the window's commit, timed
             const bool ok = ver.commit_slot_prefixes(keep, e);
-            bstats->add_commit(stats_slots, std::chrono::duration<double, std::milli>(Clock::now() - c0).count());
+            bstats->add_commit(stats_gap.slots(), std::chrono::duration<double, std::milli>(Clock::now() - c0).count());
             return ok;
         };
         // LAMINA_PREFILL_YIELD_MS=Q (opt-in; docs/FLASH_BATCH.md): while slots decode, a prompt chunk gives them a window
@@ -4157,6 +4153,7 @@ int lamina::program::run(int argc, char** argv) {
                         drive.frozen = true;
                         const bool ok = yield(ye);
                         drive.frozen = false;
+                        stats_gap.prompt();   // LAMINA_BATCH_STATS: the chunk goes on, so the next window's gap is not a gap
                         // the window's drafts set each decoding slot's M-RoPE table: the chunk's next rotations read this one
                         lamina::kernels::mrope_table_set(batch_sessions[(size_t) b]->mrope);
                         return ok;

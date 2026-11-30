@@ -6,6 +6,7 @@
 // and prints the lines to stderr when a request ends.  Unset, the engine creates none of these objects.
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <map>
@@ -178,6 +179,32 @@ private:
     BatchBucket b_[kMaxSlots + 1];
     std::map<std::array<int, 3>, std::pair<int64_t, double>> layouts_;   // (slots, rows, cut) -> windows, window ms
     int64_t seq_ = 0;
+};
+
+/// When a window's host time before it counts as a decode gap (BatchStats::add_gap: the last window's commit, drafts,
+/// the scheduler, this window's set-up): a window ended before it, no prompt work ran since (`prompt()`: a prompt chunk
+/// started, or one goes on after a window inside it, LAMINA_PREFILL_YIELD_MS), and it is shorter than kIdleMs (a
+/// longer one is a pause between requests).  `slots()`: the last window's active-slot count, which the gap, its drafts
+/// and the commit after a window are filed under.
+class BatchGapClock {
+public:
+    using Clock = std::chrono::steady_clock;
+    static constexpr double kIdleMs = 50.0;
+    void prompt() { prompt_ = true; }
+    /// at a window's start: the gap since the last window's end in ms when it counts, else -1
+    double gap_ms(Clock::time_point start) const {
+        if (prompt_ || end_ == Clock::time_point{}) return -1.0;
+        const double ms = std::chrono::duration<double, std::milli>(start - end_).count();
+        return ms < kIdleMs ? ms : -1.0;
+    }
+    /// a window of `slots` active slots ended at `end`
+    void ended(Clock::time_point end, int slots) { end_ = end; slots_ = slots; prompt_ = false; }
+    int slots() const { return slots_; }
+
+private:
+    Clock::time_point end_{};
+    int slots_ = 0;
+    bool prompt_ = true;
 };
 
 /// The verifier's slot-layout graph cache (Verifier::run_slot_rows, 24 entries), as LAMINA_BATCH_STATS sees it.
