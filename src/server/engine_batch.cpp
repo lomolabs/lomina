@@ -72,6 +72,9 @@ void carry_leg(json& carry, const json& leg) {
     carry["generated"] = (carry.contains("generated") ? carry["generated"].get<int64_t>() : 0) + (int64_t) num("generated");
     if (!carry.contains("prompt_ms")) carry["prompt_ms"] = num("prompt_ms");
     if (!jget(leg, "prompt_read").is_null() && !carry.contains("prompt_read")) carry["prompt_read"] = leg["prompt_read"];
+    if (jget(leg, "scheduling_max_gap_ms").is_number())
+        carry["scheduling_max_gap_ms"] = std::max(jget(carry, "scheduling_max_gap_ms").is_number() ? carry["scheduling_max_gap_ms"].get<double>() : 0.0,
+                                                   leg["scheduling_max_gap_ms"].get<double>());
 }
 
 json add_carry(const json& carry, json last) {
@@ -80,6 +83,9 @@ json add_carry(const json& carry, json last) {
     last["generated"] = (int64_t) num("generated") + jget(carry, "generated").get<int64_t>();
     last["prompt_ms"] = std::max(num("prompt_ms"), jget(carry, "prompt_ms").get<double>());
     if (carry.contains("prompt_read")) last["prompt_read"] = carry["prompt_read"];
+    if (jget(carry, "scheduling_max_gap_ms").is_number())
+        last["scheduling_max_gap_ms"] = std::max(jget(last, "scheduling_max_gap_ms").is_number() ? last["scheduling_max_gap_ms"].get<double>() : 0.0,
+                                                  carry["scheduling_max_gap_ms"].get<double>());
     return last;
 }
 
