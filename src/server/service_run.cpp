@@ -141,6 +141,7 @@ Prepared Service::prepare(json& messages, const json& tools, const json& kwargs,
     embeddings = Embeddings{};
     const std::vector<std::string> pics = images_of(messages);
     std::vector<std::pair<std::string, int64_t>> encoded;
+    std::unique_lock<std::timed_mutex> vision_turn;
     if (!pics.empty()) {
         if (offline && std::any_of(pics.begin(), pics.end(), is_url))
             throw RequestError("offline mode cannot download an image URL; send a data: image instead");
@@ -156,11 +157,10 @@ Prepared Service::prepare(json& messages, const json& tools, const json& kwargs,
             else if (is_url(src)) sources.emplace_back(Vision::download(src), true);
             else sources.emplace_back(src, false);
         }
-        {
-            // the engine and the image encoder must not work at the same time: encoding takes its turn as requests do
-            const auto held = turn(cancel);
-            encoded = vision->encode_all(sources, cancel);
-        }
+        // Keep this turn until the combined request file is copied below. Another
+        // image request may evict cached embeddings after encoding finishes.
+        vision_turn = turn(cancel);
+        encoded = vision->encode_all(sources, cancel);
         // one <|image_pad|> per image -> one per image token; only the markers the template writes for an image (right
         // after <|vision_start|>) are images, the same text inside a message stays text
         const std::vector<int32_t> literal = tok.encode("<|image_pad|>", false);
@@ -226,6 +226,7 @@ Prepared Service::prepare(json& messages, const json& tools, const json& kwargs,
         // #2228: each picture's key is its normalized bytes' hash (the encoder's file name)
         for (const auto& p : parts) embeddings.keys.push_back(std::filesystem::path(p).stem().string().substr(0, 16));
         write_temporary(embeddings.path, parts);
+        vision_turn.unlock();
     }
     if (req != nullptr && !jget(*req, "lamina_prefix").is_null())
         (*req)["lamina_prefix"] = resolve_prefix((*req)["lamina_prefix"], messages, tools, kwargs, ids, !encoded.empty());
