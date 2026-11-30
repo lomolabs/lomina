@@ -144,6 +144,7 @@ void terminal_failure_scenario(bool numerical, bool solo, bool during_admission,
         if (fields[0] != "DONE" && fields[0] != "BDONE") continue;
         const std::string finish = fields[fields[0] == "DONE" ? 5 : 3];
         if (finish != "error" && finish != "nonfinite") continue;
+        assert(lamina::program::terminal_engine_fatal(fields));
         const auto message = lamina::program::terminal_error_message(fields);
         assert(!message.empty());
         if (finish == "nonfinite") { ++nonfinite; assert(message == error); }

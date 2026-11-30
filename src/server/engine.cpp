@@ -290,8 +290,10 @@ void LaminaEngine::unload() {
 }
 
 void LaminaEngine::load() {
+    if (fatal_closed_.load()) throw EngineDied("the engine failed closed; restart the server before sending another request");
     if (!alive()) {
         close();
+        if (fatal_closed_.load()) throw EngineDied("the engine failed closed; restart the server before sending another request");
         starting_ = true;
         try {
             start();
@@ -304,9 +306,19 @@ void LaminaEngine::load() {
 }
 
 void LaminaEngine::send(const std::string& line) {
+    // In-flight consumers still drain their own terminal records. A late Stop
+    // must not replace that numerical failure with an unavailable-engine error.
+    const bool stopping = line == "STOP" || starts_with(line, "BSTOP ");
+    if (stopping && (fatal_closed_.load() || ended_.load() || in_ == nullptr)) return;
     if (in_ == nullptr || ended_.load()) throw EngineDied("the engine stopped unexpectedly (exit code " +
                                                           std::to_string(rc_.load()) + ")");
-    in_->push(line);
+    if (!in_->push(line)) {
+        // The reader can close before the pump has observed its fatal terminal.
+        // A late cancellation must still drain that terminal, not mask it.
+        if (stopping) return;
+        ended_ = true;
+        throw EngineDied("the engine input has closed; this request was not sent");
+    }
 }
 
 std::string LaminaEngine::death_note() {
@@ -404,6 +416,7 @@ void LaminaEngine::parse_done(const std::string& line) {
     pending_ = json::object();
     count_done();
     if (const std::string error = lamina::program::terminal_error_message(f); !error.empty()) fig["error_message"] = error;
+    if (lamina::program::terminal_engine_fatal(f)) fig["engine_fatal"] = true;
     if (f.size() >= 9) {
         fig["drafts_accepted"] = i(6);
         fig["drafts_offered"] = i(7);
@@ -665,8 +678,9 @@ MockEngine::MockEngine(const Tokenizer& tok, std::vector<std::string> scripts, i
     const std::vector<int32_t> end = tok.encode("<|im_end|>", true);
     for (const auto& s : scripts) {
         terminal_scripts_.push_back(s == "[[LAMINA_MOCK_NONFINITE]]" ? 1 :
-            s == "[[LAMINA_MOCK_BATCH_NONFINITE]]" ? 2 : s == "[[LAMINA_MOCK_BATCH_ABORT]]" ? 3 : 0);
-        std::vector<int32_t> ids = tok.encode(s, true);
+            s == "[[LAMINA_MOCK_BATCH_NONFINITE]]" ? 2 : s == "[[LAMINA_MOCK_BATCH_ABORT]]" ? 3 :
+            s == "[[LAMINA_MOCK_NONFINITE_AFTER_ONE]]" ? 4 : 0);
+        std::vector<int32_t> ids = tok.encode(terminal_scripts_.back() == 4 ? "PUBLIC partial answer" : s, true);
         ids.insert(ids.end(), end.begin(), end.end());
         scripts_.push_back(std::move(ids));
     }
@@ -676,6 +690,7 @@ MockEngine::MockEngine(const Tokenizer& tok, std::vector<std::string> scripts, i
 void MockEngine::generate(const std::vector<int32_t>& ids, int64_t max_new, const json&, Cancel& cancel,
                           const std::string& embeddings, const std::function<bool(int32_t)>& on_token,
                           const std::function<bool()>&) {
+    if (!alive()) throw EngineDied("the mock engine failed closed; this request was not sent");
     std::vector<int32_t> script;
     int terminal = 0;
     {
@@ -691,9 +706,12 @@ void MockEngine::generate(const std::vector<int32_t>& ids, int64_t max_new, cons
     drained.clear();
     if (terminal == 1) throw EngineNonFinite("mock engine non-finite logits (#879)");
     if (terminal >= 2) {
-        last = {{"generated", 0}, {"prompt_tokens", ids.size()}, {"prompt_ms", 0.0}, {"decode_ms", 0.0},
-                {"finish", terminal == 2 ? "nonfinite" : "error"},
-                {"error_message", terminal == 2 ? "non-finite batch logits; refusing to continue poisoned state" :
+        const bool partial = terminal == 4;
+        if (partial && max_new > 0 && !script.empty() && !on_token(script.front())) return;
+        if (!partial) fatal_closed_ = true;
+        last = {{"generated", partial ? 1 : 0}, {"prompt_tokens", ids.size()}, {"prompt_ms", 0.0}, {"decode_ms", 0.0},
+                {"finish", terminal == 3 ? "error" : "nonfinite"}, {"engine_fatal", !partial},
+                {"error_message", terminal != 3 ? "non-finite batch logits; refusing to continue poisoned state" :
                                                 "batch engine aborted after another slot's non-finite logits"}};
         ++dones;
         throw_terminal_error(last);

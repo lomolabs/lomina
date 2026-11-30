@@ -65,7 +65,9 @@ struct EngineStarting : std::runtime_error {
 };
 /// the engine's logits became non-finite (#879)
 struct EngineNonFinite : std::invalid_argument {
-    using std::invalid_argument::invalid_argument;
+    explicit EngineNonFinite(const std::string& message, bool fatal = false)
+        : std::invalid_argument(message), engine_fatal(fatal) {}
+    bool engine_fatal;
 };
 /// the engine refused the request (its ERR line): a 400 with its words
 struct EngineError : std::invalid_argument {
@@ -76,7 +78,8 @@ struct EngineError : std::invalid_argument {
 inline void throw_terminal_error(const json& figures) {
     const std::string finish = figures.value("finish", std::string{});
     const std::string error = figures.value("error_message", std::string{});
-    if (finish == "nonfinite") throw EngineNonFinite(error.empty() ? "the engine's logits became non-finite (#879)" : error);
+    if (finish == "nonfinite") throw EngineNonFinite(error.empty() ? "the engine's logits became non-finite (#879)" : error,
+                                                    figures.value("engine_fatal", false));
     if (finish == "error") throw EngineDied(error.empty() ? "the engine aborted this request" : error);
 }
 
@@ -195,7 +198,7 @@ public:
     void load() override;
     void close() override;
     bool unloaded() const override { return unloaded_; }
-    bool auto_load() const override { return true; }
+    bool auto_load() const override { return !fatal_closed_.load(); }
     /// the engine's own words on why it ended (its log's tail)
     std::string death_note() override;
     static std::string sampling_keys(const json& sampling);
@@ -224,6 +227,7 @@ private:
                           const std::function<bool()>& on_beat);
     void start_batch();   ///< after READY: the slots' state and the line pump
     void pump();
+    void retire_fatal();   ///< reject admissions now, while the engine finishes releasing its owned resources
     bool take_control(Cancel& cancel, size_t plen, std::optional<int64_t> after_epoch, bool is_new,
                       const std::function<void()>& beat);
     void control(Cancel& cancel, const std::function<void(int32_t)>& on_token, const std::function<bool()>& stop_when,
@@ -280,6 +284,7 @@ private:
     std::thread thread_;
     std::shared_ptr<LineChannel> in_, out_;   // to the engine, from it
     std::atomic<bool> ended_{true};
+    std::atomic<bool> fatal_closed_{false};  ///< only a new server process clears a fail-closed engine fault
     std::atomic<bool> finished_{true};        ///< the engine thread has returned
     std::atomic<int> rc_{-1};
     bool unloaded_ = true;
@@ -299,6 +304,10 @@ public:
     void generate(const std::vector<int32_t>& ids, int64_t max_new, const json& sampling, Cancel& cancel,
                   const std::string& embeddings, const std::function<bool(int32_t)>& on_token,
                   const std::function<bool()>& on_beat) override;
+    bool alive() override { return !fatal_closed_.load(); }
+    void load() override {
+        if (fatal_closed_.load()) throw EngineDied("the mock engine failed closed; restart the server before sending another request");
+    }
     std::vector<int32_t> last_prompt;
     std::string last_embeddings;
 
@@ -309,6 +318,7 @@ private:
     bool cycle_;
     size_t turns_ = 0;
     std::mutex mu_;
+    std::atomic<bool> fatal_closed_{false};
 };
 
 }  // namespace lamina

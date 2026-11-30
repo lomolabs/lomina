@@ -71,9 +71,10 @@ class FlashBatchServe {
         return quit_ || stop_epochs_[(size_t) b] != s.cancel_epoch ||
             ((admission || s.solo || s.admitting) && stop_epoch_ != s.stop_epoch);
     }
-    void finish(int b, const char* why, const std::string& error = {}) {
+    void finish(int b, const char* why, const std::string& error = {}, bool fatal = false) {
         FlashSlot& s = slots_[(size_t) b];
-        const std::string note = error.empty() ? "" : " error_hex=" + terminal_error_hex(error);
+        const std::string note = std::string(fatal ? " engine_fatal=1" : "") +
+            (error.empty() ? "" : " error_hex=" + terminal_error_hex(error));
         if (s.solo || s.admitting) serve_print("DONE %lld %zu %.3f %.3f %s 0 0 0 0 0%s\n", (long long) s.produced,
             s.request.prompt.size(), s.prompt_ms, ms(s.decoded), why, note.c_str());
         else serve_print("BDONE %d %lld %s %.3f scheduling_max_gap_ms=%.3f%s\n", b,
@@ -89,10 +90,10 @@ class FlashBatchServe {
             if (!s.active && !s.reading) continue;
             const bool numerical = std::find(bad.begin(), bad.end(), b) != bad.end();
             finish(b, numerical ? "nonfinite" : "error", numerical || bad.empty() ? error :
-                   "batch engine aborted after another slot's non-finite logits");
+                   "batch engine aborted after another slot's non-finite logits", true);
             terminal = true;
         }
-        if (!terminal) serve_print("ERR %s\n", error.c_str());
+        if (!terminal) serve_print("ERR %s engine_fatal=1\n", error.c_str());
     }
     bool step(std::string& err) {
         int rows[8], first[4]{}, count[4]{}, keep[4]{};

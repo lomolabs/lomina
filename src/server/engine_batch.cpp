@@ -121,12 +121,23 @@ void LaminaEngine::start_batch() {
     pump_ = std::thread([this] { pump(); });
 }
 
+void LaminaEngine::retire_fatal() {
+    fatal_closed_ = true;
+    ended_ = true;
+    // Preserve queued terminal output for its owners. Only ingress closes here;
+    // GPU/RAM teardown may still be running after the first terminal record.
+    if (in_ != nullptr) in_->close();
+    slot_cv_.notify_all();
+}
+
 void LaminaEngine::pump() {
     // the engine's lines: a slot's own (BT, BDONE) to its queue, the rest to the control lines
     std::shared_ptr<LineChannel> out = out_, ctl = ctl_lines_;
     std::vector<std::shared_ptr<LineChannel>> qs = slot_q_;
     std::string line;
     while (out->pop(line, -1) == 1) {
+        if ((starts_with(line, "DONE ") || starts_with(line, "BDONE ") || starts_with(line, "ERR ")) &&
+            lamina::program::terminal_engine_fatal(split_ws(line))) retire_fatal();
         if (starts_with(line, "BT ") || starts_with(line, "BDONE ")) {
             const std::vector<std::string> f = split_ws(line);
             if (f.size() > 1 && digits(f[1]) && std::stoul(f[1]) < qs.size()) {
@@ -342,7 +353,7 @@ std::string LaminaEngine::drain_control(const std::string& until, int born, doub
     // this one's leftovers; "" when the engine ended (or is another one: #1012) or never answered
     const double end = mono() + timeout_s;
     while (mono() < end) {
-        if (gen_ != born || !alive()) return "";
+        if (gen_ != born || (!alive() && !fatal_closed_.load())) return "";
         std::string line;
         const int got = ctl_lines_->pop(line, std::max(0.1, std::min(1.0, end - mono())));
         if (got == 0) continue;
@@ -363,6 +374,7 @@ void LaminaEngine::apply_bdone(const std::vector<std::string>& f) {
     if (digits(f[2])) l["generated"] = std::stoll(f[2]);
     l.erase("error_message");
     if (const std::string error = lamina::program::terminal_error_message(f); !error.empty()) l["error_message"] = error;
+    if (lamina::program::terminal_engine_fatal(f)) l["engine_fatal"] = true;
     for (size_t i = 5; i < f.size(); ++i) {
         constexpr std::string_view key = "scheduling_max_gap_ms=";
         if (f[i].rfind(key, 0) == 0) l["scheduling_max_gap_ms"] = std::atof(f[i].c_str() + key.size());
@@ -582,7 +594,7 @@ void LaminaEngine::generate_batched(const std::vector<int32_t>& ids, int64_t max
     auto cleanup = [&] {
         // a consumer that left early (or an error): the engine and this server stay in step
         try {
-            if ((phase == "solo" || phase == "admit") && (gen_ != born || !alive())) phase = "none";   // #1012: gone
+            if ((phase == "solo" || phase == "admit") && (gen_ != born || (!alive() && !fatal_closed_.load()))) phase = "none";   // #1012: gone
             if ((phase == "solo" || phase == "admit") && ctl_erred_) phase = "none";   // #1059: no DONE follows an ERR
             if (phase == "solo") {
                 send("STOP");

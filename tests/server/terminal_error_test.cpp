@@ -24,6 +24,13 @@ int main() {
     }
     assert(lamina::program::terminal_error_message({"error_hex=bad"}).empty());
     assert(lamina::program::terminal_error_message({"error_hex=zz"}).empty());
+    assert(!lamina::program::terminal_engine_fatal({"engine_fatal=0"}));
+    assert(lamina::program::terminal_engine_fatal({"DONE", "engine_fatal=1"}));
+    try {
+        lamina::throw_terminal_error(lamina::json{{"finish", "nonfinite"}, {"engine_fatal", true},
+                                                 {"error_message", numerical}});
+        assert(false);
+    } catch (const lamina::EngineNonFinite& e) { assert(e.engine_fatal && e.what() == numerical); }
     lamina::throw_terminal_error(lamina::json{{"finish", "length"}});
     lamina::throw_terminal_error(lamina::json{{"finish", "cancel"}});
     std::puts("PASS terminal protocol: original numerical errors and generic peer aborts stay distinct; malformed fields refuse");

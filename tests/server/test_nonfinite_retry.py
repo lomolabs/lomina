@@ -113,6 +113,38 @@ class PublicRetry(OutputDirectory):
         self.assertEqual(request["nonfinite_failures"], 2)
         self.assertEqual(request["nonfinite_retries"], 1)
 
+    def test_partial_nonfinite_is_error_with_retry_enabled_or_disabled(self):
+        for enabled in (False, True):
+            with self.subTest(nonfinite_retry=enabled):
+                port, proc, log = mock_server(self, "--script", "[[LAMINA_MOCK_NONFINITE_AFTER_ONE]]",
+                    "--config", config_file(nonfinite_retry=enabled))
+                wait_ready(port, proc, "lamina-server", log)
+                status, _, raw = call(port, "POST", "/v1/chat/completions", chat(), {})
+                self.assertEqual(status, 503, raw)
+                self.assertIn(b"non-finite batch logits", raw)
+                request = self.metrics(port)["requests"][0]
+                self.assertEqual(request["finish"], "error")
+                self.assertEqual(request["output_tokens"], 1)
+                self.assertEqual(request["nonfinite_failures"], 1)
+                self.assertEqual(request["nonfinite_retries"], 0)
+
+    def test_fatal_batch_fault_never_retries_or_restarts_on_next_request(self):
+        port, proc, log = mock_server(self, "--script", "[[LAMINA_MOCK_BATCH_NONFINITE]]",
+            "--script", "</think>\n\nMust not run.", "--config", config_file(nonfinite_retry=True))
+        wait_ready(port, proc, "lamina-server", log)
+        status, _, raw = call(port, "POST", "/v1/chat/completions", chat(), {})
+        self.assertEqual(status, 503, raw)
+        self.assertIn(b"non-finite batch logits", raw)
+        request = self.metrics(port)["requests"][0]
+        self.assertEqual(request["nonfinite_failures"], 1)
+        self.assertEqual(request["nonfinite_retries"], 0)
+        status, _, raw = call(port, "POST", "/v1/chat/completions", chat(), {})
+        self.assertEqual(status, 503, raw)
+        self.assertIn(b"failed closed", raw)
+        metrics = self.metrics(port)
+        self.assertEqual(metrics["totals"]["nonfinite_failures"], 1)
+        self.assertEqual(metrics["totals"]["nonfinite_retries"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

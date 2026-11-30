@@ -733,7 +733,7 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
             std::optional<std::vector<int32_t>> recover_prompt;
             std::optional<int32_t> named_marker;
             std::vector<int32_t> seg;
-            bool wrap = false, nonfinite = false, opens = false;
+            bool wrap = false, nonfinite = false, nonfinite_fatal = false, opens = false;
             std::exception_ptr nonfinite_error;
             double last_out = mono_s();
             auto on_token = [&](int32_t t) -> bool {
@@ -872,8 +872,9 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
             };
             try {
                 engine->generate(prompt, max_new - n, sampling, cancel, emb, on_token, on_beat);
-            } catch (const EngineNonFinite&) {
+            } catch (const EngineNonFinite& error) {
                 nonfinite = true;
+                nonfinite_fatal = error.engine_fatal;
                 nf.failed();
                 nonfinite_error = std::current_exception();
             } catch (const EngineSilent& e) {   // #481: the STOP was never acknowledged: the engine was given up
@@ -895,6 +896,12 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
             after_pass();
             if (leaving) break;
             if (nonfinite && !cancel.is_set()) {
+                if (nonfinite_fatal || n > 0 || !nf.enabled) {
+                    finish = "error";
+                    say(nonfinite_fatal ? "[lamina] fatal non-finite logits; the request failed and the engine requires a server restart" :
+                        "[lamina] non-finite logits; preserving the numerical request failure");
+                    std::rethrow_exception(nonfinite_error);
+                }
                 // #879: the engine emitted none of the poisoned window's tokens and reads its next prompt from token 0
                 if (nf.retry_before_first(n)) {
                     segments.resize(segments_before);   // the retry's DONE, not this one's, says what was reused
@@ -902,22 +909,10 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
                         "cached state: sending the request again once");
                     continue;
                 }
-                if (n == 0) {
-                    finish = "error";
-                    if (!nf.enabled) {
-                        say("[lamina] non-finite logits before the first token (#879); nonfinite_retry is false: preserving the engine error");
-                        std::rethrow_exception(nonfinite_error);
-                    }
-                    say("[lamina] the engine's logits became non-finite again on the retry (#879): the request ends "
-                        "with an error");
-                    throw EngineNonFinite("the model's output became non-finite (NaN) twice in a row (#879); the engine "
-                                          "has dropped its cached state - send the request again");
-                }
-                say("[lamina] the engine's logits became non-finite after " + std::to_string(n) + " tokens (#879): the "
-                    "reply ends here as \"length\"; the engine dropped its cached state, so the next request reads its "
-                    "prompt from the start");
-                finish = "length";
-                break;
+                finish = "error";
+                say("[lamina] the engine's logits became non-finite again on the retry (#879): the request ends with an error");
+                throw EngineNonFinite("the model's output became non-finite (NaN) twice in a row (#879); the engine "
+                                      "has dropped its cached state - send the request again");
             }
             if (recover_prompt && !cancel.is_set() && n < max_new) {
                 ++recovery_count;

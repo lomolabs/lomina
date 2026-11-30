@@ -55,10 +55,12 @@ private:
 /// lines from one thread to another
 class LineChannel {
 public:
-    void push(std::string line) {
+    bool push(std::string line) {
         std::lock_guard<std::mutex> lk(mu_);
+        if (closed_) return false;
         q_.push_back(std::move(line));
         cv_.notify_all();
+        return true;
     }
     /// the next line within `timeout_s` (< 0: no limit): 1 a line, 0 none in time, -1 the channel has ended
     int pop(std::string& out, double timeout_s) {

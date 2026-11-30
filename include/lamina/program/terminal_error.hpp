@@ -1,9 +1,13 @@
 #pragma once
+#include <algorithm>
 #include <string>
 #include <string_view>
 #include <vector>
 
 namespace lamina::program {
+inline bool terminal_engine_fatal(const std::vector<std::string>& fields) {
+    return std::find(fields.begin(), fields.end(), "engine_fatal=1") != fields.end();
+}
 // One whitespace-free field on a request's own DONE/BDONE. Never infer failure kind from message text.
 inline std::string terminal_error_hex(std::string_view message) {
     constexpr char digits[] = "0123456789abcdef";
