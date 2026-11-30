@@ -46,6 +46,7 @@
 namespace lamina::core {
 
 class NativeHead;
+struct GraphLog;   // core/batch_stats.hpp (LAMINA_BATCH_STATS)
 
 /// The CPU pool for a window: x_f (n_tok, n_embd), ids and their router weights (n_tok, k) -> out (n_tok * k,
 /// n_embd): the CPU's rows, the main GPU's zeroed unless `GpuPlanSink::host_rows_only`; a second GPU writes its own
@@ -209,6 +210,15 @@ public:
     /// returns the reason.  Set before the first `run`.
     void set_watch(WatchFn fn, void* user) { watch_ = fn; watch_user_ = user; }
 
+    /// LAMINA_BATCH_STATS=1 (diagnostics only; core/batch_stats.hpp): the slot-layout graph cache's misses, re-captures
+    /// and evictions, and each capture's time and the free VRAM after it, go to `log` (nullptr, the default: nothing is
+    /// recorded or printed, and no extra CUDA call is made).  The cache's keys, size and eviction are unchanged.
+    void set_batch_stats(GraphLog* log) { graph_log_ = log; }
+    /// The last batch window's token groups and cut (run_slot_rows), for the counters.
+    int last_batch_groups() const { return last_groups_; }
+    int last_batch_cut() const { return last_cut_; }
+    size_t slot_graphs() const { return slot_exec_.size(); }
+
     double ms_wait = 0, ms_pool = 0, ms_host = 0, ms_commit = 0, ms_predict = 0;
     int64_t windows = 0, predict_late = 0;
     /// Per GPU tier: the layers whose rows came after the CPU's, and the host time from the CPU's rows to theirs.
@@ -220,6 +230,8 @@ private:
     struct SlotGraph { cudaGraphExec_t exec = nullptr; uint64_t used = 0; };
     std::map<std::vector<int>, SlotGraph> slot_exec_;
     uint64_t slot_tick_ = 0;   // least-recently-used order of the cached slot layouts
+    GraphLog* graph_log_ = nullptr;   // LAMINA_BATCH_STATS (set_batch_stats)
+    int last_groups_ = 1, last_cut_ = 0;
     std::vector<lamina::kernels::SamplerParams> slot_sampling_;
     std::vector<const int32_t*> slot_history_;
     std::vector<int> slot_history_len_;

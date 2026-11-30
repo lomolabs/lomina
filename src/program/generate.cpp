@@ -12,6 +12,7 @@
 #include "lamina/program/serve_io.hpp"
 #include "lamina/program/flash_batch.hpp"
 #include "lamina/core/adaptive_tier.hpp"
+#include "lamina/core/batch_stats.hpp"
 #include "lamina/core/expert_cache.hpp"
 #include "lamina/core/gpu_select.hpp"
 #include "lamina/core/second_gpu.hpp"
@@ -3746,6 +3747,23 @@ int lamina::program::run(int argc, char** argv) {
                                      "side, the second slot's on a lane of its own\n");
             }
         }
+        // LAMINA_BATCH_STATS=1 (diagnostics only, default off; docs/FLASH_BATCH.md "Batch window counters"): per
+        // active-slot count, the windows' split of time (pool, GPU wait, the rest), the host time between windows
+        // (commit, drafts), the rows each CPU / VRAM / tier expert served, the pool's busy and steal shares and rate,
+        // the window layouts, and the graph cache's misses, re-captures and evictions - stderr lines at each request's
+        // end (core/batch_stats.hpp).  Nothing here changes scheduling, routing, residency, the graph cache or any
+        // arithmetic.  Unset (anything but "1"): nothing is created, counted or printed.
+        std::unique_ptr<lamina::core::BatchStats> bstats;
+        std::unique_ptr<lamina::core::GraphLog> bgraphs;
+        if (const char* sv = std::getenv("LAMINA_BATCH_STATS"); sv != nullptr && sv[0] == '1' && sv[1] == '\0') {
+            bstats = std::make_unique<lamina::core::BatchStats>();
+            bgraphs = std::make_unique<lamina::core::GraphLog>();
+            drive.d.stats = true;
+            pool.set_stats(true);
+            ver.set_batch_stats(bgraphs.get());
+            std::fprintf(stderr, "lamina batch: window counters on (LAMINA_BATCH_STATS=1): \"lamina batch stats\" lines "
+                                 "at each request's end\n");
+        }
         drive.d.plan = ver.plan_sink(); drive.d.host_res = ver.residency();
         drive.d.pcie_num = std::clamp((int) (o.pcie_frac * 256.0 + 0.5), 0, 256);
         ver.set_pcie_share(drive.d.pcie_num > 0);
@@ -3791,8 +3809,21 @@ int lamina::program::run(int argc, char** argv) {
                           "cpu_experts=%lld routed_experts=%lld expert_hits=%lld expert_lookups=%lld",
                           (long long) x.windows, x.window_ms, x.pool_ms, x.wait_ms, (long long) x.cpu_experts,
                           (long long) x.routed, (long long) x.hits, (long long) x.lookups);
+            if (bstats) {   // LAMINA_BATCH_STATS=1: the windows since the last request's end (the BDONE line is unchanged)
+                const std::string s = bstats->take_lines();
+                if (!s.empty()) {
+                    std::fputs(s.c_str(), stderr);
+                    std::fputs(bgraphs->line(bstats->seq(), ver.slot_graphs()).c_str(), stderr);
+                }
+            }
             return std::string(line);
         };
+        // LAMINA_BATCH_STATS=1: when the last window ended, its active slots, and whether a prompt chunk ran since
+        // (then the next window's gap is a prompt read's, not counted)
+        Clock::time_point stats_end{};
+        int stats_slots = 0;
+        bool stats_prompt = true;
+        double stats_drafted = 0;   // the slot drafters' summed draft ms when the last window started
         // LAMINA_BATCH_TURN_REUSE=1 (opt-in; text only; not with the elastic K/V): every slot keeps up to
         // LAMINA_BATCH_TURN_REUSE_DEPTH (1 to 4, default 1) turn checkpoints - its sessions' fixed-size state (session_ckpt_*: every GDN layer's recurrence and conv history,
         // each QSA indexer's raw tail, spare key, open block's pooled row and block position, the PLE history and token
@@ -3927,6 +3958,7 @@ int lamina::program::run(int argc, char** argv) {
                 return true;
             };
         ops.prefill = [&](int b, int64_t from, int64_t n, std::string& e) {
+            stats_prompt = true;   // LAMINA_BATCH_STATS: the next window's gap holds this chunk (not counted)
             if (kvg_failed) { e = "the elastic K/V failed earlier; the expert tier may be half-changed"; return false; }
             if (turn.depth > 0 && turn.reading[(size_t) b]) {
                 // a resumed or restored read's first chunk: the drafter writes its cells from max(from, its first); one
@@ -4011,16 +4043,70 @@ int lamina::program::run(int argc, char** argv) {
             const double pool0 = drive.cpu_ms, wait0 = ver.ms_wait;
             const int64_t miss0 = drive.d.multi_misses, entry0 = drive.d.multi_entries,
                           hit0 = drive.d.cache_hits + drive.d.tier_entries, look0 = hit0 + drive.d.cache_refused;
+            // LAMINA_BATCH_STATS=1: the host time since the last window ended (its commit, the drafts, the scheduler,
+            // this window's set-up), when no prompt chunk ran in between and the engine was not idle (a gap of more
+            // than kStatsIdleMs is a pause between requests, not counted); then the pool's counters before the window
+            constexpr double kStatsIdleMs = 50.0;
+            lamina::core::BatchWindow sw;
+            int64_t calls0 = 0, parts0 = 0, stolen0 = 0, bytes0 = 0;
+            uint64_t busy0 = 0, spin0 = 0, phase0 = 0;
+            int64_t nt0[4][9] = {};
+            if (bstats) {
+                double drafted = 0;   // every slot drafter's draft time so far (MtpDrafter::draft)
+                if (!o.mtp.empty())
+                    for (int b = 0; b < o.batch; ++b) drafted += batch_mtp[(size_t) b]->ms_draft;
+                const double gap = std::chrono::duration<double, std::milli>(stage_t0 - stats_end).count();
+                if (!stats_prompt && stats_end != Clock::time_point{} && gap < kStatsIdleMs) {
+                    bstats->add_gap(stats_slots, gap);
+                    bstats->add_draft(stats_slots, drafted - stats_drafted);
+                }
+                stats_drafted = drafted;
+                calls0 = drive.calls;
+                parts0 = (int64_t) pool.numa_parts();
+                stolen0 = (int64_t) pool.numa_stolen();
+                bytes0 = pool.multi_bytes;
+                busy0 = pool.busy_ns();
+                spin0 = pool.spin_ns();
+                phase0 = pool.phase_ns();
+                std::memcpy(nt0, drive.d.stat_nt, sizeof nt0);
+            }
             const bool ok = ver.run_slot_rows(rows, n, tokens, positions, &drive_pool_multi, &drive, out, e);
             if (ok) {
-                const double window_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - stage_t0).count();
+                const auto stage_t1 = std::chrono::steady_clock::now();
+                const double window_ms = std::chrono::duration<double, std::milli>(stage_t1 - stage_t0).count();
                 const int64_t hit1 = drive.d.cache_hits + drive.d.tier_entries, look1 = hit1 + drive.d.cache_refused;
+                int runs = 0;
                 for (int t = 0; t < n;) {
                     const int a = t++, b = rows[a]; while (t < n && rows[t] == b) ++t;
+                    ++runs;
                     SlotStage& x = slot_stage[(size_t) b];
                     ++x.windows; x.window_ms += window_ms; x.pool_ms += drive.cpu_ms - pool0; x.wait_ms += ver.ms_wait - wait0;
                     x.cpu_experts += drive.d.multi_misses - miss0; x.routed += drive.d.multi_entries - entry0;
                     x.hits += hit1 - hit0; x.lookups += look1 - look0;
+                }
+                if (bstats) {
+                    sw.slots = runs;
+                    sw.rows = n;
+                    sw.groups = ver.last_batch_groups();
+                    sw.cut = ver.last_batch_cut();
+                    sw.window_ms = window_ms;
+                    sw.pool_ms = drive.cpu_ms - pool0;
+                    sw.wait_ms = ver.ms_wait - wait0;
+                    sw.rings = drive.calls - calls0;
+                    sw.cpu_experts = drive.d.multi_misses - miss0;
+                    for (int dv = 0; dv < 4; ++dv)
+                        for (int c = 0; c < 9; ++c) sw.hist.n[dv][c] = drive.d.stat_nt[dv][c] - nt0[dv][c];
+                    sw.busy_ms = (double) (pool.busy_ns() - busy0) / 1e6;
+                    sw.spin_ms = (double) (pool.spin_ns() - spin0) / 1e6;
+                    sw.phase_ms = (double) (pool.phase_ns() - phase0) / 1e6;
+                    sw.threads = pool.draining_threads();
+                    sw.parts = (int64_t) pool.numa_parts() - parts0;
+                    sw.stolen = (int64_t) pool.numa_stolen() - stolen0;
+                    sw.bytes = pool.multi_bytes - bytes0;
+                    bstats->add_window(sw);
+                    stats_end = stage_t1;
+                    stats_slots = runs;
+                    stats_prompt = false;
                 }
             }
             ++batch_round;
@@ -4034,7 +4120,13 @@ int lamina::program::run(int argc, char** argv) {
             if (!nonfinite_slots.empty()) { e = "non-finite batch logits; refusing to continue poisoned state"; return false; }
             return true;
         };
-        ops.commit = [&](const int* keep, std::string& e) { return ver.commit_slot_prefixes(keep, e); };
+        ops.commit = [&](const int* keep, std::string& e) {
+            if (!bstats) return ver.commit_slot_prefixes(keep, e);
+            const Clock::time_point c0 = Clock::now();   // LAMINA_BATCH_STATS=1: the window's commit, timed
+            const bool ok = ver.commit_slot_prefixes(keep, e);
+            bstats->add_commit(stats_slots, std::chrono::duration<double, std::milli>(Clock::now() - c0).count());
+            return ok;
+        };
         // LAMINA_PREFILL_YIELD_MS=Q (opt-in; docs/FLASH_BATCH.md): while slots decode, a prompt chunk gives them a window
         // at its safe points (Prefill::between: layer, sub-chunk and expert-phase boundaries) once their last one is Q ms
         // old.  The chunk is the one the scheduler cut, read by the same ops.prefill: same launches, order and inputs.

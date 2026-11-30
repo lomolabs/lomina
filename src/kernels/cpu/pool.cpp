@@ -373,7 +373,7 @@ void ExpertPool::worker(int id) {
 
         // Drain: one claim per iteration, so a slow worker takes fewer experts and a fast one takes more.
         // Every job is the same size (all experts are 1,382,400 bytes), so there is nothing to schedule.
-        drain(id, scratch_[(size_t) id]);
+        timed_drain(id, scratch_[(size_t) id]);
         state_.fetch_add(1, std::memory_order_release);   // parked again
     }
 }
@@ -393,6 +393,28 @@ void ExpertPool::close_phase() {
          !state_.compare_exchange_weak(s, open | kClosed, std::memory_order_acq_rel, std::memory_order_relaxed);
          s = open)
         cpu_relax();
+}
+
+// LAMINA_BATCH_STATS (set_stats): the drain timed, the same drain either way
+void ExpertPool::timed_drain(int id, ExpertScratch& scratch) {
+    if (!stats_) {
+        drain(id, scratch);
+        return;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    drain(id, scratch);
+    busy_ns_.fetch_add((uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
+                           std::chrono::steady_clock::now() - t0).count(), std::memory_order_relaxed);
+}
+
+// a fused down part's wait for its expert's quantized h (timed with LAMINA_BATCH_STATS, only when it has to wait)
+void ExpertPool::wait_ready(int e) {
+    if (fstate_[(size_t) e].ready.load(std::memory_order_acquire) != 0) return;
+    const auto t0 = stats_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    while (fstate_[(size_t) e].ready.load(std::memory_order_acquire) == 0) cpu_relax();
+    if (stats_)
+        spin_ns_.fetch_add((uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
+                               std::chrono::steady_clock::now() - t0).count(), std::memory_order_relaxed);
 }
 
 void ExpertPool::drain(int id, ExpertScratch& scratch) {
@@ -437,7 +459,7 @@ void ExpertPool::drain(int id, ExpertScratch& scratch) {
                 }
             } else {
                 const int j = (int) i - na, e = j / fb_, part = j % fb_, he = (int) nfmt_->n_embd;
-                while (fstate_[(size_t) e].ready.load(std::memory_order_acquire) == 0) cpu_relax();
+                wait_ready(e);
                 native_down_part(e, he * part / fb_, he * (part + 1) / fb_);
             }
         } else if (mode_ >= 5) {
@@ -462,11 +484,15 @@ void ExpertPool::run_phase(int mode, int n_tasks, void (*first)(void*), void* ct
     njobs_ = n_tasks;
     head_.store(0, std::memory_order_relaxed);
     done_.store(0, std::memory_order_relaxed);
+    const auto t0 = stats_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     open_phase();
     if (first != nullptr) first(ctx);
-    if (host_works_) drain(-1, host_scratch_);
+    if (host_works_) timed_drain(-1, host_scratch_);
     while (done_.load(std::memory_order_acquire) != (uint32_t) n_tasks) cpu_relax();
     close_phase();
+    if (stats_)
+        phase_ns_ += (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
+                         std::chrono::steady_clock::now() - t0).count();
 }
 
 void ExpertPool::run_split(ExpertJob* jobs, int n) {
@@ -631,7 +657,7 @@ void ExpertPool::fused_task(int off, int n, uint32_t i) {
     } else {
         const int j = (int) i - na, e = ford_[(size_t) (off + j / fb_)], part = j % fb_, he = (int) nfmt_->n_embd;
         // every gate/up part of `e` is earlier in this queue, so it has been claimed and is running: the wait ends
-        while (fstate_[(size_t) e].ready.load(std::memory_order_acquire) == 0) cpu_relax();
+        wait_ready(e);
         native_down_part(e, he * part / fb_, he * (part + 1) / fb_);
     }
 }

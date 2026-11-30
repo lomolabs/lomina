@@ -129,19 +129,32 @@ int check_fused_queues() {
     std::vector<int> nodes;
     for (int i = 0; i < workers; ++i) nodes.push_back(i % 2);
     split.set_numa({{blobs.data(), cut, 0}, {cut, blobs.data() + blobs.size(), 1}}, nodes, 0);
-    int bad = 0;
-    std::vector<float> a, b;
+    // LAMINA_BATCH_STATS's pool counters (set_stats): the same layer with its drains, waits and phases timed
+    cpu::ExpertPool timed(workers, /*pin=*/false, /*host_works=*/true);
+    timed.set_numa({{blobs.data(), cut, 0}, {cut, blobs.data() + blobs.size(), 1}}, nodes, 0);
+    timed.set_stats(true);
+    int bad = 0, bad_timed = 0;
+    std::vector<float> a, b, c;
     for (int round = 0; round < 40; ++round) {
         layer(single, round, a);
         layer(split, round, b);
+        layer(timed, round, c);
         bad += std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) != 0;
+        bad_timed += std::memcmp(b.data(), c.data(), b.size() * sizeof(float)) != 0;
     }
     const bool counted = split.numa_parts() > 0 && single.numa_parts() == 0;
     std::printf("  %-48s %s (40 layers; %llu parts, %llu stolen)\n", "fused layer: two node queues = one queue",
                 bad == 0 && counted ? "yes" : "*** NO ***", (unsigned long long) split.numa_parts(),
                 (unsigned long long) split.numa_stolen());
+    // timed: the same bytes; the clocks ran (busy within the threads' share of the phases); untimed pools read none
+    const double busy = (double) timed.busy_ns(), phases = (double) timed.phase_ns() * timed.draining_threads();
+    const bool timed_ok = bad_timed == 0 && timed.busy_ns() > 0 && timed.phase_ns() > 0 && busy <= 1.05 * phases &&
+                          split.busy_ns() == 0 && split.phase_ns() == 0 && split.spin_ns() == 0;
+    std::printf("  %-48s %s (busy %.0f%% of %d threads' phases, spin %.3f ms)\n",
+                "fused layer timed (LAMINA_BATCH_STATS) = untimed", timed_ok ? "yes" : "*** NO ***",
+                phases > 0 ? 100.0 * busy / phases : 0.0, timed.draining_threads(), (double) timed.spin_ns() / 1e6);
     cpu::set_native_exact_swiglu(false);
-    return bad == 0 && counted ? 0 : 1;
+    return bad == 0 && counted && timed_ok ? 0 : 1;
 #endif
 }
 

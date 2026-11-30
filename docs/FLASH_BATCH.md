@@ -54,3 +54,27 @@ c++ -std=c++20 -O1 -g -Wall -Wextra -Werror -pthread -Iinclude \
 The test uses fake model operations. It checks four active slots, four/eight row layouts, accepted/rejected proposal groups, per-slot cancellation while peers complete, isolated token histories/seeds, bounded prefill scheduling, mock image admission and malformed/context-exceeding input. Checks remain active in Release builds. Cancellation uses per-request epoch snapshots: malformed slot IDs are ignored, later admissions cannot erase an active slot's cancellation, and requests queued after an earlier cancellation start fresh. It does not execute CUDA or an image encoder. Native CUDA build, four simultaneous full-context text/vision runs, target-only/MTP parity, request cancellation and 40 tok/s per stream were still open when this was written; the report has the GPU results.
 
 A numerical batch failure emits a request-scoped terminal record for every affected live request before the engine exits. Only slots whose own verifier rows contain non-finite logits get `finish=nonfinite`; peers and an unrelated admission get `finish=error`. The optional hex-encoded terminal error field preserves the original numerical message without classifying messages by substring. The server maps numerical records to EngineNonFinite and peer aborts to EngineDied. The request counters therefore distinguish actual numerical failures from peers canceled by engine loss. Multiple bad verifier rows are collected, not just the first. This is fail-closed termination, not per-slot recovery.
+
+## Batch window counters (`LAMINA_BATCH_STATS=1`)
+
+Diagnostics only, default off. With the switch unset nothing is created, counted or printed, and no extra clock or CUDA call runs. With it on, the engine adds `lamina batch stats` lines to stderr each time a request ends; BDONE, the HTTP figures and every computed value are unchanged. The pure bookkeeping is `include/lamina/core/batch_stats.hpp` (test: `tests/core/batch_stats_test.cpp`, CPU only).
+
+One line per active-slot count `s` that ran a window since the previous print:
+
+| Field | Meaning |
+|---|---|
+| `windows`, `rows/w`, `split` | windows, rows a window, share split into two token groups |
+| `window`, `pool`, `wait`, `other` | ms a window: wall, CPU pool (host), host waiting for a router doorbell (GPU on the critical path), the rest (staging, head, sync) |
+| `gap (n)` | ms from a window's end to the next one's start (commit, drafts, scheduler), counted only when no prompt chunk ran between them and the gap is under 50 ms (a pause between requests is not a gap) |
+| `commit`, `draft` | ms per commit (`commit_slot_prefixes`) and the slots' summed draft time per counted gap (`MtpDrafter::ms_draft`) |
+| `rings/w`, `cpu_experts/w` | pool calls and distinct CPU (layer, expert) pairs a window |
+| `cpu_entries/expert`, `cpu_nt` | rows a CPU expert served, and the histogram of 1..8 rows (totals over the windows) |
+| `vram_*`, `tier_*`, `pcie_groups/w` | the same for the main GPU's cache hits, the GPU tier (second GPU) and the PCIe share |
+| `pool busy` | the draining threads' time inside their drains over (threads x phase time) |
+| `spin` | ms a window that fused down parts waited for their expert's h |
+| `steal` | NUMA-split parts taken from the other node's queue |
+| `GB/s` | expert bytes the pool computed per ms of pool time |
+
+A `layouts` line lists the most frequent window layouts as `s<slots> T<rows> cut<first row of group B>` with their count and mean window ms. A `graphs` line gives the slot-layout graph cache since start: windows, misses (each captures a graph), re-captures (misses of a layout held before), evictions, captures (including the single-stream graphs), mean capture ms, cached layouts, layouts seen, and the least free VRAM right after a capture. Each capture also prints its own `lamina batch stats: the N-token capture took ...` line.
+
+Cost when on: two clock reads per pool thread per phase, one per waiting down part, a 36-entry histogram per pool call, and `cudaMemGetInfo` after each graph capture. The pool and dispatch counters only time and count the same tasks in the same order; `numa_test` checks that a timed fused layer gives the untimed layer's bytes.

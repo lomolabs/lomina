@@ -1,6 +1,7 @@
 // src/core/verify.cpp - see include/lamina/core/verify.hpp.
 #include "lamina/core/verify.hpp"
 #include "lamina/core/batch_rows.hpp"
+#include "lamina/core/batch_stats.hpp"
 #include "lamina/kernels/mrope.hpp"
 #if defined(_WIN32)
 #include <intrin.h>
@@ -1256,6 +1257,7 @@ bool Verifier::record_window(int T, cudaStream_t origin, std::string& err) {
 
 bool Verifier::capture(int T, std::string& err) {
     if (exec_[T] != nullptr) return true;
+    const Clock::time_point capture_t0 = graph_log_ != nullptr ? Clock::now() : Clock::time_point{};
     if (profile_ && stamps_ == nullptr &&
         cudaMalloc(&stamps_, (size_t) (lamina::kernels::kVerifyMaxT + 1) * (size_t) (g_->n_layers + 1) * kStamps *
                                  sizeof(unsigned long long)) != cudaSuccess) {
@@ -1289,6 +1291,14 @@ bool Verifier::capture(int T, std::string& err) {
     const cudaError_t us = cudaStreamSynchronize(cs_);
     std::fprintf(stderr, "lamina verify: captured the %d-token window (upload %s, sync %s)\n", T,
                  cudaGetErrorString(ue), cudaGetErrorString(us));
+    if (graph_log_ != nullptr) {   // LAMINA_BATCH_STATS=1: what the capture cost, and the VRAM left after it
+        const double ms = ms_since(capture_t0);
+        size_t free_b = 0, total_b = 0;
+        const bool got = cudaMemGetInfo(&free_b, &total_b) == cudaSuccess;
+        graph_log_->captured(ms, got ? (int64_t) (free_b >> 20) : -1);
+        std::fprintf(stderr, "lamina batch stats: the %d-token capture took %.1f ms, %lld MiB free after it, %zu slot "
+                             "layouts cached\n", T, ms, got ? (long long) (free_b >> 20) : -1LL, slot_exec_.size());
+    }
     return true;
 }
 
@@ -1867,17 +1877,24 @@ bool Verifier::run_slot_rows(const int* rows, int T, const int32_t* tokens, cons
     // Each run is synchronized before returning. Bound graph residency across changing slot/proposal layouts:
     // multi-draft windows have more layouts, so evict the least recently used one, never a hot layout.
     constexpr size_t kSlotGraphs = 24;
+    if (graph_log_ != nullptr) {   // LAMINA_BATCH_STATS=1 (counted before the lookup below inserts the key)
+        const auto it = slot_exec_.find(key);
+        graph_log_->will_run(key, it != slot_exec_.end() && it->second.exec != nullptr);
+    }
     if (!slot_exec_.contains(key) && slot_exec_.size() >= kSlotGraphs) {
         auto old = slot_exec_.begin();
         for (auto it = slot_exec_.begin(); it != slot_exec_.end(); ++it)
             if (it->second.used < old->second.used) old = it;
         if (old->second.exec) cudaGraphExecDestroy(old->second.exec);
         slot_exec_.erase(old);
+        if (graph_log_ != nullptr) ++graph_log_->evictions;
     }
     // the layout decides the groups (the graph key holds the layout, so a cached graph always matches them); the
     // single-stream graph of the same T keeps its own groups, restored below
     const int solo_groups = groups_[T];
     groups_[T] = batch_split_groups(rows, T, batch_split_, batch_split_multi_, &batch_cut_);
+    last_groups_ = groups_[T];
+    last_cut_ = batch_cut_;
     SlotGraph& entry = slot_exec_[key];
     entry.used = ++slot_tick_;
     cudaGraphExec_t& cached = entry.exec;

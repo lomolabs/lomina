@@ -152,6 +152,11 @@ struct ExpertDispatch {
     std::vector<float> usage;
     int64_t multi_misses = 0;      ///< distinct (layer, expert) pairs the CPU computed in verify windows
     int64_t multi_entries = 0;     ///< routed (token, expert) entries the CPU served in verify windows
+    /// LAMINA_BATCH_STATS=1 (diagnostics only; core/batch_stats.hpp): per verify-window pool call, each distinct
+    /// (layer, expert) pair's entries by the device that computed it - [0] the CPU, [1] the main GPU's VRAM, [2] a GPU
+    /// tier, [3] the PCIe share - in bucket min(entries, 8).  `stats` false (the default): never written.
+    bool stats = false;
+    int64_t stat_nt[4][9] = {};
     /// Routed (token, expert) entries per (layer, expert) in verify windows, when the caller sizes it: how many of
     /// the entries a cache of the N most-routed experts would serve.
     std::vector<uint32_t> routed;

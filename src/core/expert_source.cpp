@@ -177,6 +177,12 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         }
         for (int64_t i = i0; i < n; ++i)
             if (first_of[i] == i0) kind[i] = kd;
+        if (d.stats && e >= 0 && e < d.n_expert) {   // LAMINA_BATCH_STATS=1: this pair's entries, by its device
+            int c = 0;
+            for (int64_t i = i0; i < n; ++i) c += first_of[i] == i0 ? 1 : 0;
+            const int dev = kd < 0 ? 0 : kd == 0 ? 1 : kd >= 2 ? 2 : 3;
+            ++d.stat_nt[dev][c < 8 ? c : 8];
+        }
     }
     for (int t = 0; t < NT; ++t) g2_start[t][n2g[t]] = n2e[t];
     if (S2 != nullptr) {   // the main GPU takes each tier's rows once its flag rises: at once without a share

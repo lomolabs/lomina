@@ -212,6 +212,16 @@ public:
     /// the split's stealing absorbed).
     uint64_t numa_parts() const { return numa_parts_.load(std::memory_order_relaxed); }
     uint64_t numa_stolen() const { return numa_stolen_.load(std::memory_order_relaxed); }
+    /// LAMINA_BATCH_STATS=1 (diagnostics only, set once before the first layer; core/batch_stats.hpp): every thread's
+    /// time inside its drains (busy), a fused down part's wait for its expert's h (spin), and the host's phases (from
+    /// opening one to closing it), in nanoseconds since the start.  Off (the default): no clock is read and these stay 0.
+    /// They time the same tasks in the same order: the work and its bytes do not change.
+    void set_stats(bool on) { stats_ = on; }
+    uint64_t busy_ns() const { return busy_ns_.load(std::memory_order_relaxed); }
+    uint64_t spin_ns() const { return spin_ns_.load(std::memory_order_relaxed); }
+    uint64_t phase_ns() const { return phase_ns_; }   // host thread only
+    /// The threads that drain a phase: the workers, and the host when it drains too.
+    int draining_threads() const { return n_ + (host_works_ ? 1 : 0); }
 
     /// The native runs' phases, accumulated ms: gate/up rows, the intermediate quantization, down rows.
     double ms_multi_gu = 0, ms_multi_q = 0, ms_multi_down = 0;
@@ -315,6 +325,12 @@ private:
     struct alignas(64) Head { std::atomic<uint32_t> v{0}; };
     Head fhead_[2];
     std::atomic<uint64_t> numa_parts_{0}, numa_stolen_{0};
+    // LAMINA_BATCH_STATS (set_stats): written before any phase opens, read by the threads after they join one
+    bool stats_ = false;
+    std::atomic<uint64_t> busy_ns_{0}, spin_ns_{0};
+    uint64_t phase_ns_ = 0;
+    void timed_drain(int id, ExpertScratch& scratch);
+    void wait_ready(int e);
 };
 #ifdef _MSC_VER
 #pragma warning(pop)
