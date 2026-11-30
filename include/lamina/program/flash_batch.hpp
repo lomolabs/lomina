@@ -41,7 +41,67 @@ struct FlashSlot {
     uint64_t stop_epoch = 0, cancel_epoch = 0;
     double prompt_ms = 0, max_gap_ms = 0;
     std::chrono::steady_clock::time_point started, decoded, scheduled;
+    /// Prompt tokens the slot's sessions already held (a resume or a turn restore): the request read from there.
+    int64_t reused = 0;
 };
+/// LAMINA_BATCH_TURN_REUSE: one of a slot's turn checkpoints - its sessions' fixed-size state (GDN, indexer tail,
+/// spare key, open pooled row and block position, PLE history and token window) after positions [0, pos), in the
+/// adapter's buffer `buf`, and `token` the prompt's token at pos (its <|im_start|>: the drafter's cell pos - 1 pairs
+/// R(pos - 1) with it).  The K/V cells below pos are the ones the slot's sessions hold, so only a prompt that agrees
+/// with the slot's held tokens on [0, pos) and has `token` at pos may continue from it.
+struct FlashTurnCkpt {
+    int64_t pos = 0;
+    int buf = 0;
+    int64_t token = -1;
+};
+/// Where a request starts reading in a slot: `from` prompt positions are already in its sessions; `ckpt` >= 0: by
+/// restoring that turn checkpoint (an index into the slot's list), -1 with from > 0: by resuming what they hold.
+struct FlashReuse {
+    int64_t from = 0;
+    int ckpt = -1;
+};
+/// The turn checkpoint of a prompt read from `from` (pure; the --serve path's rule): the position of its last
+/// `turn_token` (<|im_start|>) in (from, total), total = prompt.size() - 1, so the state then holds the conversation
+/// before the turn the next request re-renders; moved in front of the turn before it when that one opens with
+/// `tail_role_token` (#458: a short trailing turn, e.g. a reasoning-effort system turn, the next prompt drops).
+/// 0: none (no such token, or turn_token < 0).
+inline int64_t flash_turn_checkpoint(const std::vector<int64_t>& prompt, int64_t from, int64_t turn_token,
+                                     int64_t tail_role_token) {
+    if (turn_token < 0) return 0;
+    const int64_t n = (int64_t) prompt.size();
+    int64_t q = 0;
+    for (int64_t i = n - 2; i > from; --i)
+        if (prompt[(size_t) i] == turn_token) { q = i; break; }
+    if (q > 0 && tail_role_token >= 0)
+        for (int64_t i = q - 1; i > from; --i)
+            if (prompt[(size_t) i] == turn_token) {
+                if (prompt[(size_t) i + 1] == tail_role_token) q = i;
+                break;
+            }
+    return q;
+}
+/// What a slot's sessions serve of `prompt` (pure): all of `held` (the fed tokens they hold; held_ok: they hold
+/// exactly those) when the prompt extends it (`resume`), else the deepest of `ckpts` (ascending) the prompt agrees
+/// with on [0, pos) and at pos (`restore`), else nothing.
+inline FlashReuse flash_reuse(const std::vector<int32_t>& held, bool held_ok, const std::vector<FlashTurnCkpt>& ckpts,
+                              const std::vector<int64_t>& prompt, bool resume, bool restore) {
+    FlashReuse r;
+    if (!held_ok || held.empty()) return r;
+    const size_t m = std::min(held.size(), prompt.size());
+    size_t lcp = 0;
+    while (lcp < m && (int64_t) held[lcp] == prompt[lcp]) ++lcp;
+    if (resume && lcp == held.size() && held.size() < prompt.size()) { r.from = (int64_t) held.size(); return r; }
+    if (!restore) return r;
+    for (int k = (int) ckpts.size() - 1; k >= 0; --k) {
+        const FlashTurnCkpt& c = ckpts[(size_t) k];
+        if (c.pos > 0 && (size_t) c.pos <= lcp && (size_t) c.pos < prompt.size() && prompt[(size_t) c.pos] == c.token) {
+            r.from = c.pos;
+            r.ckpt = k;
+            return r;
+        }
+    }
+    return r;
+}
 struct FlashBatchOps {
     std::function<bool(int, const FlashRequest&, std::string&)> prepare;
     std::function<bool(int, int64_t, int64_t, std::string&)> prefill;
@@ -59,6 +119,23 @@ struct FlashBatchOps {
     /// already hold (the fed tokens of its last text-only request) WITHOUT resetting them; only the rest is prefilled.
     /// The server promotes a lone (solo) request into a slot with its prompt and what it generated: slot 0 holds that.
     std::function<bool(int, const FlashRequest&, std::string&)> resume;
+    /// Optional (LAMINA_BATCH_TURN_REUSE=1; LAMINA_BATCH_TURN_REUSE_DEPTH, default 1): up to `depth` turn checkpoints
+    /// per slot (FlashTurnCkpt), each in a buffer of its own the adapter allocated at start-up.  A text request whose
+    /// prompt reaches a turn boundary saves one there (the prompt read stops a chunk at it); a later text request that
+    /// agrees with the slot's held tokens up to a checkpoint restores it and reads only from there.  Kept only while
+    /// the slot's held tokens are (a request that ended normally, text only); a prepare drops them all.  Unset (on()
+    /// false), nothing of this runs and every line prints as without it.
+    struct Turn {
+        int depth = 0;
+        int64_t turn_token = -1;        ///< <|im_start|>
+        int64_t tail_role_token = -1;   ///< --tail-role-token (-1: off)
+        /// checkpoint(slot, buf, pos): the slot's state after [0, pos) into buffer buf.  false: none taken there.
+        std::function<bool(int, int, int64_t)> checkpoint;
+        /// restore(slot, buf, pos, request, why): the slot continues at pos from buffer buf, the request bound as a
+        /// resume binds it.  false: declined or failed (why says which); the slot is then prepared from 0.
+        std::function<bool(int, int, int64_t, const FlashRequest&, std::string&)> restore;
+        bool on() const { return depth > 0 && turn_token >= 0 && checkpoint && restore; }
+    } turn;
 };
 
 class FlashBatchServe {
@@ -66,6 +143,7 @@ class FlashBatchServe {
     std::vector<FlashSlot> slots_;
     std::vector<std::vector<int32_t>> held_;   // per slot: the fed tokens its sessions hold (keep_held)
     std::vector<bool> held_ok_;
+    std::vector<std::vector<FlashTurnCkpt>> ckpts_;   // per slot: its turn checkpoints, positions ascending
     FlashBatchOps ops_;
     const ServeIo& io_;
     int64_t context_, vocab_, chunk_;
@@ -96,20 +174,50 @@ class FlashBatchServe {
         const FlashSlot& s = slots_[(size_t) b];
         const std::string w = why ? why : "";
         held_ok_[(size_t) b] = !fatal && s.request.image_file.empty() && (w == "stop" || w == "length" || w == "cancel");
-        if (held_ok_[(size_t) b]) held_[(size_t) b] = s.history; else held_[(size_t) b].clear();
+        if (held_ok_[(size_t) b]) held_[(size_t) b] = s.history; else { held_[(size_t) b].clear(); ckpts_[(size_t) b].clear(); }
+    }
+    // With turn reuse, a request that ended before its decode (a read cancelled at a chunk boundary, or max_new = 0):
+    // its sessions hold the prompt's positions [0, read), and the turn checkpoints it carried or took below them.
+    void keep_read(int b, int64_t read) {
+        const FlashSlot& s = slots_[(size_t) b];
+        held_ok_[(size_t) b] = s.request.image_file.empty() && read > 0;
+        held_[(size_t) b].clear();
+        if (!held_ok_[(size_t) b]) { ckpts_[(size_t) b].clear(); return; }
+        for (int64_t i = 0; i < read; ++i) held_[(size_t) b].push_back((int32_t) s.request.prompt[(size_t) i]);
+    }
+    // DONE field 8 and BDONE reused=: the prompt tokens the read skipped, with turn reuse only (without it the lines
+    // stay as before it: 0 and absent, also after a LAMINA_BATCH_SLOT_RESUME resume)
+    int64_t shown_reused(const FlashSlot& s) const { return ops_.turn.on() ? s.reused : 0; }
+    // the slot's state at the turn boundary `pos` into a buffer: a free one, else the shallowest checkpoint's
+    void save_turn(int b, int64_t pos) {
+        auto& cks = ckpts_[(size_t) b];
+        int buf = -1;
+        for (int k = 0; k < ops_.turn.depth && buf < 0; ++k)
+            if (std::none_of(cks.begin(), cks.end(), [k](const FlashTurnCkpt& c) { return c.buf == k; })) buf = k;
+        if (buf < 0) { buf = cks.front().buf; cks.erase(cks.begin()); }
+        const auto t0 = Clock::now();
+        if (!ops_.turn.checkpoint(b, buf, pos)) {
+            std::fprintf(stderr, "lamina batch: slot %d: no turn checkpoint at %lld (the copy failed)\n", b, (long long) pos);
+            return;
+        }
+        cks.push_back({pos, buf, slots_[(size_t) b].request.prompt[(size_t) pos]});
+        std::fprintf(stderr, "lamina batch: slot %d turn checkpoint at %lld (%.1f ms; %zu held)\n", b, (long long) pos,
+                     ms(t0), cks.size());
     }
     void finish(int b, const char* why, const std::string& error = {}, bool fatal = false) {
         FlashSlot& s = slots_[(size_t) b];
         keep_held(b, why, fatal);
         const std::string note = std::string(fatal ? " engine_fatal=1" : "") +
             (error.empty() ? "" : " error_hex=" + terminal_error_hex(error));
-        if (s.solo || s.admitting) serve_print("DONE %lld %zu %.3f %.3f %s 0 0 0 0 0%s\n", (long long) s.produced,
-            s.request.prompt.size(), s.prompt_ms, ms(s.decoded), why, note.c_str());
+        // (field 8: the prompt tokens the slot already held, which the read skipped: shown_reused)
+        if (s.solo || s.admitting) serve_print("DONE %lld %zu %.3f %.3f %s 0 0 %lld 0 0%s\n", (long long) s.produced,
+            s.request.prompt.size(), s.prompt_ms, ms(s.decoded), why, (long long) shown_reused(s), note.c_str());
         else {
             // Diagnostics only (no effect on decoding): this request's drafts and the adapter's stage figures.
             std::string figures = " drafts_offered=" + std::to_string(s.drafts_offered) +
                                   " drafts_accepted=" + std::to_string(s.drafts_accepted);
             if (ops_.report) { const std::string extra = ops_.report(b); if (!extra.empty()) figures += " " + extra; }
+            if (shown_reused(s) > 0) figures += " reused=" + std::to_string(s.reused);
             serve_print("BDONE %d %lld %s %.3f scheduling_max_gap_ms=%.3f%s%s\n", b,
                 (long long) s.produced, why, ms(s.decoded), s.max_gap_ms, figures.c_str(), note.c_str());
         }
@@ -188,8 +296,8 @@ class FlashBatchServe {
                 }
             }
             if (s.admitting) {
-                serve_print("DONE %lld %zu %.3f %.3f %s 0 0 0 0 0\n", (long long) s.produced,
-                    s.request.prompt.size(), s.prompt_ms, ms(s.decoded), why ? why : "length");
+                serve_print("DONE %lld %zu %.3f %.3f %s 0 0 %lld 0 0\n", (long long) s.produced,
+                    s.request.prompt.size(), s.prompt_ms, ms(s.decoded), why ? why : "length", (long long) shown_reused(s));
                 serve_print("BADM %d %d\n", b, why ? 0 : 1);
                 s.admitting = false;
                 if (why) { keep_held(b, why, false); s.active = false; }
@@ -239,27 +347,62 @@ class FlashBatchServe {
         if (r.prompt.empty() || r.prompt.size() > (size_t) context_ || r.max_new > context_ - (int64_t) r.prompt.size()) {
             serve_print("ERR invalid prompt, vocabulary id, or per-slot context limit\n"); return true;
         }
-        // the slot's sessions hold exactly the start of this prompt: resume them and read only the rest (opt-in)
-        const std::vector<int32_t>& held = held_[(size_t) b];
-        const int64_t reuse = ops_.resume && !image && held_ok_[(size_t) b] && !held.empty() && held.size() < r.prompt.size() &&
-                                      std::equal(held.begin(), held.end(), r.prompt.begin(),
-                                                 [](int32_t h, int64_t t) { return (int64_t) h == t; })
-                                  ? (int64_t) held.size() : 0;
+        // What the slot's sessions already hold of this prompt (opt-in): all of what they hold when the prompt extends
+        // it exactly (resume), else the deepest turn checkpoint it agrees with (restore), else nothing (prepare).
+        auto& cks = ckpts_[(size_t) b];
+        const FlashReuse plan = image ? FlashReuse{} : flash_reuse(held_[(size_t) b], held_ok_[(size_t) b], cks, r.prompt,
+                                                                   (bool) ops_.resume, ops_.turn.on());
         held_ok_[(size_t) b] = false; held_[(size_t) b].clear();   // from here on the slot belongs to this request
         FlashSlot& s = slots_[(size_t) b]; s = FlashSlot{}; s.request = std::move(r);
         s.stop_epoch = queued.stop_epoch; s.cancel_epoch = queued.cancel_epochs[(size_t) b];
         s.started = Clock::now(); s.solo = !adm; s.admitting = adm; s.reading = true;
-        if (!(reuse ? ops_.resume(b, s.request, err) : ops_.prepare(b, s.request, err))) {
-            s.reading = s.admitting = false; serve_print("ERR %s\n", err.c_str()); err.clear(); return true;
+        int64_t reuse = 0;
+        bool ready = false;
+        if (plan.from > 0 && plan.ckpt < 0) {
+            // every checkpoint lies below what the slot holds and stays valid: this read starts above them
+            ready = ops_.resume(b, s.request, err);
+            if (ready) reuse = plan.from;
+        } else if (plan.ckpt >= 0) {
+            // the checkpoints past the restored one name cells this read overwrites
+            cks.resize((size_t) plan.ckpt + 1);
+            const FlashTurnCkpt c = cks.back();
+            std::string why;
+            const auto t0 = Clock::now();
+            if (ops_.turn.restore(b, c.buf, c.pos, s.request, why)) {
+                ready = true;
+                reuse = c.pos;
+                std::fprintf(stderr, "lamina batch: slot %d restores its turn checkpoint at %lld of a %zu-token prompt "
+                                     "(%.1f ms)\n", b, (long long) c.pos, s.request.prompt.size(), ms(t0));
+            } else {
+                std::fprintf(stderr, "lamina batch: slot %d does not restore its turn checkpoint at %lld: %s; the prompt "
+                                     "is read from the start\n", b, (long long) c.pos, why.c_str());
+            }
         }
-        if (reuse) std::fprintf(stderr, "lamina batch: slot %d resumes %lld held tokens of a %zu-token prompt\n", b,
-                                (long long) reuse, s.request.prompt.size());
+        if (!ready && plan.ckpt < 0 && plan.from > 0) {
+            cks.clear(); s.reading = s.admitting = false; serve_print("ERR %s\n", err.c_str()); err.clear(); return true;
+        }
+        if (!ready) {
+            cks.clear();
+            if (!ops_.prepare(b, s.request, err)) {
+                s.reading = s.admitting = false; serve_print("ERR %s\n", err.c_str()); err.clear(); return true;
+            }
+        }
+        s.reused = reuse;
+        if (reuse && plan.ckpt < 0)
+            std::fprintf(stderr, "lamina batch: slot %d resumes %lld held tokens of a %zu-token prompt\n", b,
+                         (long long) reuse, s.request.prompt.size());
         const int64_t total = (int64_t) s.request.prompt.size() - 1;
-        for (int64_t p0 = reuse; p0 < total;) {
+        // this prompt's turn checkpoint: a chunk ends there and the slot's state is saved before anything else runs
+        const int64_t cut = ops_.turn.on() && !image ? flash_turn_checkpoint(s.request.prompt, reuse, ops_.turn.turn_token,
+                                                                            ops_.turn.tail_role_token) : 0;
+        int64_t p0 = reuse;
+        while (p0 < total) {
             if (cancelled(b, s, true)) break;
-            const int64_t n = std::min(chunk_, total - p0);
+            int64_t n = std::min(chunk_, total - p0);
+            if (cut > p0 && cut < p0 + n) n = cut - p0;
             if (!ops_.prefill(b, p0, n, err)) return false;
             p0 += n;
+            if (p0 == cut) save_turn(b, cut);
             const double elapsed = ms(s.started);
             serve_print("PP %lld %lld %.3f %.3f\n", (long long) p0, (long long) total, elapsed,
                 elapsed > 0 ? p0 * 1000.0 / elapsed : 0.0);
@@ -267,10 +410,11 @@ class FlashBatchServe {
         }
         s.prompt_ms = ms(s.started); s.decoded = s.scheduled = Clock::now();
         if (cancelled(b, s, true) || s.request.max_new == 0) {
-            serve_print("DONE 0 %zu %.3f 0 %s 0 0 0 0 0\n", s.request.prompt.size(), s.prompt_ms,
-                cancelled(b, s, true) ? "cancel" : "length");
+            serve_print("DONE 0 %zu %.3f 0 %s 0 0 %lld 0 0\n", s.request.prompt.size(), s.prompt_ms,
+                cancelled(b, s, true) ? "cancel" : "length", (long long) shown_reused(s));
             if (adm) serve_print("BADM %d 0\n", b);
             s.reading = s.admitting = false;
+            if (ops_.turn.on()) keep_read(b, p0);   // (without turn reuse the slot keeps nothing here, as before it)
             return true;
         }
         s.history.assign(s.request.prompt.begin(), s.request.prompt.end() - 1);
@@ -282,7 +426,8 @@ class FlashBatchServe {
 public:
     FlashBatchServe(int slots, int64_t context, int64_t vocab, int64_t chunk, bool mtp,
                     std::vector<int64_t> eos, FlashBatchOps ops, const ServeIo& io, int max_drafts = 1)
-        : slots_((size_t) slots), held_((size_t) slots), held_ok_((size_t) slots, false), ops_(std::move(ops)), io_(io),
+        : slots_((size_t) slots), held_((size_t) slots), held_ok_((size_t) slots, false), ckpts_((size_t) slots),
+          ops_(std::move(ops)), io_(io),
           context_(context), vocab_(vocab),
           chunk_(std::max<int64_t>(1, chunk)), eos_(std::move(eos)), mtp_(mtp),
           max_drafts_(std::clamp(max_drafts, 1, FlashSlot::kMaxDrafts)) {}
@@ -309,7 +454,8 @@ public:
             std::lock_guard<std::mutex> lock(mutex_); eof_ = true; cv_.notify_one();
         });
         ReaderEnd end{reader, io_};
-        serve_print("INFO batch_slots=%zu slot_cache=0 context=%lld batch_window=8 batch_mtp=%d batch_drafts=%d prefill_chunk=%lld\n", slots_.size(), (long long) context_, mtp_ ? 1 : 0, mtp_ ? max_drafts_ : 0, (long long) chunk_);
+        serve_print("INFO batch_slots=%zu slot_cache=0 context=%lld batch_window=8 batch_mtp=%d batch_drafts=%d prefill_chunk=%lld%s\n", slots_.size(), (long long) context_, mtp_ ? 1 : 0, mtp_ ? max_drafts_ : 0, (long long) chunk_,
+                    ops_.turn.on() ? (" turn_reuse=" + std::to_string(ops_.turn.depth)).c_str() : "");
         serve_print("READY %lld stop\n", (long long) context_);
         while (!quit_) {
             InputLine line; std::string err; bool busy = false;

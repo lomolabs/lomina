@@ -3704,6 +3704,71 @@ int lamina::program::run(int argc, char** argv) {
                           (long long) x.routed, (long long) x.hits, (long long) x.lookups);
             return std::string(line);
         };
+        // LAMINA_BATCH_TURN_REUSE=1 (opt-in; text only; not with the elastic K/V): every slot keeps up to
+        // LAMINA_BATCH_TURN_REUSE_DEPTH (1 to 4, default 1) turn checkpoints - its sessions' fixed-size state (session_ckpt_*: every GDN layer's recurrence and conv history,
+        // each QSA indexer's raw tail, spare key, open block's pooled row and block position, the PLE history and token
+        // window: 112.6 MiB on Flash-Next) at the last <|im_start|> of a prompt it read - in host buffers allocated
+        // here, before READY.  A later request that agrees with the slot's held tokens up to one (and has the
+        // <|im_start|> there) restores it and reads only from there: a chat's next turn re-reads its own turn, not the
+        // conversation.  The K/V cells below it (the model's, the indexer's closed blocks, the drafter's) are the ones
+        // the slot holds; nothing else of a sequence survives a token.  FlashBatchServe decides where (flash_batch.hpp).
+        // A depth of 2 keeps the previous turn's checkpoint too (an edited last message, a retry), at twice the RAM.
+        // Unset (anything but "1"): nothing here is allocated or printed and the scheduler runs as without the patch.
+        struct TurnReuse {
+            int depth = 0;
+            uint64_t bytes = 0;
+            std::vector<std::array<void*, 4>> host;      // [slot][buffer]: a session checkpoint
+            std::vector<std::array<int64_t, 4>> pos;     // the position each holds (0: none)
+            std::vector<int64_t> draft_from;             // per slot: the lowest drafter cell its stream wrote
+            std::vector<bool> reading;                   // per slot: a resumed or restored read, its first chunk to come
+        } turn;
+        // the drafter's first cell for the request bound to slot b (set_prompt_len): below it no position it reaches looks
+        auto draft_first = [&](int b) -> int64_t {
+            return o.mtp.empty() ? 0 : std::max<int64_t>(0, batch_mtp[(size_t) b]->prompt_first_cell());
+        };
+        if (const char* tv = std::getenv("LAMINA_BATCH_TURN_REUSE"); tv != nullptr && tv[0] == '1' && tv[1] == '\0') {
+            int depth = 1;
+            if (const char* dv = std::getenv("LAMINA_BATCH_TURN_REUSE_DEPTH"); dv != nullptr && dv[0] != '\0') {
+                depth = std::atoi(dv);
+                if (depth < 1 || depth > 4) {
+                    std::fprintf(stderr, "lamina batch: LAMINA_BATCH_TURN_REUSE_DEPTH takes 1 to 4; 1\n");
+                    depth = 1;
+                }
+            }
+            if (kvg.on) {
+                std::fprintf(stderr, "lamina batch: LAMINA_BATCH_TURN_REUSE is off with the elastic K/V (LAMINA_BATCH_KV_GROW)\n");
+            } else {
+                turn.bytes = lamina::core::session_ckpt_bytes(g);
+                turn.host.assign((size_t) o.batch, {});
+                turn.pos.assign((size_t) o.batch, {});
+                turn.draft_from.assign((size_t) o.batch, 0);
+                turn.reading.assign((size_t) o.batch, false);
+                // pinned where the driver allows (a restore is one H2D copy), else pageable: slower copies, same bytes
+                int pinned = 0, pageable = 0;
+                for (int b = 0; b < o.batch; ++b)
+                    for (int k = 0; k < depth; ++k) {
+                        void* p = nullptr;
+                        if (cudaMallocHost(&p, (size_t) turn.bytes) == cudaSuccess) {
+                            ++pinned;
+                            at_exit.undo.push_back([p] { cudaFreeHost(p); });
+                        } else {
+                            (void) cudaGetLastError();
+                            p = std::malloc((size_t) turn.bytes);
+                            if (p == nullptr) {
+                                std::fprintf(stderr, "lamina batch: every slot's turn checkpoints must fit before READY\n");
+                                return 1;
+                            }
+                            ++pageable;
+                            at_exit.undo.push_back([p] { std::free(p); });
+                        }
+                        turn.host[(size_t) b][(size_t) k] = p;
+                    }
+                turn.depth = depth;
+                std::fprintf(stderr, "lamina batch: turn reuse on: %d checkpoint(s) of %.1f MiB per slot, %.1f MiB for %d "
+                                     "slots (%d pinned, %d pageable)\n", depth, (double) turn.bytes / 1048576.0,
+                             (double) turn.bytes * depth * o.batch / 1048576.0, o.batch, pinned, pageable);
+            }
+        }
         ops.prepare = [&](int b, const lamina::program::FlashRequest& r, std::string& e) {
             slot_stage[(size_t) b] = SlotStage{};
             if (!r.image_file.empty() && !o.vision) { e = "vision was not enabled"; return false; }
@@ -3747,6 +3812,10 @@ int lamina::program::run(int argc, char** argv) {
             lamina::core::session_zero(session, g, nullptr, main_cs);
             if (cudaStreamSynchronize(main_stream) != cudaSuccess) { e = "slot reset failed"; return false; }
             if (!o.mtp.empty()) { batch_mtp[(size_t) b]->set_prompt_len((int64_t) r.prompt.size()); batch_mtp[(size_t) b]->set_sampling(r.sampling); }
+            if (turn.depth > 0) {   // the read from 0 writes the drafter's cells from its first on
+                turn.draft_from[(size_t) b] = draft_first(b);
+                turn.reading[(size_t) b] = false;
+            }
             return true;
         };
         // LAMINA_BATCH_SLOT_RESUME=1: a request whose prompt extends exactly what the slot's sessions hold (the fed
@@ -3765,10 +3834,17 @@ int lamina::program::run(int argc, char** argv) {
                     batch_mtp[(size_t) b]->set_prompt_len((int64_t) r.prompt.size());
                     batch_mtp[(size_t) b]->set_sampling(r.sampling);
                 }
+                if (turn.depth > 0) turn.reading[(size_t) b] = true;
                 return true;
             };
         ops.prefill = [&](int b, int64_t from, int64_t n, std::string& e) {
             if (kvg_failed) { e = "the elastic K/V failed earlier; the expert tier may be half-changed"; return false; }
+            if (turn.depth > 0 && turn.reading[(size_t) b]) {
+                // a resumed or restored read's first chunk: the drafter writes its cells from max(from, its first); one
+                // whose first is past `from` leaves [from, first) as the stream before had them, so its own start counts
+                turn.reading[(size_t) b] = false;
+                if (const int64_t first = draft_first(b); first > from) turn.draft_from[(size_t) b] = first;
+            }
             if (kvg.on && from == 0) {
                 // room for this slot's prompt before its first cell is written (the decode grows it further); a K/V far
                 // longer than the request is given back after two such requests in a row on this slot - an agent's
@@ -3892,6 +3968,53 @@ int lamina::program::run(int argc, char** argv) {
             n_out = kept;
             return true;
         };
+        if (turn.depth > 0) {
+            ops.turn.depth = turn.depth;
+            ops.turn.turn_token = 248045;                 // <|im_start|> (the --serve path's kImStart)
+            ops.turn.tail_role_token = o.tail_role_token;
+            // FlashBatchServe calls it right after the prompt chunk that ends at `pos` (positions [0, pos) read), before
+            // any other slot's window; the prompt path has synchronized its stream, and the drafter's cells of that
+            // chunk (the last one paired with the token at pos) are written by it
+            ops.turn.checkpoint = [&](int b, int k, int64_t pos) {
+                auto& at = turn.pos[(size_t) b][(size_t) k];
+                at = 0;   // (a failed copy leaves the buffer half-written)
+                cudaDeviceSynchronize();   // as the prompt cache's save: nothing may still write the slot's state
+                if (!lamina::core::session_ckpt_save(*batch_sessions[(size_t) b], g, pos,
+                                                     turn.host[(size_t) b][(size_t) k], main_cs))
+                    return false;
+                at = pos;
+                return true;
+            };
+            // The slot's sessions continue at `pos`: the checkpoint's fixed-size state over the one they hold, the K/V
+            // cells below pos as they are (FlashBatchServe checked that the prompt agrees with the slot's tokens there),
+            // the request bound as ops.resume binds it.  Declined when the drafter would attend cells this stream never
+            // wrote (a prompt much shorter than the one that wrote them: its window starts lower); then, as after a
+            // failed copy, FlashBatchServe prepares the slot and reads the prompt from 0.
+            ops.turn.restore = [&](int b, int k, int64_t pos, const lamina::program::FlashRequest& r, std::string& e) {
+                if (!r.image_file.empty()) { e = "a restored slot takes text only"; return false; }
+                if (pos <= 0 || turn.pos[(size_t) b][(size_t) k] != pos) { e = "the slot's buffer holds another position"; return false; }
+                if (!o.mtp.empty()) {
+                    batch_mtp[(size_t) b]->set_prompt_len((int64_t) r.prompt.size());
+                    const int64_t first = draft_first(b);
+                    if (first < turn.draft_from[(size_t) b] && first < pos) {
+                        e = "the drafter's window reaches below the cells this slot's stream wrote";
+                        return false;
+                    }
+                }
+                if (!lamina::core::session_ckpt_load(*batch_sessions[(size_t) b], g, pos, turn.host[(size_t) b][(size_t) k],
+                                                     main_cs)) {
+                    e = "the checkpoint copy failed";
+                    return false;
+                }
+                slot_stage[(size_t) b] = SlotStage{};
+                requests[(size_t) b] = &r;
+                image_rows[(size_t) b].assign(r.prompt.size(), nullptr);
+                images[(size_t) b].clear();
+                if (!o.mtp.empty()) batch_mtp[(size_t) b]->set_sampling(r.sampling);
+                turn.reading[(size_t) b] = true;
+                return true;
+            };
+        }
         lamina::program::FlashBatchServe serving(o.batch, o.max_context, n_vocab, o.prefill_chunk,
             !o.mtp.empty(), o.eos_ids, std::move(ops), lamina::program::serve_io(), batch_drafts);
         std::fprintf(stderr, "lamina batch: allocated %d independent sessions of %lld cells, vision=%d, MTP=%d; native GPU qualification still required\n",
@@ -3912,6 +4035,9 @@ int lamina::program::run(int argc, char** argv) {
                     (unsigned long long) history_bytes, (unsigned long long) mtp_accounted,
                     (unsigned long long) draft_logits, (unsigned long long) draft_staging,
                     o.mtp.empty() || (o.batch > 1 && batch_mtp[1]->shares_weights()) ? 0 : 1);
+        if (turn.depth > 0)
+            serve_print("INFO turn_ckpt_bytes=%llu turn_ckpt_buffers=%d\n", (unsigned long long) turn.bytes,
+                        turn.depth * o.batch);
         return serving.run();
     }
 

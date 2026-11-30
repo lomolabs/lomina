@@ -70,6 +70,9 @@ public:
     bool shares_weights() const { return borrowed_; }
     /// The prompt's length: the prompt's K/V skip the cells the attention window can never reach again.
     void set_prompt_len(int64_t n) { prompt_len_ = n; }
+    /// The first cell the batched prompt path writes for that prompt (prompt_kv's first_cell): the cells before it are
+    /// outside the attention window of every position the prompt and its decode reach.  <= 0: from the first cell.
+    int64_t prompt_first_cell() const { return (window_ > 0 && prompt_len_ > 0) ? prompt_len_ - window_ - 64 : 0; }
     /// The draft chain stops after `n` drafts (0: max_t - 1).
     void set_max_drafts(int n) { max_drafts_ = n; }
     /// The request's sampling.  A sampled one (a temperature above 0, no penalties) keeps its drafts by their chance

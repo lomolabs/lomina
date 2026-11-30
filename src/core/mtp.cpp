@@ -624,7 +624,7 @@ MtpPromptKv MtpDrafter::prompt_kv() {
     k.v_proj = q8("self_attn.v_proj.weight");
     k.k_norm = f32("self_attn.k_norm.weight");
     k.kv = &st_;
-    k.first_cell = (window_ > 0 && prompt_len_ > 0) ? prompt_len_ - window_ - 64 : 0;
+    k.first_cell = prompt_first_cell();
     return k;
 }
 

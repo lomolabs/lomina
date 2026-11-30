@@ -12,7 +12,27 @@
 #include <cstdio>
 #include <map>
 #include <set>
+#include <fstream>
+#include <regex>
 using namespace lamina::program;
+
+// ---- off-switch transcripts.  Every scenario that runs without LAMINA_BATCH_TURN_REUSE records its whole protocol
+// output (every INFO/READY/PP/T/BT/DONE/BDONE/BADM/ERR line), its wall-clock figures (the "%.3f" fields) replaced by
+// '#'.  The checked-in baseline (flash_batch_baseline.inc) is what ebf99df6's flash_batch.hpp prints for the same
+// scenario code: with the reuse switches off the scheduler must print exactly that.  Regenerate it only from that
+// header (FLASH_BATCH_BASELINE leaves the turn-reuse scenarios out, which its header cannot compile):
+//   mkdir -p /tmp/fb30 && git archive ebf99df6 include | tar -x -C /tmp/fb30
+//   c++ -std=c++20 -O1 -DFLASH_BATCH_BASELINE -I/tmp/fb30/include -pthread tests/program/flash_batch_test.cpp
+//       src/program/serve_io.cpp -o /tmp/fb30/fbt
+//   FLASH_BATCH_TRANSCRIPTS=tests/program/flash_batch_baseline.inc /tmp/fb30/fbt
+// The multi-slot scenarios' channels count the lines pushed and the reader's read_line calls: settle() waits until the
+// scheduler's reader has taken every pushed line and waits for the next (each line is then queued or applied), so where
+// a line lands among the windows does not depend on thread timing (a sleep did, under load: a BSTOP a window late).
+std::vector<std::pair<std::string, std::string>> g_transcripts;
+void record(const std::string& name, const std::string& output) {
+    static const std::regex timing("-?[0-9]+\\.[0-9]+");
+    g_transcripts.emplace_back(name, std::regex_replace(output, timing, "#"));
+}
 void scenario(bool mtp) {
     {
         int slots[] = {0,0,1,1,2,2,3,3}; int64_t pos[] = {4,5,6,7,8,9,10,11};
@@ -24,16 +44,19 @@ void scenario(bool mtp) {
     }
     struct Channel {
         std::mutex m; std::condition_variable cv; std::deque<std::string> input;
-        bool ended=false; std::string output;
-        void push(std::string s) { std::lock_guard<std::mutex> l(m); input.push_back(std::move(s)); cv.notify_all(); }
+        bool ended=false; std::string output; size_t pushed=0, reads=0;
+        void push(std::string s) { std::lock_guard<std::mutex> l(m); input.push_back(std::move(s)); ++pushed; cv.notify_all(); }
+        void settle() { std::unique_lock<std::mutex> l(m); cv.wait(l,[&]{return reads>pushed;}); }
     } c;
     ServeIo io;
     io.in_process=true;
-    io.read_line=[&](std::string& s) { std::unique_lock<std::mutex> l(c.m); c.cv.wait(l,[&]{return c.ended||!c.input.empty();});
+    io.read_line=[&](std::string& s) { std::unique_lock<std::mutex> l(c.m); ++c.reads; c.cv.notify_all();
+        c.cv.wait(l,[&]{return c.ended||!c.input.empty();});
         if(c.input.empty())return false;s=std::move(c.input.front());c.input.pop_front();return true; };
     io.end_input=[&] { std::lock_guard<std::mutex> l(c.m);c.ended=true;c.cv.notify_all(); };
     int dones=0;
     io.write=[&](std::string_view s) { c.output+=s;
+        if(s.rfind("INFO batch_slots",0)==0)c.settle();   // every line pushed before run() is queued first
         if(s.rfind("BDONE ",0)==0 && ++dones==4)c.push("QUIT"); };
     set_serve_io(io);
     std::array<std::vector<int32_t>,4> state;
@@ -63,6 +86,7 @@ void scenario(bool mtp) {
                 c.push("BSTOP 2");
                 // A rejected admission cannot clear the cancellation of its busy slot.
                 c.push("BGEN 2 1 seed=102 21");cancel_sent=true;
+                c.settle();   // all three are taken: the BSTOP applies at this window's commit
             }
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(1));return true; };
@@ -84,6 +108,7 @@ void scenario(bool mtp) {
     c.push("BGENI 3 80 seed=103 fixture.sve 31,32,33,34,35,36,37,38,39");
     FlashBatchServe serve(4,256,1000,4,mtp,{},std::move(ops),serve_io());
     assert(serve.run()==0);
+    record("scenario(mtp=" + std::to_string(mtp) + ")", c.output);
     assert(max_rows==(mtp?8:4)&&four_windows>=3&&prefills==8);
     assert(mtp ? accepted>0&&rejected>0 : accepted==0&&rejected==0);
     assert(c.output.find("INFO batch_slots=4 slot_cache=0 context=256 batch_window=8 batch_mtp=" + std::to_string(mtp?1:0))!=std::string::npos);
@@ -102,20 +127,29 @@ void scenario(bool mtp) {
 void terminal_failure_scenario(bool numerical, bool solo, bool during_admission, bool affect_admission = false) {
     struct Channel {
         std::mutex mu; std::condition_variable cv; std::deque<std::string> input;
-        bool ended = false; std::string output;
+        bool ended = false; std::string output; size_t reads = 0;
     } c;
     ServeIo io; io.in_process = true;
+    size_t pushed = 0;
     io.read_line = [&](std::string& line) {
         std::unique_lock<std::mutex> lock(c.mu);
+        ++c.reads; c.cv.notify_all();
         c.cv.wait(lock, [&] { return c.ended || !c.input.empty(); });
         if (c.input.empty()) return false;
         line = std::move(c.input.front()); c.input.pop_front(); return true;
     };
     io.end_input = [&] { std::lock_guard<std::mutex> lock(c.mu); c.ended = true; c.cv.notify_all(); };
-    io.write = [&](std::string_view line) { c.output += line; };
+    io.write = [&](std::string_view line) {
+        c.output += line;
+        if (line.rfind("INFO batch_slots", 0) == 0) {   // every line pushed before run() is queued first
+            std::unique_lock<std::mutex> lock(c.mu);
+            c.cv.wait(lock, [&] { return c.reads > pushed; });
+        }
+    };
     set_serve_io(io);
     if (solo) c.input.push_back("GEN 100 1");
     else for (int b = 0; b < 4; ++b) c.input.push_back("BGEN " + std::to_string(b) + " 100 1");
+    pushed = c.input.size();
     FlashBatchOps ops; int four = 0; std::vector<int> affected;
     const std::string error = numerical ? "original non-finite batch logits; poisoned state" :
                                          "ordinary I/O error mentioning non-finite; not a numerical failure";
@@ -135,6 +169,8 @@ void terminal_failure_scenario(bool numerical, bool solo, bool during_admission,
     };
     FlashBatchServe serve(4, 256, 1000, 4, false, {}, std::move(ops), serve_io());
     assert(serve.run() == 1);
+    record("terminal_failure(" + std::to_string(numerical) + "," + std::to_string(solo) + "," +
+           std::to_string(during_admission) + "," + std::to_string(affect_admission) + ")", c.output);
     std::istringstream lines(c.output); std::string line; int errors = 0, nonfinite = 0, admissions = 0;
     while (std::getline(lines, line)) {
         std::istringstream split(line); std::vector<std::string> fields; std::string word;
@@ -166,15 +202,19 @@ void terminal_failure_scenario(bool numerical, bool solo, bool during_admission,
 void multi_draft_scenario(int nslots, int max_drafts, int64_t max_new, int64_t eos_token, bool bad_count) {
     struct Channel {
         std::mutex m; std::condition_variable cv; std::deque<std::string> input;
-        bool ended=false; std::string output;
-        void push(std::string s) { std::lock_guard<std::mutex> l(m); input.push_back(std::move(s)); cv.notify_all(); }
+        bool ended=false; std::string output; size_t pushed=0, reads=0;
+        void push(std::string s) { std::lock_guard<std::mutex> l(m); input.push_back(std::move(s)); ++pushed; cv.notify_all(); }
+        void settle() { std::unique_lock<std::mutex> l(m); cv.wait(l,[&]{return reads>pushed;}); }
     } c;
     ServeIo io; io.in_process=true;
-    io.read_line=[&](std::string& s) { std::unique_lock<std::mutex> l(c.m); c.cv.wait(l,[&]{return c.ended||!c.input.empty();});
+    io.read_line=[&](std::string& s) { std::unique_lock<std::mutex> l(c.m); ++c.reads; c.cv.notify_all();
+        c.cv.wait(l,[&]{return c.ended||!c.input.empty();});
         if(c.input.empty())return false;s=std::move(c.input.front());c.input.pop_front();return true; };
     io.end_input=[&] { std::lock_guard<std::mutex> l(c.m);c.ended=true;c.cv.notify_all(); };
     int dones=0;
-    io.write=[&](std::string_view s) { c.output+=s; if(s.rfind("BDONE ",0)==0 && ++dones==nslots)c.push("QUIT"); };
+    io.write=[&](std::string_view s) { c.output+=s;
+        if(s.rfind("INFO batch_slots",0)==0)c.settle();   // every line pushed before run() is queued first
+        if(s.rfind("BDONE ",0)==0 && ++dones==nslots)c.push("QUIT"); };
     set_serve_io(io);
     std::array<std::vector<int32_t>,4> state, pending;
     std::array<int,4> max_slot_rows{}, offered{}, accepted{};
@@ -216,6 +256,8 @@ void multi_draft_scenario(int nslots, int max_drafts, int64_t max_new, int64_t e
     std::vector<int64_t> eos; if(eos_token>=0) eos.push_back(eos_token);
     FlashBatchServe serve(4,256,100000,4,true,eos,std::move(ops),serve_io(),max_drafts);
     const int rc=serve.run();
+    record("multi_draft(" + std::to_string(nslots) + "," + std::to_string(max_drafts) + "," + std::to_string(max_new) + "," +
+           std::to_string(eos_token) + "," + std::to_string(bad_count) + ")", c.output);
     if(bad_count) {
         assert(rc==1);
         assert(c.output.find("error_hex="+lamina::program::terminal_error_hex("batch drafter returned an out-of-range proposal count"))!=std::string::npos);
@@ -302,6 +344,7 @@ void resume_scenario(bool with_resume) {
     c.push("GEN 1 7,7,7,7");
     FlashBatchServe serve(1,4096,1000,4,false,{},std::move(ops),serve_io());
     assert(serve.run()==0);
+    record("resume_scenario(" + std::to_string(with_resume) + ")", c.output);
     if(with_resume) {
         assert((calls==std::vector<std::string>{"prepare","resume","resume","prepare"}));
         assert(first_prefill[0]==0 && first_prefill[1]==-1 && first_prefill[2]==9 && first_prefill[3]==0);
@@ -313,9 +356,342 @@ void resume_scenario(bool with_resume) {
     std::printf("PASS slot resume=%d: %s\n", with_resume?1:0, with_resume?"held prefix resumed, only the rest read":"unchanged");
 }
 
+// Without LAMINA_BATCH_TURN_REUSE (with and without LAMINA_BATCH_SLOT_RESUME): prompts with <|im_start|> (900 here),
+// a read that ends without decoding (max_new=0) and its extension. The scheduler's calls, chunks and lines must be
+// ebf99df6's: no chunk cut at a turn boundary, nothing kept after the max_new=0 read, DONE field 8 always 0. Its
+// transcript (lines and the fixture's call log) is part of the baseline, so this runs against that header too.
+void off_switch_scenario(bool with_resume) {
+    struct Channel {
+        std::mutex m; std::condition_variable cv; std::deque<std::string> input; bool ended=false; std::string output;
+        void push(std::string s) { std::lock_guard<std::mutex> l(m); input.push_back(std::move(s)); cv.notify_all(); }
+    } c;
+    ServeIo io; io.in_process=true;
+    io.read_line=[&](std::string& s) { std::unique_lock<std::mutex> l(c.m); c.cv.wait(l,[&]{return c.ended||!c.input.empty();});
+        if(c.input.empty())return false;
+        s=std::move(c.input.front()); c.input.pop_front(); return true; };
+    io.end_input=[&] { std::lock_guard<std::mutex> l(c.m);c.ended=true;c.cv.notify_all(); };
+    int dones=0;
+    io.write=[&](std::string_view s) { c.output+=s; if(s.rfind("DONE ",0)==0 && ++dones==4)c.push("QUIT"); };
+    set_serve_io(io);
+    std::vector<int32_t> state, pending;
+    std::vector<int64_t> prompt_now;
+    std::string calls;
+    FlashBatchOps ops;
+    ops.prepare=[&](int,const FlashRequest& r,std::string&) { state.clear(); prompt_now=r.prompt; calls+="#prepare\n"; return true; };
+    if(with_resume) ops.resume=[&](int,const FlashRequest& r,std::string&) { prompt_now=r.prompt; calls+="#resume "+std::to_string(state.size())+"\n"; return true; };
+    ops.prefill=[&](int,int64_t from,int64_t n,std::string&) { assert(from==(int64_t)state.size());
+        calls+="#prefill "+std::to_string(from)+" "+std::to_string(n)+"\n";
+        for(int64_t i=0;i<n;++i)state.push_back((int32_t)prompt_now[(size_t)(from+i)]);
+        return true; };
+    ops.decode=[&](const int*,int n,const int32_t* tok,const int64_t* pos,const std::vector<FlashSlot>&,int32_t* out,std::string&) {
+        pending.clear();
+        for(int i=0;i<n;++i) { assert(pos[i]==(int64_t)state.size()+(int64_t)pending.size()); pending.push_back(tok[i]); out[i]=tok[i]+1; }
+        return true; };
+    ops.commit=[&](const int* keep,std::string&) { for(int i=0;i<keep[0];++i)state.push_back(pending[(size_t)i]); return true; };
+    ops.draft=[&](int,int,int,int64_t,int,const int32_t*,int,int32_t*,int& n_out,std::string&) { n_out=0; return true; };
+#ifndef FLASH_BATCH_BASELINE
+    ops.turn.turn_token=900;   // configured tokens, but no depth and no checkpoint/restore: turn reuse stays off
+#endif
+    c.push("GEN 2 1,2,900,4,5,900,7");            // holds 1,2,900,4,5,900,7,8 (its picks 8, 9)
+    c.push("GEN 0 1,2,900,4,5,900,7,8,9,10");     // extends that: resumed at 8 (with resume), no decode
+    c.push("GEN 1 1,2,900,4,5,900,7,8,9,10,11");  // extends what the max_new=0 read read: prepared, as before
+    c.push("GEN 1 1,2,900,4,99");                 // agrees to the first 900's turn: prepared
+    FlashBatchServe serve(1,4096,1000,4,false,{},std::move(ops),serve_io());
+    assert(serve.run()==0);
+    record("off_switch_scenario(" + std::to_string(with_resume) + ")", c.output + calls);
+    const std::string want = with_resume
+        ? "#prepare\n#prefill 0 4\n#prefill 4 2\n#resume 8\n#prefill 8 1\n#prepare\n#prefill 0 4\n#prefill 4 4\n#prefill 8 2\n#prepare\n#prefill 0 4\n"
+        : "#prepare\n#prefill 0 4\n#prefill 4 2\n#prepare\n#prefill 0 4\n#prefill 4 4\n#prefill 8 1\n#prepare\n#prefill 0 4\n"
+          "#prefill 4 4\n#prefill 8 2\n#prepare\n#prefill 0 4\n";
+    if(calls!=want) std::fprintf(stderr,"%s",calls.c_str());
+    assert(calls==want);
+    assert(c.output.find(" turn_reuse=")==std::string::npos && c.output.find("reused=")==std::string::npos);
+    std::istringstream lines(c.output); std::string line;
+    while(std::getline(lines,line)) if(line.rfind("DONE ",0)==0) assert(line.find(" 0 0 0 0 0")!=std::string::npos);
+    std::printf("PASS off switches, resume=%d: no turn cut, nothing kept after a max_new=0 read, DONE field 8 0\n", with_resume?1:0);
+}
+
+#ifndef FLASH_BATCH_BASELINE
+// LAMINA_BATCH_TURN_REUSE: the pure rules - where a prompt's turn checkpoint goes, and what a slot serves of a prompt.
+void turn_rules() {
+    using V = std::vector<int64_t>;
+    constexpr int64_t T = 900, R = 901;   // <|im_start|>, a tail role
+    // the last turn token in (from, total): never the last prompt token, never at or before `from`
+    assert(flash_turn_checkpoint(V{5,6,900,7,900,8}, 0, T, -1) == 4);
+    assert(flash_turn_checkpoint(V{5,6,900,7,8,900}, 0, T, -1) == 2);   // (the last token is not a cut)
+    assert(flash_turn_checkpoint(V{5,6,900,7,900,8}, 4, T, -1) == 0);
+    assert(flash_turn_checkpoint(V{5,6,900,7,900,8}, 3, T, -1) == 4);
+    assert(flash_turn_checkpoint(V{5,6,7,8}, 0, T, -1) == 0);
+    assert(flash_turn_checkpoint(V{5,6,900,7,900,8}, 0, -1, -1) == 0);
+    // a short trailing turn of the tail role stays out: the cut moves in front of it
+    assert(flash_turn_checkpoint(V{5,900,6,900,901,7,900,8}, 0, T, R) == 3);
+    assert(flash_turn_checkpoint(V{5,900,6,900,902,7,900,8}, 0, T, R) == 6);
+    assert(flash_turn_checkpoint(V{5,900,6,900,901,7,900,8}, 3, T, R) == 6);   // (that turn starts at `from`)
+    const std::vector<FlashTurnCkpt> ck{{2, 0, 900}, {4, 1, 900}};
+    const std::vector<int32_t> held{5,6,900,7,900,8,9};
+    auto reuse = [&](const V& p, bool ok, bool resume, bool restore) { return flash_reuse(held, ok, ck, p, resume, restore); };
+    FlashReuse r = reuse(V{5,6,900,7,900,8,9,10}, true, true, true);   // extends held exactly: resume all of it
+    assert(r.from == 7 && r.ckpt == -1);
+    r = reuse(V{5,6,900,7,900,8,9,10}, true, false, true);             // without resume: the deepest checkpoint
+    assert(r.from == 4 && r.ckpt == 1);
+    r = reuse(V{5,6,900,7,900,1,2}, true, true, true);                 // a new turn after the last boundary
+    assert(r.from == 4 && r.ckpt == 1);
+    r = reuse(V{5,6,900,7,1,2}, true, true, true);                     // the boundary token differs: the one before
+    assert(r.from == 2 && r.ckpt == 0);
+    r = reuse(V{5,6,900,3,900,1}, true, true, true);                   // diverges at 3
+    assert(r.from == 2 && r.ckpt == 0);
+    r = reuse(V{5,6,901,7,900,1}, true, true, true);                   // diverges below every checkpoint
+    assert(r.from == 0 && r.ckpt == -1);
+    r = reuse(V{5,6,900,7,900,1}, false, true, true);                  // the slot holds nothing it can vouch for
+    assert(r.from == 0);
+    r = reuse(V{5,6,900,7,900,1}, true, true, false);                  // restore off
+    assert(r.from == 0);
+    r = reuse(V{5,6,900,7,900}, true, true, true);                     // a checkpoint at the prompt's last token
+    assert(r.from == 4 && r.ckpt == 1);
+    r = reuse(V{5,6,900,7}, true, true, true);                         // a prompt shorter than a checkpoint
+    assert(r.from == 2 && r.ckpt == 0);
+    std::printf("PASS turn rules: checkpoint placement (tail role, bounds) and reuse choice (resume, deepest checkpoint)\n");
+}
+
+// LAMINA_BATCH_TURN_REUSE: a fake model whose fixed-size state cannot be rolled back (a running hash of every token
+// read, like the GDN state), whose K/V cells and drafter cells are overwritten per position, and whose checkpoints
+// copy the fixed-size state.  Every read checks that the state below its start is exactly a fresh read's, and every
+// request's first decode window that the whole prompt's is: a restore at the wrong place, a stale cell below the read
+// or a drafter cell paired with another token fails there.
+namespace turn_fixture {
+uint64_t mix(uint64_t h, int64_t t) { return (h ^ (uint64_t) (t + 1)) * 1099511628211ull; }
+uint64_t fresh(const std::vector<int64_t>& p, int64_t n) {
+    uint64_t h = 14695981039346656037ull;
+    for (int64_t i = 0; i < n; ++i) h = mix(h, p[(size_t) i]);
+    return h;
+}
+struct Slot {
+    std::vector<int64_t> kv, dk;   // per position: the token read there; the drafter's cell: the token after it
+    uint64_t rec = 0;              // the fixed-size state
+    int64_t len = 0;               // positions [0, len) read
+    std::vector<int64_t> prompt;
+    bool first_window = true, read_noted = false;
+    std::array<std::pair<uint64_t, int64_t>, 4> saved{};   // the checkpoint buffers: (state, position)
+    std::vector<int32_t> pend, picks;
+    int64_t pend_at = 0;
+    void check_below(int64_t n) const {   // positions [0, n) exactly as a fresh read of the prompt leaves them
+        assert(len == n && rec == fresh(prompt, n));
+        for (int64_t i = 0; i < n; ++i) {
+            assert(kv[(size_t) i] == prompt[(size_t) i]);
+            assert(dk[(size_t) i] == prompt[(size_t) i + 1]);
+        }
+    }
+};
+std::string ids(const std::vector<int64_t>& v) {
+    std::string s;
+    for (size_t i = 0; i < v.size(); ++i) s += (i ? "," : "") + std::to_string(v[i]);
+    return s;
+}
+std::vector<int64_t> cat(std::vector<int64_t> a, const std::vector<int64_t>& b) { a.insert(a.end(), b.begin(), b.end()); return a; }
+std::vector<int64_t> head(const std::vector<int64_t>& a, size_t n) { return std::vector<int64_t>(a.begin(), a.begin() + (ptrdiff_t) n); }
+struct Harness {
+    struct Channel {
+        std::mutex m; std::condition_variable cv; std::deque<std::string> input; bool ended=false; std::string output;
+        void push(std::string s) { std::lock_guard<std::mutex> l(m); input.push_back(std::move(s)); cv.notify_all(); }
+    } c;
+    ServeIo io;
+    std::array<Slot, 2> slot;
+    std::vector<std::string> events;
+    int dones = 0, quit_after = 0, depth_ = 0;
+    FlashBatchOps ops;
+    std::string at(const char* what, int b, int64_t p) { return std::string(what) + " " + std::to_string(b) + "@" + std::to_string(p); }
+    void note_read(int b, int64_t from) { Slot& s=slot[(size_t)b]; if(!s.read_noted) { s.read_noted=true; events.push_back(at("read",b,from)); } }
+    Harness(int depth, bool resume, int quit) : quit_after(quit), depth_(depth) {
+        io.in_process=true;
+        io.read_line=[this](std::string& s) { std::unique_lock<std::mutex> l(c.m); c.cv.wait(l,[&]{return c.ended||!c.input.empty();});
+            if(c.input.empty())return false;
+            s=std::move(c.input.front()); c.input.pop_front(); return true; };
+        io.end_input=[this] { std::lock_guard<std::mutex> l(c.m); c.ended=true; c.cv.notify_all(); };
+        io.write=[this](std::string_view s) { c.output+=s; if(s.rfind("DONE ",0)==0 && ++dones==quit_after) c.push("QUIT"); };
+        set_serve_io(io);
+        for (auto& s : slot) { s.kv.assign(64, -7); s.dk.assign(64, -7); s.rec=fresh({},0); }
+        ops.prepare=[this](int b,const FlashRequest& r,std::string&) { Slot& s=slot[(size_t)b];
+            s.len=0; s.rec=fresh(r.prompt,0); s.prompt=r.prompt; s.first_window=true; s.read_noted=false;
+            std::fill(s.kv.begin(), s.kv.end(), -3);   // (the session is zeroed; the drafter's cells are not)
+            events.push_back(at("prepare",b,0)); return true; };
+        if(resume) ops.resume=[this](int b,const FlashRequest& r,std::string&) { Slot& s=slot[(size_t)b];
+            s.prompt=r.prompt; s.first_window=true; s.read_noted=false; events.push_back(at("resume",b,s.len)); return true; };
+        ops.prefill=[this](int b,int64_t from,int64_t n,std::string&) { Slot& s=slot[(size_t)b];
+            assert(n>=1 && n<=4);
+            note_read(b,from);
+            s.check_below(from);
+            for(int64_t i=from;i<from+n;++i) {   // (the drafter's cell reads the token after the chunk's last)
+                s.kv[(size_t)i]=s.prompt[(size_t)i]; s.dk[(size_t)i]=s.prompt[(size_t)i+1]; s.rec=mix(s.rec,s.prompt[(size_t)i]); }
+            s.len=from+n; return true; };
+        ops.decode=[this](const int* rows,int n,const int32_t* tok,const int64_t* pos,const std::vector<FlashSlot>&,int32_t* out,std::string&) {
+            for(auto& s:slot) { s.pend.clear(); s.picks.clear(); }
+            for(int i=0;i<n;++i) { Slot& s=slot[(size_t)rows[i]];
+                if(s.first_window) { s.check_below((int64_t)s.prompt.size()-1); s.first_window=false; }
+                if(s.pend.empty()) s.pend_at=pos[i];
+                assert(pos[i]==s.len+(int64_t)s.pend.size());
+                s.pend.push_back(tok[i]); out[i]=tok[i]+1; s.picks.push_back(out[i]); }
+            return true; };
+        ops.commit=[this](const int* keep,std::string&) {
+            for(int b=0;b<2;++b) { Slot& s=slot[(size_t)b]; if(s.pend.empty()) continue;
+                for(int j=0;j<keep[b];++j) { const int64_t p=s.pend_at+j;
+                    s.kv[(size_t)p]=s.pend[(size_t)j]; s.dk[(size_t)p]=s.picks[(size_t)j]; s.rec=mix(s.rec,s.pend[(size_t)j]); ++s.len; } }
+            return true; };
+        ops.draft=[](int,int,int,int64_t,int,const int32_t*,int,int32_t*,int& n_out,std::string&) { n_out=0; return true; };
+        ops.turn.depth=depth; ops.turn.turn_token=900; ops.turn.tail_role_token=901;
+        ops.turn.checkpoint=[this](int b,int buf,int64_t pos) { Slot& s=slot[(size_t)b];
+            assert(buf>=0 && buf<depth_ && pos==s.len);   // saved right after the chunk that ends at it
+            assert(s.prompt[(size_t)pos]==900);
+            s.saved[(size_t)buf]={s.rec,pos}; events.push_back(at("ckpt",b,pos)); return true; };
+        ops.turn.restore=[this](int b,int buf,int64_t pos,const FlashRequest& r,std::string& why) { Slot& s=slot[(size_t)b];
+            assert(buf>=0 && buf<depth_ && r.image_file.empty());
+            if(r.sampling.seed==777) { why="declined by the fixture"; events.push_back(at("decline",b,pos)); return false; }
+            assert(s.saved[(size_t)buf].second==pos);
+            s.rec=s.saved[(size_t)buf].first; s.len=pos; s.prompt=r.prompt; s.first_window=true; s.read_noted=false;
+            events.push_back(at("restore",b,pos)); return true; };
+    }
+    std::vector<int64_t> reused() const {   // field 8 of every DONE line, in order
+        std::vector<int64_t> out; std::istringstream lines(c.output); std::string line;
+        while(std::getline(lines,line)) if(line.rfind("DONE ",0)==0) {
+            std::istringstream f(line); std::string w; for(int k=0;k<=8;++k) f>>w; out.push_back(std::stoll(w)); }
+        return out;
+    }
+};
+}  // namespace turn_fixture
+
+// A chat in one slot (solo requests), 900 standing for <|im_start|> and 901 for a tail role: the next turn, a
+// regenerate, an exact continuation, an edited last message, another conversation, a tail-role turn, an image request,
+// a declined restore and a read that ends without decoding.  depth: checkpoints per slot; resume: SLOT_RESUME too.
+void turn_scenario(int depth, bool resume) {
+    using namespace turn_fixture;
+    Harness h(depth, resume, 12);
+    const std::vector<int64_t> P1{5,6,7,900,11,12,900,21};
+    const std::vector<int64_t> P2{5,6,7,900,11,12,900,31,32,33,900,40,41,900,50};   // P1's answer re-rendered
+    const std::vector<int64_t> P4=cat(P2,{51,52});      // what the slot holds after P2 again, and its last pick
+    const std::vector<int64_t> P5=cat(head(P2,11),{77,78,900,50});                  // the last user message edited
+    const std::vector<int64_t> P6{7,7,7,900,8};
+    const std::vector<int64_t> P7{7,7,7,900,6,900,901,60,900,70};                   // a tail-role turn before the last
+    const std::vector<int64_t> Q{7,7,7,900,6,900,901,61,900,71};
+    const std::vector<int64_t> Q2=cat(Q,{73});
+    h.c.push("GEN 3 "+ids(P1));                 // 1: read from 0, checkpoint before the last <|im_start|> (6)
+    h.c.push("GEN 2 "+ids(P2));                 // 2: the next turn: restore 6, read from there, checkpoint 13
+    h.c.push("GEN 2 "+ids(P2));                 // 3: a regenerate: restore 13
+    h.c.push("GEN 2 "+ids(P4));                 // 4: extends exactly what the slot holds: resume (else restore 13)
+    h.c.push("GEN 1 "+ids(P5));                 // 5: an edited last message: only a deeper chain has a checkpoint (6)
+    h.c.push("GEN 1 "+ids(P6));                 // 6: another conversation: read from 0, checkpoint 3
+    h.c.push("GEN 1 "+ids(P7));                 // 7: restore 3; the checkpoint goes before the tail-role turn (5)
+    h.c.push("GENI 1 fixture.sve "+ids(P7));    // 8: an image: read from 0, no checkpoint, nothing kept
+    h.c.push("GEN 1 "+ids(P7));                 // 9: read from 0 again
+    h.c.push("GEN 1 seed=777 "+ids(P7));        // 10: the adapter declines the restore: read from 0
+    h.c.push("GEN 0 "+ids(Q));                  // 11: restore 5, checkpoint 8, no decode: the slot keeps what it read
+    h.c.push("GEN 1 "+ids(Q2));                 // 12: extends that read: resume at 9 (else restore 8)
+    FlashBatchServe serve(2,4096,1000,4,false,{},h.ops,serve_io());
+    assert(serve.run()==0);
+    std::vector<std::string> want{"prepare 0@0","read 0@0","ckpt 0@6",
+                                  "restore 0@6","read 0@6","ckpt 0@13",
+                                  "restore 0@13","read 0@13"};
+    if(resume) want.push_back("resume 0@16"); else { want.push_back("restore 0@13"); want.push_back("read 0@13"); }
+    if(depth>=2) { want.push_back("restore 0@6"); want.push_back("read 0@6"); }
+    else { want.push_back("prepare 0@0"); want.push_back("read 0@0"); }
+    for(const char* e : {"ckpt 0@13", "prepare 0@0","read 0@0","ckpt 0@3", "restore 0@3","read 0@3","ckpt 0@5",
+                         "prepare 0@0","read 0@0", "prepare 0@0","read 0@0","ckpt 0@5",
+                         "decline 0@5","prepare 0@0","read 0@0","ckpt 0@5", "restore 0@5","read 0@5","ckpt 0@8"})
+        want.push_back(e);
+    if(resume) { want.push_back("resume 0@9"); want.push_back("read 0@9"); }
+    else { want.push_back("restore 0@8"); want.push_back("read 0@8"); }
+    if(h.events!=want) { for(const auto& e:h.events) std::fprintf(stderr,"  event %s\n",e.c_str()); }
+    assert(h.events==want);
+    const std::vector<int64_t> reused{0, 6, 13, resume ? 16 : 13, depth>=2 ? 6 : 0, 0, 3, 0, 0, 0, 5, resume ? 9 : 8};
+    assert(h.reused()==reused);
+    assert(h.c.output.find("T 22\nT 23\nT 24\n")!=std::string::npos);
+    assert(h.c.output.find(" turn_reuse="+std::to_string(depth)+"\n")!=std::string::npos);
+    std::printf("PASS turn reuse depth=%d resume=%d: next turn, regenerate, %s, edited message %s, tail role, image, "
+                "declined restore, kept read; every read starts on a fresh read's exact state\n", depth, resume?1:0,
+                resume?"exact continuation resumed":"exact continuation restored", depth>=2?"restored":"read anew");
+}
+
+// A restore at a shallower checkpoint drops the deeper ones: the read from there overwrites the cells they name, so a
+// later prompt that matches the new stream to a deeper position must not restore the old stream's state there.
+void turn_truncate_scenario() {
+    using namespace turn_fixture;
+    Harness h(2, true, 4);
+    const std::vector<int64_t> P1{5,6,7,900,11,12,900,21};
+    const std::vector<int64_t> P2{5,6,7,900,11,12,900,31,32,33,900,40,41,900,50};
+    const std::vector<int64_t> R=cat(head(P2,7),{1,2,3,4,5,6,898});   // no turn boundary after 6; it decodes 899, 900
+    const std::vector<int64_t> N=cat(head(R,13),{900,1});              // agrees with that stream to 13, a 900 there
+    h.c.push("GEN 3 "+ids(P1));
+    h.c.push("GEN 2 "+ids(P2));
+    h.c.push("GEN 2 "+ids(R));
+    h.c.push("GEN 1 "+ids(N));
+    FlashBatchServe serve(2,4096,1000,4,false,{},h.ops,serve_io());
+    assert(serve.run()==0);
+    const std::vector<std::string> want{"prepare 0@0","read 0@0","ckpt 0@6", "restore 0@6","read 0@6","ckpt 0@13",
+                                        "restore 0@6","read 0@6", "restore 0@6","read 0@6","ckpt 0@13"};
+    if(h.events!=want) { for(const auto& e:h.events) std::fprintf(stderr,"  event %s\n",e.c_str()); }
+    assert(h.events==want);
+    std::printf("PASS turn reuse: a restore drops the deeper checkpoints of the stream it leaves\n");
+}
+
+// Two slots (admissions): a conversation's next turn admitted into another slot is read anew there (and replaces that
+// slot's conversation); into its own slot it restores the turn checkpoint.
+void turn_slots_scenario() {
+    using namespace turn_fixture;
+    Harness h(1, true, 4);
+    const std::vector<int64_t> A1{5,6,7,900,11,900,21}, B1{8,8,900,12,900,22}, A2{5,6,7,900,11,900,31,900,41};
+    h.c.push("BGEN 0 1 "+ids(A1));
+    h.c.push("BGEN 1 1 "+ids(B1));
+    h.c.push("BGEN 1 1 "+ids(A2));
+    h.c.push("BGEN 0 1 "+ids(A2));
+    FlashBatchServe serve(2,4096,1000,4,false,{},h.ops,serve_io());
+    assert(serve.run()==0);
+    const std::vector<std::string> want{"prepare 0@0","read 0@0","ckpt 0@5", "prepare 1@0","read 1@0","ckpt 1@4",
+                                        "prepare 1@0","read 1@0","ckpt 1@7", "restore 0@5","read 0@5","ckpt 0@7"};
+    if(h.events!=want) { for(const auto& e:h.events) std::fprintf(stderr,"  event %s\n",e.c_str()); }
+    assert(h.events==want);
+    assert((h.reused()==std::vector<int64_t>{0,0,0,5}));
+    std::printf("PASS turn reuse, two slots: each slot restores only its own conversation's checkpoint\n");
+}
+
+#endif  // FLASH_BATCH_BASELINE
+
+// The transcripts against the baseline (above), or written out as a new baseline (FLASH_BATCH_TRANSCRIPTS=path).
+#ifndef FLASH_BATCH_BASELINE
+#include "flash_batch_baseline.inc"
+#endif
+void check_transcripts() {
+    if (const char* path = std::getenv("FLASH_BATCH_TRANSCRIPTS")) {
+        std::ofstream f(path);
+        f << "// generated by flash_batch_test with FLASH_BATCH_TRANSCRIPTS from ebf99df6's flash_batch.hpp (see the test)\n"
+             "static const std::pair<const char*, const char*> kBaseline[] = {\n";
+        for (const auto& [name, text] : g_transcripts) f << "{\"" << name << "\", R\"t(" << text << ")t\"},\n";
+        f << "};\n";
+        std::printf("WROTE %zu transcripts to %s\n", g_transcripts.size(), path);
+        return;
+    }
+#ifndef FLASH_BATCH_BASELINE
+    size_t compared = 0;
+    for (const auto& [name, want] : kBaseline) {
+        const auto it = std::find_if(g_transcripts.begin(), g_transcripts.end(), [&](const auto& t) { return t.first == name; });
+        assert(it != g_transcripts.end());   // every baseline scenario still runs
+        if (it->second != want) {
+            std::fprintf(stderr, "transcript %s differs from ebf99df6's:\n--- ebf99df6\n%s--- now\n%s", name, want, it->second.c_str());
+            assert(false);
+        }
+        ++compared;
+    }
+    std::printf("PASS off-switch transcripts: %zu scenarios print exactly what ebf99df6 prints (timing figures aside)\n", compared);
+#endif
+}
+
 int main() {
     scenario(false); scenario(true);
     resume_scenario(false); resume_scenario(true);
+    off_switch_scenario(false); off_switch_scenario(true);
+#ifndef FLASH_BATCH_BASELINE
+    turn_rules();
+    turn_scenario(1, false); turn_scenario(1, true); turn_scenario(2, true); turn_scenario(2, false);
+    turn_truncate_scenario();
+    turn_slots_scenario();
+#endif
     multi_draft_scenario(1, 3, 61, -1, false);
     multi_draft_scenario(1, 7, 61, -1, false);
     multi_draft_scenario(2, 3, 61, -1, false);
@@ -330,4 +706,5 @@ int main() {
     terminal_failure_scenario(false, false, true);
     terminal_failure_scenario(true, true, false);
     terminal_failure_scenario(false, true, false);
+    check_transcripts();
 }
