@@ -20,6 +20,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <random>
 #include <string>
@@ -139,6 +140,13 @@ int main(int argc, char** argv) {
     if (!cpu::cpu_avx2_ok()) {
         std::printf("kq_parity: no AVX2, SKIPPED\n");
         return 0;
+    }
+    // lamina-server sets its config's "env" after start (setenv) and runs the engine in-process: the switch must be read
+    // on first use, so set here, after the program started, it has to take effect
+    setenv("LAMINA_KQ_PREFETCH", "1", 1);
+    if (cpu::kq256_prefetch() != 4096) {
+        std::printf("kq_parity: LAMINA_KQ_PREFETCH=1 set after start was not seen (read at load?)\n");
+        return 1;
     }
     ggml_cpu_init();
     if (argc > 1 && std::string(argv[1]) == "--bench") { bench(); return 0; }

@@ -21,6 +21,7 @@
 
 #include <immintrin.h>
 
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -38,13 +39,23 @@ constexpr int MAXT = 8;   // the verify window's tokens per group (kVerifyMaxT)
 // 4 KiB ahead keeps more lines in flight: 11.9 and 9.2 GB/s on one core, and 65 -> 107 GB/s for 14 cores (7 per
 // socket, interleaved) - the pool's own placement; those are sums of per-process best runs, and a synchronized
 // 15-thread measurement gives about 82 GB/s.  A prefetch is a hint: the arithmetic below is unchanged.
-size_t g_prefetch = [] {
-    const char* v = std::getenv("LAMINA_KQ_PREFETCH");
-    return v != nullptr && std::strcmp(v, "1") == 0 ? (size_t) 4096 : (size_t) 0;
-}();
-inline void prefetch_ahead(const void* block, size_t bytes) {
-    if (g_prefetch == 0) return;
-    const char* a = (const char*) block + g_prefetch;
+//
+// READ ON FIRST USE, NOT AT LOAD.  lamina-server applies its config's "env" (setenv) after the program has started and
+// runs the engine in the same process, so a variable read by a static initializer misses it: an earlier build read it at
+// load, and its profiles ran without the prefetch (in one run the pool's time per expert moved only by the spare core).
+std::atomic<int64_t> g_prefetch_set{-1};   // kq256_set_prefetch (tests) overrides the environment
+size_t prefetch_bytes() {
+    const int64_t set = g_prefetch_set.load(std::memory_order_relaxed);
+    if (set >= 0) return (size_t) set;
+    static const size_t from_env = [] {
+        const char* v = std::getenv("LAMINA_KQ_PREFETCH");
+        return v != nullptr && std::strcmp(v, "1") == 0 ? (size_t) 4096 : (size_t) 0;
+    }();
+    return from_env;
+}
+inline void prefetch_ahead(const void* block, size_t bytes, size_t pf) {
+    if (pf == 0) return;
+    const char* a = (const char*) block + pf;
     for (size_t o = 0; o < bytes; o += 64) _mm_prefetch(a + o, _MM_HINT_T0);
 }
 
@@ -104,13 +115,14 @@ inline __m256i get_scale_shuffle_k4(int i) { return _mm256_loadu_si256((const __
 
 // ---- Q4_K x Q8_K (ggml_vec_dot_q4_K_q8_K, __AVX2__)
 void q4k_dot(const block_q4_K* x, int nb, const void* const* act, int nt, float* res) {
+    const size_t pf = prefetch_bytes();
     static const uint32_t kmask1 = 0x3f3f3f3f, kmask2 = 0x0f0f0f0f, kmask3 = 0x03030303;
     const __m256i m4 = _mm256_set1_epi8(0xF);
     __m256 acc[MAXT];
     __m128 acc_m[MAXT];
     for (int t = 0; t < nt; ++t) { acc[t] = _mm256_setzero_ps(); acc_m[t] = _mm_setzero_ps(); }
     for (int i = 0; i < nb; ++i) {
-        prefetch_ahead(&x[i], sizeof(block_q4_K));
+        prefetch_ahead(&x[i], sizeof(block_q4_K), pf);
         const float xd = half_at(&x[i], 0), xdmin = half_at(&x[i], 1);
         uint32_t utmp[4];
         std::memcpy(utmp, x[i].scales, 12);
@@ -168,11 +180,12 @@ void q4k_dot(const block_q4_K* x, int nb, const void* const* act, int nt, float*
 
 // ---- Q5_1 x Q8_1 (ggml_vec_dot_q5_1_q8_1, __AVX2__)
 void q5_1_dot(const block_q5_1* x, int nb, const void* const* act, int nt, float* res) {
+    const size_t pf = prefetch_bytes();
     __m256 acc[MAXT];
     float summs[MAXT];
     for (int t = 0; t < nt; ++t) { acc[t] = _mm256_setzero_ps(); summs[t] = 0.0f; }
     for (int ib = 0; ib < nb; ++ib) {
-        prefetch_ahead(&x[ib], sizeof(block_q5_1));
+        prefetch_ahead(&x[ib], sizeof(block_q5_1), pf);
         const __m256 dx = _mm256_set1_ps(half_at(&x[ib], 0));
         const float xm = half_at(&x[ib], 1);
         __m256i qx = bytes_from_nibbles_32(x[ib].qs);
@@ -193,10 +206,11 @@ void q5_1_dot(const block_q5_1* x, int nb, const void* const* act, int nt, float
 
 // ---- Q8_0 x Q8_0 (ggml_vec_dot_q8_0_q8_0, __AVX2__; mul_sum_i8_pairs_float without AVX-VNNI-INT8)
 void q8_0_dot(const block_q8_0* x, int nb, const void* const* act, int nt, float* res) {
+    const size_t pf = prefetch_bytes();
     __m256 acc[MAXT];
     for (int t = 0; t < nt; ++t) acc[t] = _mm256_setzero_ps();
     for (int ib = 0; ib < nb; ++ib) {
-        prefetch_ahead(&x[ib], sizeof(block_q8_0));
+        prefetch_ahead(&x[ib], sizeof(block_q8_0), pf);
         const float xd = h2f(x[ib].d);
         const __m256i qx = _mm256_loadu_si256((const __m256i*) x[ib].qs);
         const __m256i ax = _mm256_sign_epi8(qx, qx);
@@ -223,12 +237,13 @@ alignas(16) const uint8_t k_shuffle6[128] = {
 inline __m128i get_scale_shuffle(int i) { return _mm_loadu_si128((const __m128i*) k_shuffle6 + i); }
 
 void q6k_dot(const block_q6_K* x, int nb, const void* const* act, int nt, float* res) {
+    const size_t pf = prefetch_bytes();
     const __m256i m3 = _mm256_set1_epi8(3);
     const __m256i m15 = _mm256_set1_epi8(15);
     __m256 acc[MAXT];
     for (int t = 0; t < nt; ++t) acc[t] = _mm256_setzero_ps();
     for (int i = 0; i < nb; ++i) {
-        prefetch_ahead(&x[i], sizeof(block_q6_K));
+        prefetch_ahead(&x[i], sizeof(block_q6_K), pf);
         const float xd = h2f(x[i].d);
         const uint8_t* q4 = x[i].ql;
         const uint8_t* qh = x[i].qh;
@@ -289,8 +304,8 @@ void dot_rows(int type, const uint8_t* row, int n, const void* const* act, int n
 }  // namespace
 
 bool kq256_supported(int type) { return type == 14 || type == 12 || type == 7 || type == 8; }
-size_t kq256_prefetch() { return g_prefetch; }
-void kq256_set_prefetch(size_t bytes) { g_prefetch = bytes; }
+size_t kq256_prefetch() { return prefetch_bytes(); }
+void kq256_set_prefetch(size_t bytes) { g_prefetch_set.store((int64_t) bytes, std::memory_order_relaxed); }
 
 void kq256_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt,
                    float* const* ff, int r0, int r1) {
