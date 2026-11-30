@@ -2401,8 +2401,15 @@ int lamina::program::run(int argc, char** argv) {
             const int64_t split = (int64_t) ((1.0 - o.head_split) * (double) n_vocab) / 256 * 256;
             auto sh = std::make_unique<lamina::core::SplitHead>();
             std::string e2;
-            const bool ok = (o.mtp.empty() || mtp.bind_head(&native_head, e2)) &&
-                            (o.mtp.empty() || mtp.has_draft_head()) &&
+            // Every slot must gather its subset while the full native head is still resident.
+            // Binding a later slot after keep_rows would reject IDs in the other GPU's half.
+            const auto draft_heads_ready = [&] {
+                if (o.mtp.empty()) return true;
+                for (auto* draft : batch_mtp)
+                    if (!draft->bind_head(&native_head, e2) || !draft->has_draft_head()) return false;
+                return true;
+            };
+            const bool ok = draft_heads_ready() &&
                             sh->init(o.second_gpu, o.main_gpu, head_shards, g.n_embd, n_vocab, split, o.max_window(),
                                      e2) &&
                             native_head.keep_rows(split, e2);
