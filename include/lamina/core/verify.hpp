@@ -155,6 +155,9 @@ public:
     /// LAMINA_BATCH_SPLIT (opt-in): a batch window of exactly two slots runs as the two token groups above, cut at
     /// the slot boundary (`batch_split_groups`).  Every token's arithmetic is unchanged.  Set before the first run.
     void set_batch_split(bool on) { batch_split_ = on; }
+    /// LAMINA_BATCH_SPLIT_MULTI (opt-in, with set_batch_split): a window of three or four slots also splits into two
+    /// token groups of whole slot runs (`batch_split_groups`).  Every token's arithmetic is unchanged.
+    void set_batch_split_multi(bool on) { batch_split_multi_ = on; }
     /// LAMINA_BATCH_CONCURRENT=1, read once.
     static bool batch_concurrent_switch();
     /// LAMINA_BATCH_CONCURRENT (opt-in, with set_batch_split): a two-slot split window records its second token group
@@ -300,6 +303,7 @@ private:
     void set_plan_slot(int grp);
     bool split_ = false;   // opt-in (--spec-split): exact but slower, see the overlap study
     bool batch_split_ = false;   // opt-in (LAMINA_BATCH_SPLIT): a two-slot batch window split at the slot boundary
+    bool batch_split_multi_ = false;   // opt-in (LAMINA_BATCH_SPLIT_MULTI): three- or four-slot windows split too
     int batch_cut_ = 0;          // that window's cut (the second slot's first row), set by run_slot_rows
     // LAMINA_BATCH_CONCURRENT (set_batch_concurrent): what a token group's work is recorded on.  Group A's lane is the
     // members (cs_, side_, ... xq_, ...); group B's of a concurrent window is `lane_b_`, the same members of its own.

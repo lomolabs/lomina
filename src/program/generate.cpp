@@ -3667,6 +3667,18 @@ int lamina::program::run(int argc, char** argv) {
             std::fprintf(stderr, "lamina batch: split windows on: a two-slot window pipelines one slot's CPU experts "
                                  "with the other slot's GPU mixer\n");
         }
+        // LAMINA_BATCH_SPLIT_MULTI=1 (opt-in, with LAMINA_BATCH_SPLIT=1): a window of three or four slots also splits
+        // into two token groups of whole slot runs, cut where the rows balance (batch_split_groups); every token's
+        // arithmetic is unchanged.  Unset: windows of three or four slots stay one group, as before.
+        if (const char* bm = std::getenv("LAMINA_BATCH_SPLIT_MULTI"); bm != nullptr && bm[0] == '1' && bm[1] == '\0') {
+            if (!batch_split) {
+                std::fprintf(stderr, "lamina batch: LAMINA_BATCH_SPLIT_MULTI=1 ignored: it extends LAMINA_BATCH_SPLIT=1\n");
+            } else {
+                ver.set_batch_split_multi(true);
+                std::fprintf(stderr, "lamina batch: multi-slot split windows on: three or four slots split into two "
+                                     "groups of whole slot runs\n");
+            }
+        }
         // LAMINA_BATCH_CONCURRENT=1 (opt-in, with LAMINA_BATCH_SPLIT=1): the two slots' token groups of a split window
         // run side by side on the GPU, the second on streams and scratch of its own (docs/CONCURRENCY.md); every
         // token's arithmetic is unchanged.  The single-stream path (--spec-split) never reads it.

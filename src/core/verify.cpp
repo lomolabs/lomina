@@ -1877,7 +1877,7 @@ bool Verifier::run_slot_rows(const int* rows, int T, const int32_t* tokens, cons
     // the layout decides the groups (the graph key holds the layout, so a cached graph always matches them); the
     // single-stream graph of the same T keeps its own groups, restored below
     const int solo_groups = groups_[T];
-    groups_[T] = batch_split_groups(rows, T, batch_split_, &batch_cut_);
+    groups_[T] = batch_split_groups(rows, T, batch_split_, batch_split_multi_, &batch_cut_);
     SlotGraph& entry = slot_exec_[key];
     entry.used = ++slot_tick_;
     cudaGraphExec_t& cached = entry.exec;

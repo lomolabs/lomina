@@ -15,13 +15,28 @@ inline const char* batch_rows_error(const int* slots, int n, const int64_t* pos,
 /// LAMINA_BATCH_SPLIT: a batch window whose rows are exactly two slots' contiguous runs splits into two token groups
 /// at the slot boundary (`*cut`: the second run's first row); any other window stays one group.  The two slots share
 /// no state, so the CPU can take one slot's experts while the GPU runs the other slot's mixer and router.
-inline int batch_split_groups(const int* slots, int n, bool on, int* cut) {
-    int runs = n > 0 ? 1 : 0, at = n;
+///
+/// LAMINA_BATCH_SPLIT_MULTI (`multi`, with `on`): a window of three or four slots' runs also splits into two token
+/// groups, cut at the run boundary that balances the two groups' rows (|rows A - rows B| smallest; a tie goes to the
+/// earlier boundary).  Each group is then several whole slot runs: every stateful operation already walks a group run
+/// by run (Verifier::run's `groups`), the slots still share no state, and the window keeps two groups, so the lanes,
+/// doorbell words and scratch are the two-group ones.  With `multi` off the result is exactly the four-argument form's.
+inline int batch_split_groups(const int* slots, int n, bool on, bool multi, int* cut) {
+    int runs = n > 0 ? 1 : 0, at = n, best = n;
     for (int t = 1; t < n; ++t)
-        if (slots[t] != slots[t - 1]) { ++runs; at = t; }
-    const int groups = on && runs == 2 ? 2 : 1;
+        if (slots[t] != slots[t - 1]) {
+            ++runs;
+            at = t;
+            const int d = 2 * t - n < 0 ? n - 2 * t : 2 * t - n, db = 2 * best - n < 0 ? n - 2 * best : 2 * best - n;
+            if (best == n || d < db) best = t;
+        }
+    int groups = on && runs == 2 ? 2 : 1;
+    if (on && multi && runs >= 3) { groups = 2; at = best; }
     if (cut) *cut = groups == 2 ? at : n;
     return groups;
+}
+inline int batch_split_groups(const int* slots, int n, bool on, int* cut) {
+    return batch_split_groups(slots, n, on, false, cut);
 }
 /// LAMINA_BATCH_CONCURRENT: whether a window's two token groups run concurrently on the GPU, each on streams and
 /// scratch of its own (docs/CONCURRENCY.md).  Only a batch window split at its slot boundary, with the switch on: the

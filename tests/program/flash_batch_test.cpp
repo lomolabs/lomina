@@ -53,6 +53,27 @@ void scenario(bool mtp) {
         assert(lamina::core::batch_split_groups(three,4,true,&cut) == 1 && cut == 4);
         assert(lamina::core::batch_split_groups(two,1,true,&cut) == 1 && cut == 1);
     }
+    {   // LAMINA_BATCH_SPLIT_MULTI: three or four slots' runs split into two groups of whole runs, cut where rows balance
+        int cut = -1;
+        const int four[] = {0,0,1,1,2,2,3,3}, three2[] = {0,0,1,1,2,2}, single4[] = {0,1,2,3}, three[] = {0,1,1,3};
+        const int uneven[] = {0,1,1,1,2}, mixed[] = {0,0,1,2,2,3}, two[] = {0,0,1,1}, one[] = {2,2};
+        assert(lamina::core::batch_split_groups(four,8,true,true,&cut) == 2 && cut == 4);
+        assert(lamina::core::batch_split_groups(three2,6,true,true,&cut) == 2 && cut == 2);   // |2-4| ties |4-2|: earlier
+        assert(lamina::core::batch_split_groups(single4,4,true,true,&cut) == 2 && cut == 2);
+        assert(lamina::core::batch_split_groups(three,4,true,true,&cut) == 2 && cut == 1);    // boundaries 1 and 3 tie
+        assert(lamina::core::batch_split_groups(uneven,5,true,true,&cut) == 2 && cut == 1);   // 1|4 against 4|1: earlier
+        assert(lamina::core::batch_split_groups(mixed,6,true,true,&cut) == 2 && cut == 3);    // 3|3 balances best
+        assert(lamina::core::batch_split_groups(two,4,true,true,&cut) == 2 && cut == 2);      // two runs: as before
+        assert(lamina::core::batch_split_groups(one,2,true,true,&cut) == 1 && cut == 2);
+        assert(lamina::core::batch_split_groups(four,8,true,false,&cut) == 1 && cut == 8);    // multi off: as before
+        assert(lamina::core::batch_split_groups(four,8,false,true,&cut) == 1 && cut == 8);    // split off: one group
+        for (int n = 1; n <= 8; ++n)                                                          // the old form never differs
+            for (int mask = 0; mask < 256; ++mask) {
+                int s[8], c1 = -1, c2 = -1, k = 0;
+                for (int t = 0; t < n; ++t) { if (t > 0 && (mask >> t) & 1) ++k; s[t] = k; }
+                assert(lamina::core::batch_split_groups(s,n,true,&c1) == lamina::core::batch_split_groups(s,n,true,false,&c2) && c1 == c2);
+            }
+    }
     struct Channel {
         std::mutex m; std::condition_variable cv; std::deque<std::string> input;
         bool ended=false; std::string output; size_t pushed=0, reads=0;

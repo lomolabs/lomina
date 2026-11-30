@@ -218,3 +218,25 @@ Nothing had to be serialised beyond the QSA top-k (T1, and T2 for the reason in 
 - The speed-up. The estimate was about 0.66 ms per layer instead of 0.78 ms, which is not measured.
 - Interaction with adaptive expert moves that are not `--deterministic-adapt`. Those are timing-dependent with or
   without this switch.
+
+## Two slot runs per group (LAMINA_BATCH_SPLIT_MULTI)
+
+With `LAMINA_BATCH_SPLIT=1`, a window of exactly two slots splits at the slot boundary. `LAMINA_BATCH_SPLIT_MULTI=1`
+extends that to windows of three or four slots: two token groups of whole slot runs, cut at the run boundary that
+balances the rows (`batch_split_groups`; a tie goes to the earlier boundary). Unset, a window of three or four slots
+stays one group, as before; the four-argument `batch_split_groups` is unchanged and a test checks the two forms agree
+on every layout of up to eight rows.
+
+Why every token's arithmetic is unchanged:
+
+1. A group is a contiguous range of whole slot runs; its code is the code of an unsplit window over that range. Every
+   stateful operation walks the group run by run (`groups(tb, te, ...)` in `Verifier::run`: the indexer append, the
+   block scores, the top-k, the K/V append and the attention), each with that run's own session. Dense operations see
+   the group's rows; each row count T has its own parity-tested instantiation.
+2. Slots share no mutable state (the list above), and the two groups hold disjoint slots.
+3. The window keeps exactly two groups, so the ring order, the doorbell words (`batch_ring_word`), the host's row
+   ranges, the plan capacity and lane B's scratch (carved for the window's largest T) are the two-group ones.
+4. With `LAMINA_BATCH_CONCURRENT=1`, a group's top-k kernels of a layer run one after another on its lane's side
+   stream with the lane's barrier bank; the wait for the other group's last top-k (`topk_done_`) is made before each
+   of them (the same event again, harmless), and the group's own `topk_done_` is recorded after its last one. The
+   order stays A(l: its runs) -> B(l: its runs) -> A(l+1), so no two grid-barrier top-k kernels overlap.
