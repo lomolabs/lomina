@@ -3943,31 +3943,8 @@ int lamina::program::run(int argc, char** argv) {
             return true;
         };
         ops.commit = [&](const int* keep, std::string& e) { return ver.commit_slot_prefixes(keep, e); };
-        ops.draft = [&](int b, int first, int n, int64_t p, int a, const int32_t* picks,
-                        int max_drafts, int32_t* out, int& n_out, std::string& e) {
-            n_out = 0;   // no stale proposals on any failure path
-            lamina::kernels::mrope_table_set(batch_sessions[(size_t) b]->mrope);
-            // The drafter uses its own non-blocking stream. Complete this copy
-            // before that stream reads the slot's private row staging.
-            if (cudaMemcpyAsync(draft_rows[(size_t) b], ver.final_R_all() + (size_t) first * g.hc * g.n_embd,
-                                (size_t) n * g.hc * g.n_embd * sizeof(float), cudaMemcpyDeviceToDevice,
-                                main_stream) != cudaSuccess || cudaStreamSynchronize(main_stream) != cudaSuccess) {
-                e = "slot MTP row copy failed"; return false;
-            }
-            // draft() clears every unused output through max_t - 2, even when the
-            // chain is limited. Keep its full output separate from FlashSlot's
-            // bounded proposal array and copy only the kept prefix.
-            std::array<int32_t, lamina::kernels::kVerifyMaxT> proposals{};
-            int drafts_kept = 0;
-            // The chain stops at the scheduler's limit for this slot: no draft steps the window cannot verify.
-            batch_mtp[(size_t) b]->set_max_drafts(std::clamp(max_drafts, 1, lamina::program::FlashSlot::kMaxDrafts));
-            if (!batch_mtp[(size_t) b]->draft(n, picks, p, a, proposals.data(), e, nullptr, (float) o.spec_min_p,
-                                             nullptr, &drafts_kept)) return false;
-            const int kept = std::clamp(drafts_kept, 0, std::min(max_drafts, lamina::program::FlashSlot::kMaxDrafts));
-            for (int j = 0; j < kept; ++j) out[j] = proposals[(size_t) j];
-            n_out = kept;
-            return true;
-        };
+        // Turn checkpoints (0027) are bound before ops.draft so that the batch MTP adapter, ops.draft up to the
+        // FlashBatchServe construction, stays the exact block tests/program/test_batch_mtp_adapter.py compiles.
         if (turn.depth > 0) {
             ops.turn.depth = turn.depth;
             ops.turn.turn_token = 248045;                 // <|im_start|> (the --serve path's kImStart)
@@ -4015,6 +3992,31 @@ int lamina::program::run(int argc, char** argv) {
                 return true;
             };
         }
+        ops.draft = [&](int b, int first, int n, int64_t p, int a, const int32_t* picks,
+                        int max_drafts, int32_t* out, int& n_out, std::string& e) {
+            n_out = 0;   // no stale proposals on any failure path
+            lamina::kernels::mrope_table_set(batch_sessions[(size_t) b]->mrope);
+            // The drafter uses its own non-blocking stream. Complete this copy
+            // before that stream reads the slot's private row staging.
+            if (cudaMemcpyAsync(draft_rows[(size_t) b], ver.final_R_all() + (size_t) first * g.hc * g.n_embd,
+                                (size_t) n * g.hc * g.n_embd * sizeof(float), cudaMemcpyDeviceToDevice,
+                                main_stream) != cudaSuccess || cudaStreamSynchronize(main_stream) != cudaSuccess) {
+                e = "slot MTP row copy failed"; return false;
+            }
+            // draft() clears every unused output through max_t - 2, even when the
+            // chain is limited. Keep its full output separate from FlashSlot's
+            // bounded proposal array and copy only the kept prefix.
+            std::array<int32_t, lamina::kernels::kVerifyMaxT> proposals{};
+            int drafts_kept = 0;
+            // The chain stops at the scheduler's limit for this slot: no draft steps the window cannot verify.
+            batch_mtp[(size_t) b]->set_max_drafts(std::clamp(max_drafts, 1, lamina::program::FlashSlot::kMaxDrafts));
+            if (!batch_mtp[(size_t) b]->draft(n, picks, p, a, proposals.data(), e, nullptr, (float) o.spec_min_p,
+                                             nullptr, &drafts_kept)) return false;
+            const int kept = std::clamp(drafts_kept, 0, std::min(max_drafts, lamina::program::FlashSlot::kMaxDrafts));
+            for (int j = 0; j < kept; ++j) out[j] = proposals[(size_t) j];
+            n_out = kept;
+            return true;
+        };
         lamina::program::FlashBatchServe serving(o.batch, o.max_context, n_vocab, o.prefill_chunk,
             !o.mtp.empty(), o.eos_ids, std::move(ops), lamina::program::serve_io(), batch_drafts);
         std::fprintf(stderr, "lamina batch: allocated %d independent sessions of %lld cells, vision=%d, MTP=%d; native GPU qualification still required\n",
