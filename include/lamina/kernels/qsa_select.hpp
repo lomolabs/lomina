@@ -44,8 +44,11 @@ constexpr int64_t qsa_score_grid_blocks = 10496;
 /// of shared memory per 4,096 cells (1,466,368 on the RTX 3090's 99 KiB, 630,784 on a 48 KiB card).
 int64_t qsa_select_max_cells(const QsaShapes& s);
 
-/// ids [nq, cap] (cells, ascending); `cap` >= the largest selection width.
+/// ids [nq, cap] (cells, ascending); `cap` >= the largest selection width.  A decode window's call (nq <= 8) meets its
+/// thread blocks at barriers whose state lives in device memory: `sync_bank` 1 gives a second caller state of its own
+/// (LAMINA_BATCH_CONCURRENT's second token group).  Calls on a GPU still must not overlap, whatever their banks: each
+/// grid is sized to what the GPU holds alone.
 void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
-                    const QsaShapes& s, int32_t* ids, void* stream);
+                    const QsaShapes& s, int32_t* ids, void* stream, int sync_bank = 0);
 
 }  // namespace lamina::kernels

@@ -3660,10 +3660,27 @@ int lamina::program::run(int argc, char** argv) {
         // LAMINA_BATCH_SPLIT=1 (opt-in): a window of exactly two slots runs as two token groups cut at the slot
         // boundary, so the CPU takes one slot's experts while the GPU runs the other slot's mixer and router (the
         // slots share no state; every token's arithmetic is unchanged)
+        bool batch_split = false;
         if (const char* bs = std::getenv("LAMINA_BATCH_SPLIT"); bs != nullptr && bs[0] == '1' && bs[1] == '\0') {
+            batch_split = true;
             ver.set_batch_split(true);
             std::fprintf(stderr, "lamina batch: split windows on: a two-slot window pipelines one slot's CPU experts "
                                  "with the other slot's GPU mixer\n");
+        }
+        // LAMINA_BATCH_CONCURRENT=1 (opt-in, with LAMINA_BATCH_SPLIT=1): the two slots' token groups of a split window
+        // run side by side on the GPU, the second on streams and scratch of its own (docs/CONCURRENCY.md); every
+        // token's arithmetic is unchanged.  The single-stream path (--spec-split) never reads it.
+        if (lamina::core::Verifier::batch_concurrent_switch()) {
+            if (!batch_split) {
+                std::fprintf(stderr, "lamina batch: LAMINA_BATCH_CONCURRENT=1 ignored: it runs the token groups of "
+                                     "LAMINA_BATCH_SPLIT=1 windows side by side\n");
+            } else if (!ver.set_batch_concurrent(err)) {
+                std::fprintf(stderr, "lamina batch: %s\n", err.c_str());
+                return 1;
+            } else {
+                std::fprintf(stderr, "lamina batch: concurrent split windows on: the two slots' GPU work runs side by "
+                                     "side, the second slot's on a lane of its own\n");
+            }
         }
         drive.d.plan = ver.plan_sink(); drive.d.host_res = ver.residency();
         drive.d.pcie_num = std::clamp((int) (o.pcie_frac * 256.0 + 0.5), 0, 256);

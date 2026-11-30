@@ -14,6 +14,7 @@
 #include <set>
 #include <fstream>
 #include <regex>
+#include <thread>
 using namespace lamina::program;
 
 // ---- off-switch transcripts.  Every scenario that runs without LAMINA_BATCH_TURN_REUSE records its whole protocol
@@ -661,6 +662,79 @@ void turn_slots_scenario() {
     std::printf("PASS turn reuse, two slots: each slot restores only its own conversation's checkpoint\n");
 }
 
+// LAMINA_BATCH_CONCURRENT: the doorbell protocol of a concurrent split window, through batch_ring_word, which the
+// verifier's routers (record_window) and its host loop (run) both use.  The two token groups' routers ring in either
+// order; the host serves the rings in order k = 0, 1, ... (layer k / 2, group k % 2) and must never serve a group's ring
+// before that group's own router rang it: its mapped rows would not be written yet.
+void concurrent_ring_scenario() {
+    using lamina::core::batch_concurrent_groups;
+    using lamina::core::batch_ring_word;
+    // a batch window of two groups with the switch on; never --spec-split's halves of one sequence, never one group
+    assert(batch_concurrent_groups(true, 2, true));
+    assert(!batch_concurrent_groups(false, 2, true));
+    assert(!batch_concurrent_groups(true, 1, true));
+    assert(!batch_concurrent_groups(true, 2, false));
+    for (int64_t k = 0; k < 16; ++k) {
+        assert(batch_ring_word(k, 2, false) == 0);   // off: the one word, as before the switch
+        assert(batch_ring_word(k, 1, false) == 0 && batch_ring_word(k, 1, true) == 0);
+        assert(batch_ring_word(k, 2, true) == (int) (k % 2));
+    }
+    // a router rings by storing its ring's value, k + 1, into its word; the host takes ring k once its word holds that
+    auto ring = [](uint32_t* words, int64_t k, bool conc) { words[batch_ring_word(k, 2, conc)] = (uint32_t) (k + 1); };
+    auto rang = [](const uint32_t* words, int64_t k, bool conc) {
+        return words[batch_ring_word(k, 2, conc)] >= (uint32_t) (k + 1);
+    };
+    {   // B's router of layer 0 rings before A's: on one word the host would take it for A's ring
+        uint32_t one[2] = {0, 0}, own[2] = {0, 0};
+        ring(one, 1, false);
+        ring(own, 1, true);
+        assert(rang(one, 0, false));                  // the hazard
+        assert(!rang(own, 0, true) && rang(own, 1, true));
+    }
+    {   // A's router of layer 1 rings (A's layer 0 served) before B's of layer 0: on one word it passes for B's
+        uint32_t one[2] = {0, 0}, own[2] = {0, 0};
+        ring(one, 0, false); ring(one, 2, false);
+        ring(own, 0, true); ring(own, 2, true);
+        assert(rang(one, 1, false));                  // the hazard
+        assert(!rang(own, 1, true) && rang(own, 2, true));
+    }
+    // two threads as the two lanes: group g's router of layer l runs once the host has served g's layer l - 1 (the
+    // group's post of that layer waits for its CPU rows), writes the group's rows, then rings; A falls behind B every
+    // other layer.  The host serves the rings in order and counts any it took before the group's own rows were in.
+    constexpr int L = 4000;
+    std::atomic<uint32_t> words[2];
+    std::atomic<int> served[2];
+    for (int g = 0; g < 2; ++g) { words[g].store(0); served[g].store(-1); }
+    std::vector<std::atomic<int>> rows_in(2 * L);
+    for (auto& r : rows_in) r.store(0);
+    std::atomic<int> b_first{0}, a_ahead{0};
+    auto lane = [&](int g) {
+        for (int l = 0; l < L; ++l) {
+            while (served[g].load() < l - 1) std::this_thread::yield();
+            if (g == 0 && (l & 1))
+                for (int i = 0; i < 64; ++i) std::this_thread::yield();
+            const int64_t k = 2 * (int64_t) l + g;
+            if (g == 1 && words[0].load() < (uint32_t) k) b_first.fetch_add(1);   // before A's ring of layer l
+            if (g == 0 && served[1].load() < l - 1) a_ahead.fetch_add(1);         // before B's layer l - 1 was served
+            rows_in[(size_t) k].store(1);
+            words[batch_ring_word(k, 2, true)].store((uint32_t) (k + 1));
+        }
+    };
+    int early = 0;
+    std::thread ta(lane, 0), tb(lane, 1);
+    for (int64_t k = 0; k < 2 * (int64_t) L; ++k) {
+        while (words[batch_ring_word(k, 2, true)].load() < (uint32_t) (k + 1)) std::this_thread::yield();
+        if (rows_in[(size_t) k].load() == 0) ++early;
+        served[k % 2].store((int) (k / 2));
+    }
+    ta.join();
+    tb.join();
+    assert(early == 0);
+    std::printf("PASS concurrent split window doorbells: %d rings served in order, none before its own group's router "
+                "(B rang first %d times, A's next layer rang before B's last was served %d times)\n", 2 * L,
+                b_first.load(), a_ahead.load());
+}
+
 #endif  // FLASH_BATCH_BASELINE
 
 // The transcripts against the baseline (above), or written out as a new baseline (FLASH_BATCH_TRANSCRIPTS=path).
@@ -701,6 +775,7 @@ int main() {
     turn_scenario(1, false); turn_scenario(1, true); turn_scenario(2, true); turn_scenario(2, false);
     turn_truncate_scenario();
     turn_slots_scenario();
+    concurrent_ring_scenario();
 #endif
     multi_draft_scenario(1, 3, 61, -1, false);
     multi_draft_scenario(1, 7, 61, -1, false);

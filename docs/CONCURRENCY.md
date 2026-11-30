@@ -1,0 +1,220 @@
+# Concurrent split batch windows (LAMINA_BATCH_CONCURRENT)
+
+Status: default off; on in the q6-dual and q6-quad profiles. The checks below were written before the GPU runs;
+the measured results are in the report.
+
+## What it does
+
+With `LAMINA_BATCH_SPLIT=1`, a batch window whose rows are exactly two slots' runs is recorded as two token groups,
+A (the first slot) and B (the second), cut at the slot boundary. The window is captured on one stream in the order
+
+    pre(0,A) pre(0,B) | post(0,A) pre(1,A) | post(0,B) pre(1,B) | ...
+
+so the CPU pool computes one group's experts while the GPU runs the other group's mixer and router. Both groups'
+GPU work is still serial, and one group's work at one layer is too small to fill the GPU.
+
+`LAMINA_BATCH_CONCURRENT=1` (opt-in, read once) records group B on a lane of its own. A lane is a main stream, its
+branch streams, its events, its scratch buffers and its doorbell word. The GPU can then run A's and B's work side
+by side. Each lane keeps the order above for its own group: `pre(0) post(0) pre(1) post(1) ...`.
+
+The switch applies only to batch windows (`--batch`) with `LAMINA_BATCH_SPLIT=1` whose layout splits into two groups
+(`batch_concurrent_groups`).
+
+- Without `LAMINA_BATCH_SPLIT=1`, the engine prints that the switch is ignored.
+- The single-stream path never reads the switch. With `--spec-split`, groups A and B are halves of one sequence and
+  B's mixer reads A's K/V and GDN state of the same layer, so they stay on one stream.
+
+With the switch off, both groups are recorded on A's lane, which is the existing set of members. Every stream,
+event, kernel and buffer address is then what it was before. Group B's buffers are a separate allocation, made only
+when the switch is on, so the window's arena layout does not move.
+
+## Why A and B can run side by side
+
+In a split batch window, A and B are different slots: two contiguous runs of different slot ids, as
+`batch_rows_error` and `batch_split_groups` define them.
+
+Each slot owns its own sequence state:
+
+- the GDN recurrence and conv history (`gdn_state`)
+- the K/V pools and page table
+- the indexer's tail, dead key, pooled keys and block position
+- the PLE history
+- its index snapshot (`batch_tail_`)
+
+Within one layer, every stateful kernel of the window runs per slot run (`groups()`). Every other buffer of the
+window is indexed by token row or by token group:
+
+- per token row: activations, router outputs, mapped rows for the pool, `hit_out`, `ymiss`
+- per token group: hit plans, PCIe plan blocks, staging halves, GPU-tier lists, flag B, tier flags
+
+The two groups share these buffers, all read-only during the window:
+
+- weights
+- RoPE tables
+- the slot pointer table
+- the VRAM expert cache
+- the residency snapshot `res_`, which is written once at the start of the window
+
+So B's layer l needs nothing from A's layer l. The design note's "B's mixer needs A's mixer of the same layer" holds
+only for `--spec-split`.
+
+## Buffers group B gets of its own
+
+The sizes below use the Flash-Next defaults: window 8, k = 10, n_embd 2560, widest projection input 6144, n_ff 640,
+hc 4. Each piece is rounded to 256 bytes, as in the arena.
+
+| Buffer | Shared before | Size (bytes) |
+|---|---|---|
+| q8_1 columns (`xq_`) | quantized inputs of every projection and of the shared expert | 55,296 |
+| interleaved copy (`xil_`) | the same, for the multi-token kernels | 104,448 |
+| hyper-connection scratch (`grs_`) | block counters and partial sums of `fused_gr_read_multi` | 105,216 |
+| grouped-expert scratch (`hit_scratch_`) | gate/up activations of `native_expert_grouped` | 57,856 (262,656 with Hadamard-rotated layers) |
+| router block counter (`ring_count_[0]`) | last-block detection of `verify_router` | 256 |
+| doorbell word (`m_seq_`) | mapped, 64 bytes | 64 |
+| QSA top-k barrier state (`g_topk_sync`) | device global | `g_topk_sync_b`, 8 x 4,360 = 34,880 |
+
+The lane's own allocation is 323,072 bytes of device memory, or 527,872 with rotated layers. The engine prints the
+actual figure at start-up. The 64-byte mapped doorbell word is separate. `g_topk_sync_b` is a module global, so its
+34,880 bytes exist with the switch off too; the switch-off path never touches them.
+
+The scratch is zeroed when allocated, because the hyper-connection reads' and the router's counters must start at
+zero. Each counter resets itself when its last block finishes.
+
+B also gets its own streams: main, side, shs, kst, cps and one per GPU tier. It gets its own events: bfork, bjoin,
+pfork, pjoin, iproj, kjoin, cpfork and g2fork. The per-group events `cpjoin_[1]` and `g2join_[1][t]` were already
+B's.
+
+## Stream topology and every edge between the lanes
+
+```
+origin (= A's main):  inputs, residency fork, PLE fork, embeddings --F--> [A: pre(0) post(0) pre(1) ...] <--J-- head
+                                                                    \
+B's main:                                                            `--> [B: pre(0) post(0) pre(1) ...] --J-->
+```
+
+Each lane forks its own branches (side, shs, kst, cps, g2s) from its own main stream. It joins them back into that
+main stream within the same layer, as the single-lane window does.
+
+| Edge | From | To | Why |
+|---|---|---|---|
+| F | origin after the embeddings | B's main | B reads the window's tokens, steps, positions and `R_` |
+| R | `res_ready_` (residency copy on A's shs, forked at the window's start) | B's main, before B's layer-0 router | the router's hit plan reads `res_`; one lane had it only by stream order |
+| P | `plejoin_`, the PLE branch beside layer 0 | B's main at layer 1 | B's PLE block reads the PLE rows |
+| T1 | each top-k | the next top-k on the other lane | the QSA top-k kernels run in one total order: A(l) before B(l), B(l) before A's next |
+| T2 | B's last top-k | the start of A's next layer | no A spin-wait for a later ring is live beside B's top-k (see below) |
+| J | B's main after its last layer | origin, before the head | the head reads every token's `R_` |
+
+Edge P has two forms:
+
+- With the PLE branch, B waits for `plejoin_`.
+- Without the branch, each lane spins on the PLE flag itself and copies its own rows. A no longer copies all T rows,
+  so B never waits for A's layer 1.
+
+The CPU handshakes are not graph edges: they go through the host (H). Each lane's router rings that lane's doorbell
+word (`batch_ring_word`), and the host serves the rings in the fixed order `(0,A) (0,B) (1,A) (1,B) ...`. That order
+is why the host-to-device flags can stay single words that only grow: the CPU rows' flag and the PCIe plan's flag
+A. Each lane's waits compare with `>=` on its own absolute ring numbers.
+
+The host writes a group's mapped rows and plan block for layer l only after that group's own router of layer l rang.
+That router runs only after the group's post(l-1), which consumed the previous ones. This is the same argument as
+the single-lane window, applied to each lane.
+
+### Graph capture
+
+- Every stream joins the capture through an event recorded on a capturing stream: B's main through F, and B's
+  branches through forks from B's main.
+- Every branch of B is joined into B's main within its layer: bjoin, pjoin, kjoin, `cpjoin_[1]`, `g2join_[1][t]`.
+  Their last records are all waited on by B's main.
+- B's main is joined into the origin by J before `cudaStreamEndCapture`.
+- An event is waited on only if it was recorded earlier in the same capture: the top-k edges are skipped until the
+  other lane has recorded one.
+
+## Every spin-wait in the window, and why none can deadlock
+
+Device-side spin-waits are `wait_flag_ge`: one thread polling a mapped word with `__nanosleep`. The only device
+barrier is the multi-block QSA top-k.
+
+| Spin-wait | Where | Raised by |
+|---|---|---|
+| S1 PLE rows flag (`m_pleflag_ >= 1`) | `ples_` beside layer 0, or each lane's main at layer 1 | the host, after reading the PLE rows and before waiting for any ring (`release()` on failure) |
+| S2 CPU rows (`m_flag_ >= ring(l,g)`) | lane g's cps, forked after g's router of layer l | the host, after serving ring (l,g) |
+| S3 PCIe plan (`m_flagA_ >= ring(l,g)`) | lane g's main in post(l,g) | the host: the pool's publish or the empty fallback, while serving (l,g) |
+| S4 PCIe DMA landed (`m_flagB_[g] >= ring(l,g)`) | lane g's main in post(l,g) | a host function on the copy stream once the copy engine landed the blobs, or the host directly |
+| S5 GPU tier rows (`m_flag2_[g][t] >= ring(l,g)`) | lane g's g2s[t], forked after g's router of layer l | tier t's GPU (its rows-out kernel), or the host when the share did not go out |
+| B1 top-k barrier (`query_barrier`) | `block_topk_multi_kernel` on lane g's side stream | the query's own thread blocks |
+| H1 doorbells | host, one word per lane | each lane's router, last block |
+
+The following are host spins outside the graph and are unchanged:
+
+- the split head's handoff, after J
+- the GPU tiers' last-layer wait
+- the prediction wait, which only exists in one-group windows
+
+Last-block counters do not wait for anything. These are the router's `ring_count`, the hyper-connection reads'
+counters and the argmax counter. They are per lane, so two concurrent launches never count each other's blocks; the
+argmax counter is used by the head alone, after J.
+
+Let k be the first ring the host has not yet served.
+
+1. **Spinners for served rings finish without this GPU.** Every flag of a ring before k has been raised by the
+   host, or will be raised without any work on this GPU's SMs: S4 needs only the copy engine, S5 only the tier
+   GPUs or the host, and S1 is raised before any ring. Such spinners can only delay other work.
+2. **The host never waits for anything but its rings.** Each ring word is written only by its own lane's routers,
+   and its value only grows. Ring k = (l,g) needs:
+   - lane g's work up to its router of layer l, which depends only on flags of rings before k
+   - ordinary kernels
+   - possibly a top-k of the other lane, through T1 or T2
+
+   That top-k sits in the other lane before any of its spinners for rings >= k: B's top-k of layer l-1 needs only
+   B's rings up to (l-2,B), and A's top-k of layer l needs only A's rings up to (l-1,A). Both are before k. The
+   dependency graph therefore has no cycle through the host. A spinning kernel never waits, through the host, on
+   work queued behind another spinning kernel whose ring is k or later.
+3. **A spinner waiting for a ring after k ("blocked") belongs only to the lane that is not k's group, and only to its
+   next ring.** A lane's spinners for ring r start only after its own router for r rang, and its next router waits
+   (through its post) for r's CPU rows. Blocked spinners are single-thread blocks, at most 2 + n_tiers of them: S2,
+   S3 or S4, and S5. Ordinary kernels still find room.
+4. **The top-k barrier (B1) is the one kernel whose thread blocks wait for one another.** Its grid is at most
+   `SMs x blocks per SM`, the residency of an otherwise empty GPU.
+   - T1 chains every top-k of both lanes, so two never overlap. Each lane also has its own barrier state:
+     `g_topk_sync` for A and `g_topk_sync_b` for B, through a second instantiation of the same kernel.
+   - While any top-k runs, no blocked spinner exists. Lane X has not rung layer l yet (its router comes after the
+     top-k), and its post(l-1) has consumed ring (l-1,X).
+   - If X = A, B's router of layer l waits for B's top-k of layer l, which waits for A's (T1).
+   - If X = B, A's whole layer l+1 waits for B's top-k of layer l (T2).
+
+   So every spinner live beside a top-k waits for a ring the host can serve without this GPU's progress (1). All of
+   the top-k's blocks become resident, the same condition as the single-lane split window. There, the other group's
+   S2 for a ring that already rang can be live beside a top-k.
+5. **Graph edges (F, R, P, T1, T2, J) are dependencies, not spin-waits.** Each points from earlier to later in the
+   order of 2., so they add no cycle.
+
+Nothing had to be serialised beyond the QSA top-k (T1, and T2 for the reason in 4).
+
+## Why every value stays bitwise unchanged
+
+- Lane B records exactly the launches the single-lane split window records for group B, with the same arguments.
+  Only the stream, the scratch pointers, the doorbell word and the top-k barrier bank differ.
+  - The scratch buffers are intermediates that each group writes before it reads them within its own launch
+    sequence. Their content depends only on the group's inputs.
+  - Every piece is 256-byte aligned, as in the arena.
+  - No kernel's arithmetic or launch shape depends on these addresses.
+- No kernel reads both groups' rows except those before F (inputs, embeddings) and after J (head, argmax, sampling),
+  which are unchanged.
+- The two slots share no mutable state: see "Why A and B can run side by side".
+- The host serves the rings in the same order with the same inputs, so the CPU pool computes the same rows.
+- The PCIe share, staging halves and GPU tiers are per group, as before.
+- The top-k selection does not depend on its barrier bank. Bank 1 is zero-initialised state used exactly like
+  bank 0, and each launch's last block clears it.
+- Without the PLE branch, each lane copies its own PLE rows from the same mapped rows.
+
+## Checks listed before the GPU runs
+
+- Capture and instantiation of the two-lane graph on a real device, including that CUDA accepts B's branches being
+  joined into the origin through B's main stream.
+- Bitwise parity of LAMINA_BATCH_CONCURRENT=1 against LAMINA_BATCH_SPLIT=1 alone and against the unsplit window,
+  greedy and sampled.
+- That `block_topk_multi_kernel<0>` compiles to the same instructions as the former non-template kernel. It is the
+  same source with `g_topk_sync` chosen at compile time.
+- The speed-up. The estimate was about 0.66 ms per layer instead of 0.78 ms, which is not measured.
+- Interaction with adaptive expert moves that are not `--deterministic-adapt`. Those are timing-dependent with or
+  without this switch.

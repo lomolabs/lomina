@@ -23,4 +23,17 @@ inline int batch_split_groups(const int* slots, int n, bool on, int* cut) {
     if (cut) *cut = groups == 2 ? at : n;
     return groups;
 }
+/// LAMINA_BATCH_CONCURRENT: whether a window's two token groups run concurrently on the GPU, each on streams and
+/// scratch of its own (docs/CONCURRENCY.md).  Only a batch window split at its slot boundary, with the switch on: the
+/// halves of one sequence (--spec-split, not a batch window) depend on each other and stay on one stream.
+inline bool batch_concurrent_groups(bool batch_mode, int groups, bool on) { return on && batch_mode && groups == 2; }
+/// The doorbell word that ring k of a window of `groups` token groups is rung on.  Ring k is layer k / groups, token
+/// group k % groups: that group's router writes k + 1 there, and the host, which serves the rings in order
+/// k = 0, 1, ..., waits until the word holds at least that.  One word, unless the two groups run concurrently
+/// (`concurrent`, batch_concurrent_groups): then each group's routers ring a word of their own (A 0, B 1).  B's router
+/// of a layer can ring before A's, and A's of the next layer before B's of this one, so on a shared word the host could
+/// take a group's ring from the other group's and serve rows that were never written.  Each word only grows.
+inline int batch_ring_word(int64_t k, int groups, bool concurrent) {
+    return concurrent && groups == 2 ? (int) (k % 2) : 0;
+}
 } // namespace lamina::core

@@ -97,6 +97,18 @@ Verifier::~Verifier() {
                           cpfork_, cpjoin_[0], cpjoin_[1], efork_, rdone_, kjoin_, iproj_,
                           sgjoin_})
         if (e) cudaEventDestroy(e);
+    {   // LAMINA_BATCH_CONCURRENT: group B's lane
+        const Lane& b = lane_b_;
+        for (cudaStream_t st : {b.cs, b.side, b.shs, b.kst, b.cps})
+            if (st) cudaStreamDestroy(st);
+        for (cudaStream_t st : b.g2s)
+            if (st) cudaStreamDestroy(st);
+        for (cudaEvent_t e : {b.bfork, b.bjoin, b.pfork, b.pjoin, b.iproj, b.kjoin, b.cpfork, b.g2fork, lane_fork_,
+                              lane_join_, topk_done_[0], topk_done_[1]})
+            if (e) cudaEventDestroy(e);
+        if (lane_b_arena_) cudaFree(lane_b_arena_);
+        if (h_seq2_) cudaFreeHost(h_seq2_);
+    }
     for (const auto& e : slot_exec_) if (e.second.exec) cudaGraphExecDestroy(e.second.exec);
     if (batch_tail_) cudaFree(batch_tail_);
     if (arena_) cudaFree(arena_);
@@ -400,6 +412,70 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     return true;
 }
 
+bool Verifier::batch_concurrent_switch() {
+    static const bool on = [] {
+        const char* v = std::getenv("LAMINA_BATCH_CONCURRENT");
+        return v != nullptr && v[0] == '1' && v[1] == '\0';
+    }();
+    return on;
+}
+
+// LAMINA_BATCH_CONCURRENT: group B's lane - streams, events, scratch and doorbell word of its own (docs/CONCURRENCY.md).
+// Its scratch is a separate allocation, so the window's arena (and every address in it) is the same with the switch
+// off; zeroed, because the hyper-connection reads' and the router's block counters must start at zero.
+bool Verifier::set_batch_concurrent(std::string& err) {
+    if (concurrent_) return true;
+    if (g_ == nullptr || slots_.empty() || cs_ == nullptr) {
+        err = "verify: concurrent split windows need init and init_slots first";
+        return false;
+    }
+    const ModelGeometry& g = *g_;
+    const uint64_t T = (uint64_t) max_t_, N = (uint64_t) g.n_embd, K = (uint64_t) ss_->k;
+    const int max_in = (int) std::max<uint64_t>(std::max<uint64_t>(N, (uint64_t) g.ssm_value_dim),
+                                                (uint64_t) g.n_head * (uint64_t) g.head_dim);
+    const bool rotated = lamina::kernels::cpu::hadamard_spec().any();
+    Lane& b = lane_b_;
+    auto carve = [&](Bump& m) {
+        b.xq = m.take<uint8_t>(lamina::kernels::native_q8_1_bytes(max_in, (int) T));
+        b.xil = m.take<uint8_t>(lamina::kernels::native_q8_1_il_bytes(max_in, (int) T));
+        b.grs = (float*) m.take<uint8_t>(lamina::kernels::fused_gr_scratch_bytes());
+        b.hit_scratch = m.take<uint8_t>(lamina::kernels::native_expert_scratch_bytes((int64_t) (T * K), g.n_ff, rotated));
+        b.ring_count = m.take<unsigned>(2);
+    };
+    Bump count;
+    carve(count);
+    if (cudaMalloc(&lane_b_arena_, count.used) != cudaSuccess || cudaMemset(lane_b_arena_, 0, count.used) != cudaSuccess) {
+        err = "verify: the second token group's scratch (" + std::to_string(count.used >> 10) + " KiB) does not fit";
+        return false;
+    }
+    Bump real;
+    real.base = (uint8_t*) lane_b_arena_;
+    carve(real);
+    void* m_seq2 = nullptr;
+    if (!mapped(64, (void**) &h_seq2_, &m_seq2)) {
+        err = "verify: the second token group's doorbell could not be mapped";
+        return false;
+    }
+    b.seq = (uint32_t*) m_seq2;
+    b.topk_bank = 1;
+    bool ok = true;
+    for (cudaStream_t* st : {&b.cs, &b.side, &b.shs, &b.kst, &b.cps})
+        ok = ok && cudaStreamCreateWithFlags(st, cudaStreamNonBlocking) == cudaSuccess;
+    for (int t = 0; t < kMaxGpuTiers; ++t)
+        ok = ok && cudaStreamCreateWithFlags(&b.g2s[t], cudaStreamNonBlocking) == cudaSuccess;
+    for (cudaEvent_t* e : {&b.bfork, &b.bjoin, &b.pfork, &b.pjoin, &b.iproj, &b.kjoin, &b.cpfork, &b.g2fork, &lane_fork_,
+                           &lane_join_, &topk_done_[0], &topk_done_[1]})
+        ok = ok && cudaEventCreateWithFlags(e, cudaEventDisableTiming) == cudaSuccess;
+    if (!ok) {
+        err = "verify: the second token group's streams could not be created";
+        return false;
+    }
+    concurrent_ = true;
+    std::fprintf(stderr, "lamina verify: concurrent split windows: the second token group's lane takes %.1f KiB\n",
+                 (double) count.used / 1024.0);
+    return true;
+}
+
 // ================================ THE WINDOW, AS CAPTURED ================================
 //
 // Plan v0.3 P6 (split window): with `groups_ == 2` the window's tokens are cut into two groups A = [0, T/2 up) and
@@ -410,7 +486,16 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
 // so the CPU computes A's experts of layer l while the GPU runs B's mixer and router of layer l, and B's experts
 // while the GPU combines A and runs A's layer l+1.  B's mixer only needs A's mixer of the same layer (K/V, GDN
 // state), never A's experts, so nothing waits that did not wait before.  Every token's arithmetic is unchanged.
-bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+//
+// LAMINA_BATCH_CONCURRENT (a batch window split at its slot boundary, set_batch_concurrent): A and B are two slots,
+// which share no state, so B is recorded on a lane of its own (`Lane`: its main stream and branches, events, scratch
+// and doorbell word), forked from `origin` after the embeddings and joined back before the head; each lane keeps the
+// order above for its own group (pre(0) post(0) pre(1) post(1) ...).  The edges between the lanes (docs/CONCURRENCY.md):
+// B's layer-0 router waits for the residency snapshot and its layer 1 for the PLE rows, as A's do; the QSA top-k
+// kernels (barriers across thread blocks) run in one order, A's of layer l before B's and B's before A's next layer;
+// the CPU's handshakes go through the host, which serves the rings in the order above.  Without the switch both
+// groups are recorded on one lane, A's, exactly as before.
+bool Verifier::record_window(int T, cudaStream_t origin, std::string& err) {
     using namespace lamina::kernels;
     const ModelGeometry& g = *g_;
     const WeightTable& wt = *wt_;
@@ -447,16 +532,30 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     const int cut = batch_mode_ && G == 2 ? batch_cut_ : (T + 1) / 2;
     const int tb_[2] = {0, cut}, te_[2] = {G == 2 ? cut : T, T};
     groups_[T] = G;
+    // LAMINA_BATCH_CONCURRENT: group B on a lane of its own; otherwise both groups on A's, the members, as before
+    const bool conc = batch_concurrent_groups(batch_mode_, G, concurrent_);
+    Lane lane_a;
+    lane_a.cs = origin; lane_a.side = side_; lane_a.shs = shs_; lane_a.kst = kst_; lane_a.cps = cps_;
+    for (int t = 0; t < kMaxGpuTiers; ++t) lane_a.g2s[t] = g2s_[t];
+    lane_a.bfork = bfork_; lane_a.bjoin = bjoin_; lane_a.pfork = pfork_; lane_a.pjoin = pjoin_; lane_a.iproj = iproj_;
+    lane_a.kjoin = kjoin_; lane_a.cpfork = cpfork_; lane_a.g2fork = g2fork_;
+    lane_a.xq = xq_; lane_a.xil = xil_; lane_a.grs = grs_; lane_a.hit_scratch = hit_scratch_;
+    lane_a.ring_count = ring_count_; lane_a.seq = m_seq_; lane_a.topk_bank = 0;
+    const Lane* const lanes[2] = {&lane_a, conc ? &lane_b_ : &lane_a};
+    // the doorbell words, by batch_ring_word (A's lane rings m_seq_, B's its own)
+    uint32_t* const ring_words[2] = {lane_a.seq, lanes[1]->seq};
+    // each group's last QSA top-k recorded in this capture (conc): the next group's waits for it
+    bool topk_rec[2] = {false, false};
     // --window-profile: row l < n_layers holds layer l's stages, row n_layers the window's own stamps
     auto stamp = [&](int64_t row, int i, cudaStream_t st) {
         if (stamps_ != nullptr && G == 1)
             gpu_stamp(stamps_ + ((size_t) T * (size_t) (g.n_layers + 1) + (size_t) row) * kStamps + i, st);
     };
-    stamp(g.n_layers, 0, cs);
-    // the layer's short branches: `fork` starts stream `to` from the main stream's work so far, `mark` records what
-    // `from` has queued, `wait` makes the main stream wait for a mark
-    auto fork = [&](cudaStream_t to, cudaEvent_t ev) {
-        if (cudaEventRecord(ev, cs) == cudaSuccess && cudaStreamWaitEvent(to, ev, 0) == cudaSuccess) return true;
+    stamp(g.n_layers, 0, origin);
+    // the layer's short branches: `fork` starts stream `to` from the work stream `from` (a lane's main stream) has
+    // queued so far, `mark` records what `from` has queued, `wait` makes stream `on` wait for a mark
+    auto fork = [&](cudaStream_t from, cudaStream_t to, cudaEvent_t ev) {
+        if (cudaEventRecord(ev, from) == cudaSuccess && cudaStreamWaitEvent(to, ev, 0) == cudaSuccess) return true;
         err = "verify: a branch could not fork";
         return false;
     };
@@ -465,18 +564,18 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         err = "verify: a branch could not join";
         return false;
     };
-    auto wait = [&](cudaEvent_t ev) {
-        if (cudaStreamWaitEvent(cs, ev, 0) == cudaSuccess) return true;
+    auto wait = [&](cudaStream_t on, cudaEvent_t ev) {
+        if (cudaStreamWaitEvent(on, ev, 0) == cudaSuccess) return true;
         err = "verify: a branch could not join";
         return false;
     };
 
     // ---- the window's inputs, from mapped staging; the residency snapshot on the shared expert's branch (the first
     // hit plan waits for it)
-    copy_i32_from_mapped(tok_, m_tok_, T, cs);
-    copy_i32_from_mapped(step_, m_step_, (int64_t) T * kStepCount, cs);
-    copy_i32_from_mapped(pos_, m_pos_, (int64_t) T * NH, cs);
-    if (cudaEventRecord(shfork_, cs) != cudaSuccess || cudaStreamWaitEvent(shs_, shfork_, 0) != cudaSuccess) {
+    copy_i32_from_mapped(tok_, m_tok_, T, origin);
+    copy_i32_from_mapped(step_, m_step_, (int64_t) T * kStepCount, origin);
+    copy_i32_from_mapped(pos_, m_pos_, (int64_t) T * NH, origin);
+    if (cudaEventRecord(shfork_, origin) != cudaSuccess || cudaStreamWaitEvent(shs_, shfork_, 0) != cudaSuccess) {
         err = "verify: the residency copy could not fork";
         return false;
     }
@@ -490,7 +589,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     // layer 1 joins it
     const bool ple_beside = ple_on && ss.ple.w.key_bf16 != nullptr;
     if (ple_beside) {
-        if (!fork(ples_, plefork_)) return false;
+        if (!fork(origin, ples_, plefork_)) return false;
         wait_flag_ge(m_pleflag_, 1, ples_);   // the host reads the rows while layer 0 runs
         copy_from_mapped(ple_, m_ple_, (int64_t) T * N, ples_);
         try {
@@ -505,8 +604,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 
     // ---- the embeddings, broadcast to the hc streams
     if (const NativeEmbed* ne = native_embed()) {       // plan v0.3 P6: the GGUF-form table
-        ne->gather_dev(tok_, T, emb_, cs);
-        broadcast_streams(emb_, R_, N, (int) HC, T, cs);
+        ne->gather_dev(tok_, T, emb_, origin);
+        broadcast_streams(emb_, R_, N, (int) HC, T, origin);
     } else {
         const WeightRef* w = wt.find("token_embd.weight");
         if (w == nullptr || w->codebook_iq4nl || (w->code_bits != 2 && w->code_bits != 4 && w->code_bits != 8)) {
@@ -519,9 +618,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         const uint64_t row_codes = (uint64_t) (w->ne0 / (8 / w->code_bits));
         const uint64_t row_groups = (uint64_t) (w->ne0 / w->group_elems);
         embedding_gather_dev(codes, scales, offsets, tok_, T, w->ne0, w->code_bits, w->code_bias, w->group_elems,
-                             row_codes, row_groups, emb_, cs);
-        broadcast_streams(emb_, R_, N, (int) HC, T, cs);
+                             row_codes, row_groups, emb_, origin);
+        broadcast_streams(emb_, R_, N, (int) HC, T, origin);
     }
+    // LAMINA_BATCH_CONCURRENT: B's lane starts from the window's inputs and embeddings (edge F)
+    if (conc && !fork(origin, lane_b_.cs, lane_fork_)) return false;
 
     // set_predict: this layer's FFN read also estimates the next layer's FFN input (that layer's read of this state,
     // its gates their running average over the windows), and on a side branch forked after the read the next layer's
@@ -549,6 +650,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     const bool beside = G == 1;
     auto shared = [&](int64_t l, int grp) -> bool {
         const int tb = tb_[grp], te = te_[grp], n = te - tb;
+        const Lane& ln = *lanes[grp];
+        const cudaStream_t cs = ln.cs;   // the group's main stream
         const LayerView v(wt, l);
         const WeightRef *wgi = need(v, "ffn_gate_inp_shexp.weight", err), *wsg = need(v, "ffn_gate_shexp.weight", err),
                         *wsu = need(v, "ffn_up_shexp.weight", err), *wsd = need(v, "ffn_down_shexp.weight", err);
@@ -560,8 +663,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         nsw.gate_type = wsg->native_type; nsw.gate_data = wsg->native_data;
         nsw.up_type = wsu->native_type; nsw.up_data = wsu->native_data;
         nsw.down_type = wsd->native_type; nsw.down_data = wsd->native_data;
-        nsw.q8_1 = xq_;                                   // the main stream's next use is the next layer's mixer
-        nsw.q8_1_il = xil_;
+        nsw.q8_1 = ln.xq;                                 // the main stream's next use is the next layer's mixer
+        nsw.q8_1_il = ln.xil;
         cudaStream_t ws = cs, gs = cs;
         if (beside) {
             if (cudaStreamWaitEvent(shs_, efork_, 0) != cudaSuccess ||
@@ -592,6 +695,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     // ---------------------------------------------------------------- pre(l, group): up to the ring
     auto pre = [&](int64_t l, int grp) -> bool {
         const int tb = tb_[grp], te = te_[grp], n = te - tb;
+        const Lane& ln = *lanes[grp];
+        const cudaStream_t cs = ln.cs;   // the group's main stream
+        // LAMINA_BATCH_CONCURRENT: A's layer l starts after B's last QSA top-k (edge T2): no spin-wait of A's for a
+        // later ring is ever live beside a top-k of B's, which needs its thread blocks resident together
+        if (conc && grp == 0 && topk_rec[1] && !wait(cs, topk_done_[1])) return false;
         stamp(l, 0, cs);
         const LayerView v(wt, l);
         const char* pfx[2] = {"hc_attn_", "hc_ffn_"};
@@ -608,21 +716,24 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         // the projections of the group's tokens: 2+ tokens are quantized with the interleaved copy the multi-token
         // kernels read
         auto quant = [&](const float* x, int64_t n_in) {
-            if (n >= 2) native_quantize_q8_1_il(x, xq_, xil_, (int) n_in, n, cs);
-            else native_quantize_q8_1(x, xq_, (int) n_in, n, cs);
+            if (n >= 2) native_quantize_q8_1_il(x, ln.xq, ln.xil, (int) n_in, n, cs);
+            else native_quantize_q8_1(x, ln.xq, (int) n_in, n, cs);
         };
         auto mm = [&](int type, const void* w, float* y, int64_t n_in, int64_t n_out, cudaStream_t ps) {
-            native_mmvq_il(type, w, xq_, xil_, y, (int) n_in, (int) n_out, n, ps);
+            native_mmvq_il(type, w, ln.xq, ln.xil, y, (int) n_in, (int) n_out, n, ps);
         };
         auto proj = [&](const WeightRef* w, float* y, int64_t n_in, int64_t n_out, cudaStream_t ps) {   // after quant
             mm(w->native_type, w->native_data, y, n_in, n_out, ps);
         };
         if (l == 1 && ple_on) {
-            if (grp == 0 && ple_beside) {
-                if (!wait(plejoin_)) return false;
-            } else if (grp == 0) {                         // the host reads the rows while layer 0 runs
+            // LAMINA_BATCH_CONCURRENT: B's lane waits for the PLE rows itself (edge P), as A's does; without the
+            // branch each group copies its own rows
+            if ((grp == 0 || conc) && ple_beside) {
+                if (!wait(cs, plejoin_)) return false;
+            } else if (grp == 0 || conc) {                 // the host reads the rows while layer 0 runs
                 wait_flag_ge(m_pleflag_, 1, cs);
-                copy_from_mapped(ple_, m_ple_, (int64_t) T * N, cs);
+                if (conc) copy_from_mapped(ple_ + tb * N, m_ple_ + tb * N, (int64_t) n * N, cs);
+                else copy_from_mapped(ple_, m_ple_, (int64_t) T * N, cs);
             }
             if (pending)
                 for (int t = tb; t < te; ++t) gr_write(Rt(t), bo_ + t * N, inj2_ + t * HC, gs, Rt(t), cs);
@@ -671,7 +782,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 a.inject_out = inj_out + t * HC; a.mixed = mixed_ + t * N; a.gate_ema = gate_ema;
                 a.est_norm = est_norm; a.est_gates = est_gates; a.est = pmixed_ + t * N;
             }
-            fused_gr_read_multi(fa, n, grs_, cs);
+            fused_gr_read_multi(fa, n, ln.grs, cs);
         };
         gr_read_group(0, pending, inj2_, inj_, nullptr, nullptr, nullptr);
         stamp(l, 1, cs);
@@ -698,16 +809,16 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 // beside qkv and the conv: alpha/beta (a few blocks, latency-bound) and the gate projection, joined
                 // before the recurrence.  qkv's grid is recorded first, so it is dispatched first and the conv runs
                 // beside the gate projection's last blocks.
-                if (!fork(side_, bfork_)) return false;
+                if (!fork(cs, ln.side, ln.bfork)) return false;
                 gdn_ab_multi(xm, (const uint16_t*) wa->data, (const uint16_t*) wb->data, (const float*) wdt->data,
                              (const float*) wsa->data, gate + (size_t) tb * HV, beta + (size_t) tb * HV, (int) N, (int) HV,
-                             n, side_);
-                if (!mark(side_, bjoin_)) return false;
+                             n, ln.side);
+                if (!mark(ln.side, ln.bjoin)) return false;
                 quant(xm, N);
-                if (!fork(shs_, pfork_)) return false;
+                if (!fork(cs, ln.shs, ln.pfork)) return false;
                 proj(wqkv, qkv + (size_t) tb * C, N, C, cs);
-                proj(wg, z_ + (size_t) tb * ZV, N, ZV, shs_);
-                if (!mark(shs_, pjoin_)) return false;
+                proj(wg, z_ + (size_t) tb * ZV, N, ZV, ln.shs);
+                if (!mark(ln.shs, ln.pjoin)) return false;
                 // a one-token window keeps its token: it advances the conv history and the state itself (commit)
                 if (!batch_mode_) gdn_conv_l2_multi(conv, qkv, (const float*) wc->data, hb, (int) C,
                     (int) (2 * HK), EPS, n, cs, tb, T == 1);
@@ -717,7 +828,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     gdn_conv_l2_multi(cx, qkv + (size_t) a * C, (const float*) wc->data,
                         hb + (size_t) a * C, (int) C, (int) (2 * HK), EPS, b - a, cs, 0, false);
                 });
-                if (!wait(bjoin_) || !wait(pjoin_)) return false;
+                if (!wait(cs, ln.bjoin) || !wait(cs, ln.pjoin)) return false;
                 // the recurrence from the untouched state over tokens [0, te); outputs only for this group's
                 if (!batch_mode_) gdn_step_norm_multi(state, hb, (int) C, gate, beta, z_, (const float*) wnm->data,
                     EPS, y_, (int) HK, (int) HV, te, T == 1 ? one_ : nullptr, cs, tb);
@@ -761,11 +872,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 // queries.  A grid is dispatched whole before a later kernel's blocks, so the keys' and values'
                 // projections go ahead of the queries' grid, and that grid waits for the indexer's projections: the
                 // append is dispatched ahead of it, and the indexer's last kernels end about when the queries' do.
-                if (!fork(side_, bfork_)) return false;
+                if (!fork(cs, ln.side, ln.bfork)) return false;
                 float* idx_raw = idx_raw_L_ + (size_t) qi * MT * ID;
-                bf16_gemv_fp32_mmvf_multi(xm, (const uint16_t*) wik->data, idx_raw + tb * ID, N, ID, n, side_,
+                bf16_gemv_fp32_mmvf_multi(xm, (const uint16_t*) wik->data, idx_raw + tb * ID, N, ID, n, ln.side,
                                           (const uint16_t*) wiq->data, qidx_ + tb * IQ * ID, IQ * ID);
-                if (!mark(side_, iproj_)) return false;
+                if (!mark(ln.side, ln.iproj)) return false;
                 const int32_t* saved_mrope = mrope_table();
                 groups(tb, te, [&](int a, int b, SessionState& sx) {
                 const QsaState& qst = batch_mode_ ? sx.qsa_states[qi] : st;
@@ -773,43 +884,54 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 const QsaIndexerBuffers ib{qst.idx_tail, qst.idx_dead, qst.idx_pooled, qst.idx_block_pos};
                 native_qsa_indexer_append_multi(idx_raw + a * ID, step_ + a * kStepCount + kStepPos,
                     (int) kStepCount, b - a, 0, (const float*) wikn->data, EPS, ib, s, qst.max_cells,
-                    rope_scaling(), side_, batch_mode_ ? batch_tail_ +
+                    rope_scaling(), ln.side, batch_mode_ ? batch_tail_ +
                     ((size_t) batch_rows_[a] * g.n_qsa_layers() + qi) * TS :
                     grp == 0 ? tail_snap_ + (size_t) qi * TS : nullptr);
                 });
                 mrope_table_set(saved_mrope);
-                norm_rope(qidx_ + tb * IQ * ID, (int) ID, qidx_ + tb * IQ * ID, wiqn, (int) IQ, (int) ID, side_);
+                norm_rope(qidx_ + tb * IQ * ID, (int) ID, qidx_ + tb * IQ * ID, wiqn, (int) IQ, (int) ID, ln.side);
+                bool topk_ok = true;
                 groups(tb, te, [&](int a, int b, SessionState& sx) {
                     const QsaState& qst = batch_mode_ ? sx.qsa_states[qi] : st;
                     qsa_block_scores(qst.idx_pooled, qst.idx_dead, qidx_ + a * IQ * ID,
                         step_ + a * kStepCount, b - a, max_blocks_, s, scores_ + (size_t) a * max_blocks_,
-                        side_, qsa_score_grid_blocks);
+                        ln.side, qsa_score_grid_blocks);
+                    // LAMINA_BATCH_CONCURRENT: the top-k kernels in one order, A's of a layer, B's of it, A's of the
+                    // next (edge T1): their thread blocks wait for one another at barriers, each grid sized to what
+                    // the GPU holds alone
+                    if (conc && topk_rec[1 - grp]) topk_ok = topk_ok && wait(ln.side, topk_done_[1 - grp]);
                     qsa_block_topk(scores_ + (size_t) a * max_blocks_, step_ + a * kStepCount,
-                        b - a, max_blocks_, cap_, s, sel_ + (size_t) a * cap_, side_);
+                        b - a, max_blocks_, cap_, s, sel_ + (size_t) a * cap_, ln.side, ln.topk_bank);
                 });
-                if (!mark(side_, bjoin_)) return false;
+                if (!topk_ok) return false;
+                if (conc) {
+                    if (!mark(ln.side, topk_done_[grp])) return false;
+                    topk_rec[grp] = true;
+                }
+                if (!mark(ln.side, ln.bjoin)) return false;
                 quant(xm, N);
-                if (cudaEventRecord(pfork_, cs) != cudaSuccess || cudaStreamWaitEvent(kst_, pfork_, 0) != cudaSuccess ||
-                    cudaStreamWaitEvent(shs_, pfork_, 0) != cudaSuccess ||
-                    cudaStreamWaitEvent(shs_, iproj_, 0) != cudaSuccess) {
+                if (cudaEventRecord(ln.pfork, cs) != cudaSuccess ||
+                    cudaStreamWaitEvent(ln.kst, ln.pfork, 0) != cudaSuccess ||
+                    cudaStreamWaitEvent(ln.shs, ln.pfork, 0) != cudaSuccess ||
+                    cudaStreamWaitEvent(ln.shs, ln.iproj, 0) != cudaSuccess) {
                     err = "verify: a branch could not fork";
                     return false;
                 }
-                proj(wk, kcur_ + tb * NKV * HD, N, NKV * HD, kst_);
-                norm_rope(kcur_ + tb * NKV * HD, (int) HD, kcur_ + tb * NKV * HD, wkn, (int) NKV, (int) HD, kst_);
-                if (!mark(kst_, kjoin_)) return false;
+                proj(wk, kcur_ + tb * NKV * HD, N, NKV * HD, ln.kst);
+                norm_rope(kcur_ + tb * NKV * HD, (int) HD, kcur_ + tb * NKV * HD, wkn, (int) NKV, (int) HD, ln.kst);
+                if (!mark(ln.kst, ln.kjoin)) return false;
                 proj(wv, vcur_ + tb * NKV * HD, N, NKV * HD, cs);
-                proj(wq, qfull_ + tb * NH * 2 * HD, N, NH * 2 * HD, shs_);
+                proj(wq, qfull_ + tb * NH * 2 * HD, N, NH * 2 * HD, ln.shs);
                 // the query halves of every token's heads (rows of 2 * HD: query, then gate)
                 norm_rope(qfull_ + tb * NH * 2 * HD, (int) (2 * HD), qcur_ + tb * NH * HD, wqn, (int) NH, (int) HD,
-                          shs_);
-                if (!mark(shs_, pjoin_) || !wait(kjoin_)) return false;
+                          ln.shs);
+                if (!mark(ln.shs, ln.pjoin) || !wait(cs, ln.kjoin)) return false;
                 groups(tb, te, [&](int a, int b, SessionState& sx) {
                     const QsaState& qst = batch_mode_ ? sx.qsa_states[qi] : st;
                     qsa_kv_append_steps(qst, g, step_ + a * kStepCount, (int) kStepCount,
                         kcur_ + a * NKV * HD, vcur_ + a * NKV * HD, b - a, cs);
                 });
-                if (!wait(bjoin_) || !wait(pjoin_)) return false;
+                if (!wait(cs, ln.bjoin) || !wait(cs, ln.pjoin)) return false;
                 groups(tb, te, [&](int a, int b, SessionState& sx) {
                     const QsaState& qst = batch_mode_ ? sx.qsa_states[qi] : st;
                     qsa_decode_attn_batch(qcur_ + a * NH * HD, qsa_attn_pools(qst),
@@ -840,7 +962,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         }
         // the router, the doorbell and the main GPU's routed experts - the ones its VRAM tier holds, decided here from
         // the residency snapshot the pool reads too (it leaves their rows to the GPU)
-        if (l == 0 && grp == 0 && cudaStreamWaitEvent(cs, res_ready_, 0) != cudaSuccess) {
+        // (LAMINA_BATCH_CONCURRENT: B's lane waits for it too, edge R; one lane has it by stream order)
+        if (l == 0 && (grp == 0 || conc) && cudaStreamWaitEvent(cs, res_ready_, 0) != cudaSuccess) {
             err = "verify: the residency copy could not join";
             return false;
         }
@@ -856,7 +979,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             hadamard_rows(xm, xr_ + tb * N, n, N, had_sx_, cs);
             ra.x_rows = xr_ + tb * N;
         }
-        ra.ids_out = m_ids_ + tb * K; ra.w_out = m_w_ + tb * K; ra.seq = m_seq_;
+        ra.ids_out = m_ids_ + tb * K; ra.w_out = m_w_ + tb * K;
+        ra.seq = ring_words[batch_ring_word(l * G + grp, G, conc)];   // m_seq_, or B's own word (conc)
         // the q8_1 rows for both GPUs' experts, the Q8_K rows for the CPU's
         ra.xq1 = nat_xq_ + (size_t) tb * (N / 32) * 36;
         ra.xq1_out = n_tiers_ > 0 || x1_layer_[(size_t) l] ? m_xq1_ + (size_t) tb * (N / 32) * 36 : nullptr;
@@ -865,7 +989,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         ra.ring = (uint32_t) (l * G + grp + 1);   // the rings so far (the host waits for this one)
         ra.res = res_ + (size_t) l * NE; ra.slot_ptr = slot_ptr_; ra.plan = hit_plan;
         ra.cap = (int) (MT * K); ra.ptr_off = (int) plan_ptr_off_;
-        ra.counter = ring_count_; ra.n_tok = n; ra.n_embd = (int) N; ra.n_expert = (int) NE;
+        ra.counter = ln.ring_count; ra.n_tok = n; ra.n_embd = (int) N; ra.n_expert = (int) NE;
         try {
             verify_router(ra, cs);
         } catch (const std::exception& e) {
@@ -876,25 +1000,25 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         // after the doorbell: each GPU tier's rows of this token group, taken into VRAM once its flag rises, and the
         // wait for the CPU's rows, each on a branch beside the routed experts; then the branches forked after the FFN
         // read: the shared expert, and the next layer's prediction
-        if (n_tiers_ > 0 && cudaEventRecord(g2fork_, cs) != cudaSuccess) {
+        if (n_tiers_ > 0 && cudaEventRecord(ln.g2fork, cs) != cudaSuccess) {
             err = "verify: a branch could not fork";
             return false;
         }
         for (int t = 0; t < n_tiers_; ++t) {
-            if (cudaStreamWaitEvent(g2s_[t], g2fork_, 0) != cudaSuccess) {
+            if (cudaStreamWaitEvent(ln.g2s[t], ln.g2fork, 0) != cudaSuccess) {
                 err = "verify: a branch could not fork";
                 return false;
             }
-            wait_flag_ge(m_flag2_ + (size_t) (grp * kMaxGpuTiers + t) * 16, (uint32_t) (l * G + grp + 1), g2s_[t]);
+            wait_flag_ge(m_flag2_ + (size_t) (grp * kMaxGpuTiers + t) * 16, (uint32_t) (l * G + grp + 1), ln.g2s[t]);
             fetch_listed_rows(m_list2_ + grp * list2_stride_, m_ymiss_ + (size_t) tb * K * N,
-                              hit_out_ + (size_t) tb * K * N, list2_ + grp * list2_stride_, (int) (n * K), N, g2s_[t],
+                              hit_out_ + (size_t) tb * K * N, list2_ + grp * list2_stride_, (int) (n * K), N, ln.g2s[t],
                               t);
-            stamp(l, kLayerStamps + 1 + t, g2s_[t]);
-            if (!mark(g2s_[t], g2join_[grp][t])) return false;
+            stamp(l, kLayerStamps + 1 + t, ln.g2s[t]);
+            if (!mark(ln.g2s[t], g2join_[grp][t])) return false;
         }
-        if (!fork(cps_, cpfork_)) return false;
-        wait_flag_ge(m_flag_, (uint32_t) (l * G + grp + 1), cps_);   // the CPU's share is in the mapped rows
-        if (!mark(cps_, cpjoin_[grp])) return false;
+        if (!fork(cs, ln.cps, ln.cpfork)) return false;
+        wait_flag_ge(m_flag_, (uint32_t) (l * G + grp + 1), ln.cps);   // the CPU's share is in the mapped rows
+        if (!mark(ln.cps, cpjoin_[grp])) return false;
         if (beside && cudaEventRecord(rdone_, cs) != cudaSuccess) {
             err = "verify: the router's end could not be marked";
             return false;
@@ -946,6 +1070,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     // ---------------------------------------------------------------- post(l, group): experts, combine
     auto post = [&](int64_t l, int grp) -> bool {
         const int tb = tb_[grp], te = te_[grp], n = te - tb;
+        const Lane& ln = *lanes[grp];
+        const cudaStream_t cs = ln.cs;   // the group's main stream
         const uint32_t ring = (uint32_t) (l * G + grp + 1);
         const int64_t cap = (int64_t) n * K, capx = (int64_t) max_t_ * K;
         struct Plan {   // a plan block's fields (`init`)
@@ -992,7 +1118,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     xk_dev_ + (size_t) tb * (size_t) xs, cs);
                 xk_ready = true;
             }
-            native_expert_grouped(L, gp, gs, gn, p.dst, p.tok, cap, cap, xa, xs, hit_scratch_, hit_out, cs);
+            native_expert_grouped(L, gp, gs, gn, p.dst, p.tok, cap, cap, xa, xs, ln.hit_scratch, hit_out, cs);
         };
         // plan v0.3 P6: the VRAM groups at once; the PCIe groups once the pool has published them and the copy engine
         // has landed them in staging
@@ -1018,10 +1144,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             stamp(l, 7, cs);
         }
         stamp(l, 8, cs);
-        if (!wait(cpjoin_[grp])) return false;                 // the CPU's share is in the mapped rows
+        if (!wait(cs, cpjoin_[grp])) return false;             // the CPU's share is in the mapped rows
         stamp(l, 9, cs);
         for (int t = 0; t < n_tiers_; ++t)                     // the GPU tiers', in `hit_out`
-            if (!wait(g2join_[grp][t])) return false;
+            if (!wait(cs, g2join_[grp][t])) return false;
         stamp(l, 10, cs);
         if (beside && (cudaStreamWaitEvent(cs, shjoin_, 0) != cudaSuccess ||
                        cudaStreamWaitEvent(cs, sgjoin_, 0) != cudaSuccess)) {
@@ -1061,7 +1187,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         return true;
     };
 
-    stamp(g.n_layers, 1, cs);
+    // the groups' work in the order the note above this function shows; with LAMINA_BATCH_CONCURRENT each group's on its
+    // own lane, and the order of this recording only decides which top-k each top-k and layer waits for (T1, T2)
+    stamp(g.n_layers, 1, origin);
     for (int grp = 0; grp < G; ++grp)
         if (!pre(0, grp)) return false;
     for (int64_t l = 0; l < g.n_layers; ++l)
@@ -1069,7 +1197,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             if (!post(l, grp)) return false;
             if (l + 1 < g.n_layers && !pre(l + 1, grp)) return false;
         }
-    stamp(g.n_layers, 2, cs);
+    // LAMINA_BATCH_CONCURRENT: B's lane back into the origin stream before the head (edge J); every branch of B's lane
+    // was joined into B's main stream within its layer
+    if (conc && (!mark(lane_b_.cs, lane_join_) || !wait(origin, lane_join_))) return false;
+    stamp(g.n_layers, 2, origin);
+    const cudaStream_t cs = origin;   // the head and the rows, on the origin stream
 
     // ---- the head, T columns, and the argmax of each
     {
@@ -1257,6 +1389,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     // the residency this window decides the main GPU's hits by, and the pool reads (`residency`)
     std::memcpy(h_res_, hits_.res, (size_t) (g.n_layers * g.n_expert) * sizeof(int32_t));
     *(volatile uint32_t*) h_seq_ = 0;
+    if (h_seq2_ != nullptr) *(volatile uint32_t*) h_seq2_ = 0;   // LAMINA_BATCH_CONCURRENT: B's doorbell word
     *(volatile uint32_t*) h_flag_ = 0;
     *(volatile uint32_t*) h_flagA_ = 0;
     for (int grp = 0; grp < 2; ++grp) *(volatile uint32_t*) (h_flagB_ + grp) = 0;
@@ -1299,11 +1432,16 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         ms_host += ms_since(tp);
         if (!ok) return release();
     }
-    volatile uint32_t* const seq = h_seq_;
     volatile uint32_t* const flag = h_flag_;
     const int G = groups_[T] > 0 ? groups_[T] : 1;
     const int cut = batch_mode_ && G == 2 ? batch_cut_ : (T + 1) / 2;
     const int gtb[2] = {0, cut}, gte[2] = {G == 2 ? cut : T, T};
+    // the doorbell words (batch_ring_word): one, or with LAMINA_BATCH_CONCURRENT one per token group, since the two
+    // groups' routers then ring in either order.  The rings are still served in the recorded order, k = 0, 1, ...: so
+    // the flags the host raises (the CPU's rows, the PCIe share's plan) still only grow, and a group's mapped rows and
+    // plan block are written only after its own router rang (docs/CONCURRENCY.md)
+    const bool conc = batch_concurrent_groups(batch_mode_, G, concurrent_);
+    volatile uint32_t* const seq_words[2] = {h_seq_, conc ? h_seq2_ : h_seq_};
     // per GPU tier, a pool whose tier rows came after the CPU's: the host time until they were in
     const volatile uint32_t* late_flag[kMaxGpuTiers] = {};
     uint32_t late_want[kMaxGpuTiers] = {};
@@ -1332,6 +1470,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         const int64_t l = k / G;
         const int grp = (int) (k % G);
         const uint32_t want = (uint32_t) (k + 1);
+        volatile uint32_t* const seq = seq_words[batch_ring_word(k, G, conc)];   // this group's word
         const Clock::time_point a = Clock::now();
         auto last_flush = a;
         uint32_t spins = 0;

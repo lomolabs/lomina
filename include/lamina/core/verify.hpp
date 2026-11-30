@@ -155,6 +155,15 @@ public:
     /// LAMINA_BATCH_SPLIT (opt-in): a batch window of exactly two slots runs as the two token groups above, cut at
     /// the slot boundary (`batch_split_groups`).  Every token's arithmetic is unchanged.  Set before the first run.
     void set_batch_split(bool on) { batch_split_ = on; }
+    /// LAMINA_BATCH_CONCURRENT=1, read once.
+    static bool batch_concurrent_switch();
+    /// LAMINA_BATCH_CONCURRENT (opt-in, with set_batch_split): a two-slot split window records its second token group
+    /// on a lane of its own - its own streams, events, scratch and doorbell word - so the GPU runs the two slots' work
+    /// side by side; the only edges between them are the ones docs/CONCURRENCY.md lists.  Every token's arithmetic is
+    /// unchanged.  Takes the second lane's buffers; call after init_slots, before the first run.  Windows that are not
+    /// batch windows split in two (--spec-split's halves of one sequence) ignore it.
+    bool set_batch_concurrent(std::string& err);
+    bool batch_concurrent() const { return concurrent_; }
     /// Plan v0.3 P6: how the PCIe share of the misses reaches the GPU: 0 = DMA into staging (the copy engine works
     /// beside the CPU; best when the CPU is compute-bound, the i-quants), 1 = the grouped kernel reads the mapped
     /// arena directly, 2 = a copy kernel stages it inside the graph (no API calls on the pool's thread; best when
@@ -292,6 +301,27 @@ private:
     bool split_ = false;   // opt-in (--spec-split): exact but slower, see the overlap study
     bool batch_split_ = false;   // opt-in (LAMINA_BATCH_SPLIT): a two-slot batch window split at the slot boundary
     int batch_cut_ = 0;          // that window's cut (the second slot's first row), set by run_slot_rows
+    // LAMINA_BATCH_CONCURRENT (set_batch_concurrent): what a token group's work is recorded on.  Group A's lane is the
+    // members (cs_, side_, ... xq_, ...); group B's of a concurrent window is `lane_b_`, the same members of its own.
+    struct Lane {
+        cudaStream_t cs = nullptr;                    // the group's main stream
+        cudaStream_t side = nullptr, shs = nullptr, kst = nullptr, cps = nullptr, g2s[kMaxGpuTiers] = {};
+        cudaEvent_t bfork = nullptr, bjoin = nullptr, pfork = nullptr, pjoin = nullptr, iproj = nullptr,
+                    kjoin = nullptr, cpfork = nullptr, g2fork = nullptr;
+        uint8_t* xq = nullptr;                        // q8_1 columns of the group's tokens
+        uint8_t* xil = nullptr;                       // their interleaved copy
+        float* grs = nullptr;                         // the hyper-connection reads' scratch (zeroed: block counters)
+        void* hit_scratch = nullptr;                  // the grouped experts' activations
+        unsigned* ring_count = nullptr;               // the router's block counter (zeroed)
+        uint32_t* seq = nullptr;                      // the doorbell word its routers ring (device alias)
+        int topk_bank = 0;                            // the QSA top-k's barrier state (qsa_block_topk)
+    };
+    bool concurrent_ = false;
+    Lane lane_b_;
+    void* lane_b_arena_ = nullptr;
+    uint32_t* h_seq2_ = nullptr;                      // group B's doorbell word (host; lane_b_.seq its device alias)
+    cudaEvent_t lane_fork_ = nullptr, lane_join_ = nullptr;   // B's lane from the window's inputs, and back
+    cudaEvent_t topk_done_[2] = {};                   // each group's last QSA top-k (the top-k's total order)
     bool pcie_share_ = true;
     int groups_[9] = {};
     float* h_ymiss_ = nullptr;   float* m_ymiss_ = nullptr;     // T * k * n_embd

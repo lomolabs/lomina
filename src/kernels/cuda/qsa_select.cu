@@ -622,8 +622,9 @@ __global__ void __launch_bounds__(TOPK_T) block_topk_kernel(const float* __restr
 // chunk's cells above / at the threshold, one more barrier, and a chunk emits its cells at the counts of the chunks
 // before it.  The grid covers the capacity (a captured graph's), its blocks past a query's A return at once; at most
 // as many as can be resident at once take part (the barriers wait for all of a query's).  The window graphs run one
-// selection at a time on a GPU: a query's barrier state lives in device memory, which its last thread block out
-// clears.  (Upstream's #2072 split top-k took six launches.)
+// selection at a time on a GPU (a LAMINA_BATCH_CONCURRENT window orders its two lanes' selections by events): a
+// query's barrier state lives in device memory, which its last thread block out clears.  (Upstream's #2072 split
+// top-k took six launches.)
 constexpr int MT_T = 256, MT_W = MT_T / 32;
 constexpr int MT_ROWS = 8;                         // rows of MT_T blocks a thread holds in registers
 constexpr int MT_CHUNK = MT_ROWS * MT_T;           // blocks a thread block takes at least
@@ -635,6 +636,10 @@ struct TopkSync {
     unsigned arrived, left;
 };
 __device__ TopkSync g_topk_sync[MT_MAXQ];
+// LAMINA_BATCH_CONCURRENT: the barrier state of a second caller (a concurrent window's second token group), so two
+// callers never share one.  The window still orders their launches (verify.cpp, docs/CONCURRENCY.md): each grid is
+// sized to what the GPU holds alone, so two overlapping ones could wait at their barriers for blocks never resident.
+__device__ TopkSync g_topk_sync_b[MT_MAXQ];
 
 __device__ __forceinline__ unsigned ld_acquire(const unsigned* p) {
     unsigned v;
@@ -652,6 +657,8 @@ __device__ __forceinline__ void query_barrier(unsigned* arrived, unsigned target
     __syncthreads();
 }
 
+// Bank: the barrier state, g_topk_sync (0) or g_topk_sync_b (1); otherwise the same kernel
+template <int Bank>
 __global__ void __launch_bounds__(MT_T) block_topk_multi_kernel(const float* __restrict__ scores,
                                                                 const int32_t* __restrict__ steps, int64_t max_blocks,
                                                                 int64_t cap, int32_t* __restrict__ ids) {
@@ -670,7 +677,7 @@ __global__ void __launch_bounds__(MT_T) block_topk_multi_kernel(const float* __r
     const int64_t nb = n_bid + 1;                      // with the tail block
     const int A = (int) min((int64_t) gridDim.x, (nb + MT_CHUNK - 1) / MT_CHUNK);
     if (c >= A) return;
-    TopkSync& sy = g_topk_sync[q];
+    TopkSync& sy = (Bank == 0 ? g_topk_sync : g_topk_sync_b)[q];
     const int64_t b0 = nb * c / A, b1 = nb * (c + 1) / A, e1 = b1 < n_bid ? b1 : n_bid;   // complete blocks [b0, e1)
     const int tail_w = c == A - 1 ? (int) (n_kv - n_bid * R) : 0;                         // block n_bid's cells
     const int nrows = (int) ((e1 - b0 + MT_T - 1) / MT_T);
@@ -917,8 +924,12 @@ int64_t qsa_select_max_cells(const QsaShapes& s) {
 }
 
 void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
-                    const QsaShapes& s, int32_t* ids, void* stream) {
+                    const QsaShapes& s, int32_t* ids, void* stream, int sync_bank) {
     if (nq <= 0) return;
+    if (sync_bank != 0 && sync_bank != 1) {
+        std::fprintf(stderr, "qsa_block_topk: barrier state %d (0 or 1)\n", sync_bank);
+        std::exit(1);
+    }
     const int64_t tab_rows = topk_tab_rows(max_blocks);
     const size_t smem = topk_smem_bytes(tab_rows, cap);
     if (s.idx_block != R || cap < qsa_selection_width(kTopkMaxCells, s) || max_blocks < 2) {
@@ -937,15 +948,19 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
             if (r == 0) {
                 int sms = 0, per_sm = 0;
                 cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
-                cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, block_topk_multi_kernel, MT_T, 0);
+                cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, block_topk_multi_kernel<0>, MT_T, 0);
                 r = sms * per_sm;
             }
             resident = r;
         }
         const int64_t want = (max_blocks - 1 + MT_CHUNK - 1) / MT_CHUNK;
         const int64_t nch = std::max<int64_t>(1, std::min<int64_t>({want, (int64_t) MT_MAXCH, resident / nq}));
-        block_topk_multi_kernel<<<dim3((unsigned) nch, (unsigned) nq), MT_T, 0, (cudaStream_t) stream>>>(
-            scores, steps, max_blocks, cap, ids);
+        if (sync_bank == 1)
+            block_topk_multi_kernel<1><<<dim3((unsigned) nch, (unsigned) nq), MT_T, 0, (cudaStream_t) stream>>>(
+                scores, steps, max_blocks, cap, ids);
+        else
+            block_topk_multi_kernel<0><<<dim3((unsigned) nch, (unsigned) nq), MT_T, 0, (cudaStream_t) stream>>>(
+                scores, steps, max_blocks, cap, ids);
         const cudaError_t e = cudaGetLastError();
         if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_topk: %s\n", cudaGetErrorString(e)); std::exit(1); }
         return;
