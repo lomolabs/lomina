@@ -162,6 +162,8 @@ json openai_collect(const std::vector<json>& chunks) {
                    {"choices", json::array({{{"index", 0}, {"message", msg}, {"finish_reason", (*last)["choices"][0]["finish_reason"]}}})},
                    {"usage", jget(*last, "usage")}};
     if (truthy(jget(*last, "timings"))) result["timings"] = (*last)["timings"];
+    if (jget(*last, "lamina_correlation_id").is_string())
+        result["lamina_correlation_id"] = (*last)["lamina_correlation_id"];
     return result;
 }
 
