@@ -524,6 +524,10 @@ if(LAMINA_NATIVE_EXPERTS)
     add_executable(q8k_quant_parity src/kernels/cpu/q8k_quant_parity.cpp)
     target_link_libraries(q8k_quant_parity PRIVATE lamina_kernels_cpu)
     add_test(NAME q8k_quant_parity COMMAND q8k_quant_parity)
+    # kq_avx2.cpp's rows (Q6_K/Q4_K/Q8_0/Q5_1, 1-8 tokens, prefetch off and on) against ggml-cpu's vec_dot, bit for bit
+    add_executable(kq_parity src/kernels/cpu/kq_parity.cpp)
+    target_link_libraries(kq_parity PRIVATE lamina_kernels_cpu)
+    add_test(NAME kq_parity COMMAND kq_parity)
   endif()
   if(LAMINA_ENABLE_CUDA)
     # llama.cpp's MMQ kernels (ggml-cuda, MIT) for the prompt path's experts, from the same checkout as ggml: mmq.cuh's
@@ -794,7 +798,7 @@ endif()
 # The tests that need no GPU (nor a CUDA driver): `ctest -L cpu`, what CI runs (.github/workflows/build.yml)
 if(LAMINA_BUILD_TESTS)
   foreach(_t suffix_drafter_test bf16_bits_test tool_args_test pool_stress expert_multi_test iq_avx2_parity exact_q6_test rope_table_test
-             q8k_quant_parity draft_pass_test adaptive_policy_test expert_profile_save_test prompt_cache_spread_test
+             q8k_quant_parity kq_parity draft_pass_test adaptive_policy_test expert_profile_save_test prompt_cache_spread_test
              conversation_cache_test control_vector_test deterministic_adapt_help platform_memory_test
              ple_reader_selftest)
     if(TEST ${_t})

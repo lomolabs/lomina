@@ -1,9 +1,10 @@
-// src/kernels/cpu/kq_avx2.cpp - Unsloth UD-Q4_K_XL's expert rows (Q4_K gate/up, Q5_1 and Q8_0 down) for several
-// tokens at once, BIT-EXACT against ggml-cpu's own dot products.
+// src/kernels/cpu/kq_avx2.cpp - Unsloth UD-Q4_K_XL's and UD-Q6_K_XL's expert rows (Q4_K / Q6_K / Q8_0 gate/up, Q5_1 and
+// Q8_0 down) for several tokens at once, BIT-EXACT against ggml-cpu's own dot products.
 //
 // ggml-cpu is built for AVX2 here (LAMINA_PORTABLE: GGML_AVX2=ON, GGML_AVX512=OFF), so its vec_dot for these formats
-// is the __AVX2__ branch of ggml-cpu/arch/x86/quants.c: ggml_vec_dot_q4_K_q8_K, ggml_vec_dot_q5_1_q8_1,
-// ggml_vec_dot_q8_0_q8_0.  The functions below are those branches with the loop over tokens moved inside the loop
+// is the __AVX2__ branch of ggml-cpu/arch/x86/quants.c: ggml_vec_dot_q4_K_q8_K, ggml_vec_dot_q6_K_q8_K,
+// ggml_vec_dot_q5_1_q8_1, ggml_vec_dot_q8_0_q8_0.  A native build (GGML_NATIVE on an AVX-512 CPU) runs the same
+// branches: none of these four has an AVX-512 one at the pinned commit.  The functions below are those branches with the loop over tokens moved inside the loop
 // over blocks: everything that depends only on the weights (the 4-bit unpacking, the 6-bit scales and mins, the
 // fifth bits, the absolute values of the Q8_0 weights, the fp16 scales) is done once per block, and every token then
 // runs exactly ggml's integer chain and ggml's float operations in ggml's order - so each token's result is ggml's
@@ -21,12 +22,31 @@
 #include <immintrin.h>
 
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 
 namespace lamina::kernels::cpu {
 namespace {
 
 constexpr int MAXT = 8;   // the verify window's tokens per group (kVerifyMaxT)
+
+// ---- LAMINA_KQ_PREFETCH=1: the weight rows prefetched this many bytes ahead of the block being read.
+//
+// The CPU pool streams each expert's rows once per window, and one core reading them through ggml's dot gets what the
+// hardware prefetchers fetch on their own: on a P920 (Xeon Gold 6138, DDR4-2400) 7.0 GB/s from local memory and 5.6
+// interleaved over both sockets, against 19-21 GB/s for the same dot on rows already in L2.  Asking for each block
+// 4 KiB ahead keeps more lines in flight: 11.9 and 9.2 GB/s on one core, and 65 -> 107 GB/s for 14 cores (7 per
+// socket, interleaved) - the pool's own placement; those are sums of per-process best runs, and a synchronized
+// 15-thread measurement gives about 82 GB/s.  A prefetch is a hint: the arithmetic below is unchanged.
+size_t g_prefetch = [] {
+    const char* v = std::getenv("LAMINA_KQ_PREFETCH");
+    return v != nullptr && std::strcmp(v, "1") == 0 ? (size_t) 4096 : (size_t) 0;
+}();
+inline void prefetch_ahead(const void* block, size_t bytes) {
+    if (g_prefetch == 0) return;
+    const char* a = (const char*) block + g_prefetch;
+    for (size_t o = 0; o < bytes; o += 64) _mm_prefetch(a + o, _MM_HINT_T0);
+}
 
 inline float h2f(ggml_half h) {
     uint16_t u;
@@ -90,6 +110,7 @@ void q4k_dot(const block_q4_K* x, int nb, const void* const* act, int nt, float*
     __m128 acc_m[MAXT];
     for (int t = 0; t < nt; ++t) { acc[t] = _mm256_setzero_ps(); acc_m[t] = _mm_setzero_ps(); }
     for (int i = 0; i < nb; ++i) {
+        prefetch_ahead(&x[i], sizeof(block_q4_K));
         const float xd = half_at(&x[i], 0), xdmin = half_at(&x[i], 1);
         uint32_t utmp[4];
         std::memcpy(utmp, x[i].scales, 12);
@@ -151,6 +172,7 @@ void q5_1_dot(const block_q5_1* x, int nb, const void* const* act, int nt, float
     float summs[MAXT];
     for (int t = 0; t < nt; ++t) { acc[t] = _mm256_setzero_ps(); summs[t] = 0.0f; }
     for (int ib = 0; ib < nb; ++ib) {
+        prefetch_ahead(&x[ib], sizeof(block_q5_1));
         const __m256 dx = _mm256_set1_ps(half_at(&x[ib], 0));
         const float xm = half_at(&x[ib], 1);
         __m256i qx = bytes_from_nibbles_32(x[ib].qs);
@@ -174,6 +196,7 @@ void q8_0_dot(const block_q8_0* x, int nb, const void* const* act, int nt, float
     __m256 acc[MAXT];
     for (int t = 0; t < nt; ++t) acc[t] = _mm256_setzero_ps();
     for (int ib = 0; ib < nb; ++ib) {
+        prefetch_ahead(&x[ib], sizeof(block_q8_0));
         const float xd = h2f(x[ib].d);
         const __m256i qx = _mm256_loadu_si256((const __m256i*) x[ib].qs);
         const __m256i ax = _mm256_sign_epi8(qx, qx);
@@ -189,8 +212,73 @@ void q8_0_dot(const block_q8_0* x, int nb, const void* const* act, int nt, float
     for (int t = 0; t < nt; ++t) res[t] = hsum_float_8(acc[t]);
 }
 
+// ---- Q6_K x Q8_K (ggml_vec_dot_q6_K_q8_K, __AVX2__): the 6-bit unpacking and the scale shuffles once per block, then
+// for every token ggml's integer chain (maddubs, madd by the scales, the bsums correction) and its float steps
+// (d = y.d * x.d, one FMA into eight lanes per block, hsum_float_8) in ggml's order.
+alignas(16) const uint8_t k_shuffle6[128] = {
+     0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1,  2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3,
+     4, 4, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5, 5, 5, 5, 5,  6, 6, 6, 6, 6, 6, 6, 6, 7, 7, 7, 7, 7, 7, 7, 7,
+     8, 8, 8, 8, 8, 8, 8, 8, 9, 9, 9, 9, 9, 9, 9, 9, 10,10,10,10,10,10,10,10, 11,11,11,11,11,11,11,11,
+    12,12,12,12,12,12,12,12, 13,13,13,13,13,13,13,13, 14,14,14,14,14,14,14,14, 15,15,15,15,15,15,15,15};
+inline __m128i get_scale_shuffle(int i) { return _mm_loadu_si128((const __m128i*) k_shuffle6 + i); }
+
+void q6k_dot(const block_q6_K* x, int nb, const void* const* act, int nt, float* res) {
+    const __m256i m3 = _mm256_set1_epi8(3);
+    const __m256i m15 = _mm256_set1_epi8(15);
+    __m256 acc[MAXT];
+    for (int t = 0; t < nt; ++t) acc[t] = _mm256_setzero_ps();
+    for (int i = 0; i < nb; ++i) {
+        prefetch_ahead(&x[i], sizeof(block_q6_K));
+        const float xd = h2f(x[i].d);
+        const uint8_t* q4 = x[i].ql;
+        const uint8_t* qh = x[i].qh;
+        const __m128i scales = _mm_loadu_si128((const __m128i*) x[i].scales);
+        const __m256i scales_16 = _mm256_cvtepi8_epi16(scales);
+        __m256i w[QK_K / 128][4], sc[QK_K / 128][4];
+        for (int j = 0; j < QK_K / 128; ++j) {
+            const __m256i q4bits1 = _mm256_loadu_si256((const __m256i*) q4); q4 += 32;
+            const __m256i q4bits2 = _mm256_loadu_si256((const __m256i*) q4); q4 += 32;
+            const __m256i q4bitsH = _mm256_loadu_si256((const __m256i*) qh); qh += 32;
+            const __m256i q4h_0 = _mm256_slli_epi16(_mm256_and_si256(q4bitsH, m3), 4);
+            const __m256i q4h_1 = _mm256_slli_epi16(_mm256_and_si256(q4bitsH, _mm256_set1_epi8(12)), 2);
+            const __m256i q4h_2 = _mm256_and_si256(q4bitsH, _mm256_set1_epi8(48));
+            const __m256i q4h_3 = _mm256_srli_epi16(_mm256_and_si256(q4bitsH, _mm256_set1_epi8(-64)), 2);
+            w[j][0] = _mm256_or_si256(_mm256_and_si256(q4bits1, m15), q4h_0);
+            w[j][1] = _mm256_or_si256(_mm256_and_si256(q4bits2, m15), q4h_1);
+            w[j][2] = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(q4bits1, 4), m15), q4h_2);
+            w[j][3] = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(q4bits2, 4), m15), q4h_3);
+            for (int k = 0; k < 4; ++k)
+                sc[j][k] = _mm256_cvtepi8_epi16(_mm_shuffle_epi8(scales, get_scale_shuffle(4 * j + k)));
+        }
+        for (int t = 0; t < nt; ++t) {
+            const block_q8_K* y = (const block_q8_K*) act[t] + i;
+            const float d = y->d * xd;
+            const int8_t* q8 = y->qs;
+            const __m256i q8sums = _mm256_loadu_si256((const __m256i*) y->bsums);
+            const __m256i q8sclsub = _mm256_slli_epi32(_mm256_madd_epi16(q8sums, scales_16), 5);
+            __m256i sumi = _mm256_setzero_si256();
+            for (int j = 0; j < QK_K / 128; ++j) {
+                const __m256i q8_0 = _mm256_loadu_si256((const __m256i*) q8); q8 += 32;
+                const __m256i q8_1 = _mm256_loadu_si256((const __m256i*) q8); q8 += 32;
+                const __m256i q8_2 = _mm256_loadu_si256((const __m256i*) q8); q8 += 32;
+                const __m256i q8_3 = _mm256_loadu_si256((const __m256i*) q8); q8 += 32;
+                const __m256i p16_0 = _mm256_madd_epi16(sc[j][0], _mm256_maddubs_epi16(w[j][0], q8_0));
+                const __m256i p16_1 = _mm256_madd_epi16(sc[j][1], _mm256_maddubs_epi16(w[j][1], q8_1));
+                const __m256i p16_2 = _mm256_madd_epi16(sc[j][2], _mm256_maddubs_epi16(w[j][2], q8_2));
+                const __m256i p16_3 = _mm256_madd_epi16(sc[j][3], _mm256_maddubs_epi16(w[j][3], q8_3));
+                sumi = _mm256_add_epi32(sumi, _mm256_add_epi32(p16_0, p16_1));
+                sumi = _mm256_add_epi32(sumi, _mm256_add_epi32(p16_2, p16_3));
+            }
+            sumi = _mm256_sub_epi32(sumi, q8sclsub);
+            acc[t] = _mm256_fmadd_ps(_mm256_broadcast_ss(&d), _mm256_cvtepi32_ps(sumi), acc[t]);
+        }
+    }
+    for (int t = 0; t < nt; ++t) res[t] = hsum_float_8(acc[t]);
+}
+
 void dot_rows(int type, const uint8_t* row, int n, const void* const* act, int nt, float* res) {
     switch (type) {
+        case 14: q6k_dot((const block_q6_K*) row, n / QK_K, act, nt, res); break;
         case 12: q4k_dot((const block_q4_K*) row, n / QK_K, act, nt, res); break;
         case 7: q5_1_dot((const block_q5_1*) row, n / QK5_1, act, nt, res); break;
         case 8: q8_0_dot((const block_q8_0*) row, n / QK8_0, act, nt, res); break;
@@ -199,6 +287,10 @@ void dot_rows(int type, const uint8_t* row, int n, const void* const* act, int n
 }
 
 }  // namespace
+
+bool kq256_supported(int type) { return type == 14 || type == 12 || type == 7 || type == 8; }
+size_t kq256_prefetch() { return g_prefetch; }
+void kq256_set_prefetch(size_t bytes) { g_prefetch = bytes; }
 
 void kq256_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt,
                    float* const* ff, int r0, int r1) {
