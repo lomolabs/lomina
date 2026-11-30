@@ -2375,8 +2375,13 @@ int lamina::program::run(int argc, char** argv) {
     };
     if (!pinning) start_ple_ram();
     // where the host loop and the pool's workers run, moved off the processors that take interrupts as generation
-    // goes (drive_window); with a second GPU, whose work raises most of them, the first core starts free
-    lamina::kernels::cpu::CorePlacement placement(/*spare_first=*/o.second_gpu >= 0);
+    // goes (drive_window); with a second GPU, whose work raises most of them, the first core starts free.
+    // LAMINA_POOL_NO_SPARE=1 gives that core to a worker: the moves (CorePlacement::tick) exist on Windows only, so
+    // elsewhere the spare core never takes a thread, and where the GPUs' interrupts are steered off the process's
+    // processors it idles through every layer.  The pool's outputs are the same bytes on any number of workers.
+    const char* no_spare_env = std::getenv("LAMINA_POOL_NO_SPARE");
+    const bool no_spare = no_spare_env != nullptr && std::strcmp(no_spare_env, "1") == 0;
+    lamina::kernels::cpu::CorePlacement placement(/*spare_first=*/o.second_gpu >= 0 && !no_spare);
     lamina::kernels::cpu::ExpertPool pool(o.pool_workers, /*pin=*/true, /*host_works=*/true,
                                           placement.workers());
     const lamina::kernels::cpu::HostPin host_pin(placement.host());   // the core the workers leave it

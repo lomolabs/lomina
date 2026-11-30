@@ -272,6 +272,23 @@ int stress(int iters) {
 
 }  // namespace
 
+// The placement's spare core (LAMINA_POOL_NO_SPARE=1 passes spare_first=false): left out only when asked and there
+// are more than four cores; the host keeps the last core either way, and no worker shares it.  Platform-neutral, so it
+// runs in every mode, before the x86-only kernel checks.
+static int check_placement() {
+    const std::vector<std::vector<int>> all = cpu::physical_cores();
+    const cpu::CorePlacement spare(true), none(false);
+    const size_t n = all.size();
+    bool bad = none.workers().size() != (n > 1 ? n - 1 : 0) ||
+               spare.workers().size() != (n > 4 ? n - 2 : (n > 1 ? n - 1 : 0)) ||
+               none.host() != all.back().front() || spare.host() != all.back().front();
+    for (int p : none.workers()) bad = bad || p == none.host();
+    if (n > 4) bad = bad || spare.workers().front() != all[1].front() || none.workers().front() != all[0].front();
+    std::printf("  %-44s %s (%zu cores: %zu workers with the spare, %zu without)\n", "spare core only when asked",
+                bad ? "*** NO ***" : "yes", n, spare.workers().size(), none.workers().size());
+    return bad ? 1 : 0;
+}
+
 int main(int argc, char** argv) {
     bool selftest = false;
     int stress_iters = 0;
@@ -289,6 +306,10 @@ int main(int argc, char** argv) {
                                  "       pool_test --stress [--iters N]   (synthetic experts, no file)\n");
             return 2;
         }
+    }
+    if (check_placement() != 0) {
+        std::printf("\npool: 1 failures\n");
+        return 1;
     }
     if (stress_iters > 0) return stress(stress_iters);
 #if !LAMINA_X86
