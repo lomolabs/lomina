@@ -17,6 +17,7 @@
 #include "tq_states8.cuh"
 #include "lamina/kernels/dp4a.hpp"
 #include "lamina/kernels/warp.cuh"
+#include "lamina/kernels/exact_q6.hpp"
 #include <type_traits>
 
 namespace lamina::kernels {
@@ -1157,6 +1158,32 @@ template<bool Q5>
 __device__ __forceinline__ float row_dot_k_q8_k_stride(const uint8_t* row, size_t block_stride,
                                                        const block_q8_K* x, int nb, int lane, bool fma_mins) {
     return row_dot_k_q8_k_cpu_avx2<Q5>(row, block_stride, x, nb, lane, fma_mins);
+}
+
+// Eight persistent FP32 accumulators, one per AVX2 lane, and ggml's hsum_float_8.
+// Q6_K uses signed 16-value scales and a separate -32 * bsums correction.
+__device__ __forceinline__ float row_dot_q6_k_q8_k_cpu_avx2(const uint8_t* row, size_t block_stride,
+                                                          const block_q8_K* x, int nb, int lane) {
+    const int l = lane & 7;
+    float acc = 0.0f;
+    for (int b = 0; b < nb; ++b) {
+        const auto* w = (const block_q6_K*) (row + (size_t) b * block_stride);
+        const int32_t si = q6_k_q8_k_lane_sum(w->ql, w->qh, w->scales, x[b].qs, x[b].bsums, l);
+        const float d = __fmul_rn(x[b].d, __half2float(w->d));
+        acc = __fmaf_rn(d, (float) si, acc);
+    }
+    const unsigned mask = 0xffffffffu;
+    const float a0 = __shfl_sync(mask, acc, 0, 8), a1 = __shfl_sync(mask, acc, 1, 8);
+    const float a2 = __shfl_sync(mask, acc, 2, 8), a3 = __shfl_sync(mask, acc, 3, 8);
+    const float a4 = __shfl_sync(mask, acc, 4, 8), a5 = __shfl_sync(mask, acc, 5, 8);
+    const float a6 = __shfl_sync(mask, acc, 6, 8), a7 = __shfl_sync(mask, acc, 7, 8);
+    float result = 0.0f;
+    if (l == 0) {
+        const float r0 = __fadd_rn(a0, a4), r1 = __fadd_rn(a1, a5);
+        const float r2 = __fadd_rn(a2, a6), r3 = __fadd_rn(a3, a7);
+        result = __fadd_rn(__fadd_rn(r0, r2), __fadd_rn(r1, r3));
+    }
+    return __shfl_sync(mask, result, 0, 8);
 }
 
 __device__ __forceinline__ float row_dot_q8_0_q8_0(const uint8_t* row, size_t row_stride,

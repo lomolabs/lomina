@@ -76,18 +76,21 @@ ExpertMath expert_math() noexcept;
 /// The activation type the GPU's kernels take for a layer whose CPU vec_dot type is `cpu_act`: `cpu_act` under Exact,
 /// q8_1 (9) under Fast.
 int gpu_expert_act(int cpu_act) noexcept;
-/// Whether Exact has bit-exact GPU kernels for these weight and CPU activation types (Q4_K/Q5_K gate/up with Q8_K, and
-/// Q5_1 + Q8_1, Q8_0 + Q8_0 or Q4_K/Q5_K + Q8_K down).  Other formats only have the Fast kernels.
+/// Whether Exact has CPU-order GPU kernels for these weight and activation types: Q4_K/Q5_K/Q6_K + Q8_K or
+/// Q8_0 + Q8_0 gate/up, with Q5_1 + Q8_1 or Q8_0 + Q8_0 down.  Other pairs only have the Fast kernels.
 bool native_expert_exact_supported(int gu_type, int d_type, int gu_act, int d_act) noexcept;
 /// Whether the GPU has the dot products (native_expert_grouped) and the dequantizers (the prompt path) for a layer's
 /// gate/up and down formats at this geometry.
 bool native_expert_supported(int gu_type, int d_type, int64_t n_embd, int64_t n_ff) noexcept;
-/// Exact's dot products alone, for their test: `n_rows` rows of `type` (Q4_K, Q5_K, Q5_1, Q8_0; `row_bytes` apart,
+/// Exact's dot products alone, for their test: `n_rows` rows of `type` (Q4_K, Q5_K, Q6_K, Q5_1, Q8_0; `row_bytes` apart,
 /// device) against one activation row in the CPU's vec_dot type (`n` values, device) -> out[r] (device).
 void native_exact_dot_rows(int type, const void* rows, size_t row_bytes, int n_rows, const void* x, int64_t n,
                            float* out, void* stream);
 /// Exact's Q8_0 quantizer of the hidden rows, for its test: n floats (device) -> n / 32 blocks of Q8_0 (device).
 void native_q8_0_contract_probe(const float* x, int64_t n, void* y, void* stream);
+/// The same CPU x86 Q8_0 contract for production gate/up input rows: n floats -> n/32 unpadded 34-byte blocks.
+/// Every block rounds half to even after multiplying by 127/max, including threshold ties.
+void native_quantize_q8_0(const float* x, int64_t n, void* y, void* stream);
 
 /// Bytes of scratch `native_expert_grouped` needs for `cap_entries` entries.  The largest supported hidden
 /// activation format is selected automatically (Q8_K, Q8_0 or Q8_1).

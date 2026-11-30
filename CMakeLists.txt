@@ -491,6 +491,12 @@ if(LAMINA_NATIVE_EXPERTS)
   endif()
   target_link_libraries(lamina_kernels_cpu PUBLIC ggml-cpu ggml-base)
   target_compile_definitions(lamina_kernels_cpu PUBLIC LAMINA_NATIVE_EXPERTS=1)
+  if(LAMINA_BUILD_TESTS)
+    add_executable(exact_q6_test tests/core/exact_q6_test.cpp)
+    target_include_directories(exact_q6_test PRIVATE include third_party/ggml)
+    target_link_libraries(exact_q6_test PRIVATE ggml-cpu ggml-base lamina_warnings)
+    add_test(NAME exact_q6_test COMMAND exact_q6_test)
+  endif()
   if(TARGET ple_reader_test)   # the PLE table's rows against ggml's to_float
     target_link_libraries(ple_reader_test PRIVATE ggml-base)
     target_compile_definitions(ple_reader_test PRIVATE LAMINA_NATIVE_EXPERTS=1)
@@ -603,7 +609,7 @@ if(LAMINA_NATIVE_EXPERTS)
     add_executable(native_expert_parity src/kernels/native_expert_parity.cpp)
     target_include_directories(native_expert_parity PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
     target_link_libraries(native_expert_parity PRIVATE lamina_engine lamina_kernels lamina_kernels_cpu lamina_artifact CUDA::cudart)
-    add_test(NAME native_expert_parity_k_quants COMMAND native_expert_parity --synthetic q4_K/q5_1 q5_K/q8_0)
+    add_test(NAME native_expert_parity_k_quants COMMAND native_expert_parity --synthetic-exact q4_K/q5_1 q5_K/q8_0 q6_K/q8_0 q8_0/q8_0)
     add_test(NAME native_expert_parity_q5_0 COMMAND native_expert_parity --synthetic iq4_xs/q5_0 iq3_xxs/q5_0 iq2_s/q5_0)
     add_test(NAME native_expert_parity_trellis COMMAND native_expert_parity --synthetic tqp5/tqp5 tqp6/tqp6 tqp7/tqp7)
     # --expert-math exact's expf: the CPU pool's (lamina_kernels_cpu) against the GPU's, over every float
@@ -746,7 +752,7 @@ endif()
 
 # The tests that need no GPU (nor a CUDA driver): `ctest -L cpu`, what CI runs (.github/workflows/build.yml)
 if(LAMINA_BUILD_TESTS)
-  foreach(_t suffix_drafter_test bf16_bits_test tool_args_test pool_stress expert_multi_test iq_avx2_parity
+  foreach(_t suffix_drafter_test bf16_bits_test tool_args_test pool_stress expert_multi_test iq_avx2_parity exact_q6_test
              q8k_quant_parity draft_pass_test adaptive_policy_test expert_profile_save_test prompt_cache_spread_test
              conversation_cache_test control_vector_test deterministic_adapt_help platform_memory_test
              ple_reader_selftest)

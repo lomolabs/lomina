@@ -288,9 +288,11 @@ int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int se
                                                lamina::kernels::hadamard_device_signs(f.gu_signs, (int) H), s);
             if (L.gu_act == 15)
                 lamina::kernels::quantize_q8_K((const float*) dx, (uint8_t*) dxq, (int64_t) NT * H, s);
+            else if (L.gu_act == 8)
+                lamina::kernels::native_quantize_q8_0((const float*) dx, (int64_t) NT * H, dxq, s);
             else
                 lamina::kernels::quantize_q8_1_rows((const float*) dx, NT, H, dxq, s);
-            const int64_t xstride = L.gu_act == 15 ? (H / 256) * 292 : (H / 32) * 36;
+            const int64_t xstride = L.gu_act == 15 ? (H / 256) * 292 : (H / 32) * (L.gu_act == 8 ? 34 : 36);
             lamina::kernels::native_expert_grouped(L, dptr, dstart, dn, ddst, dtok, 1, NT, dxq, xstride, dscr, dout, s);
             cudaStreamSynchronize(s);
             cudaMemcpy(out.data(), dout, out.size() * 4, cudaMemcpyDeviceToHost);
@@ -306,6 +308,16 @@ int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int se
         }
         if (exact) {
             run(true, got_gx);
+            size_t adiff = 0;
+            for (int k = 0; k < NT; ++k) {
+                std::vector<uint8_t> ca(f.act_bytes), ga(f.act_bytes);
+                cpu::native_quant_act(f, x.data() + k * H, ca.data());
+                cudaMemcpy(ga.data(), (const uint8_t*) dxq + (size_t) k * f.act_bytes, f.act_bytes, cudaMemcpyDeviceToHost);
+                for (size_t j = 0; j < ca.size(); ++j) adiff += ca[j] != ga[j];
+            }
+            std::printf("          exact: input activation bytes differing %zu/%zu %s\n", adiff,
+                        (size_t) NT * f.act_bytes, adiff == 0 ? "ok" : "FAIL");
+            failures += adiff != 0;
             // the hidden rows (the down projection's input, in the CPU's d_act format) and the outputs, bit for bit
             size_t hdiff = 0, odiff = 0;
             for (int k = 0; k < NT; ++k) {
@@ -428,7 +440,8 @@ std::vector<uint8_t> synthetic_blob(const cpu::NativeFmt& f, int seed) {
 int main(int argc, char** argv) {
     if (argc < 2) {
         std::fprintf(stderr, "usage: native_expert_parity <shard1.gguf> [layer ...]\n"
-                             "       native_expert_parity --synthetic GU/DOWN ...   (ggml type names, e.g. q6_K/q8_0)\n");
+                             "       native_expert_parity --synthetic GU/DOWN ...   (ggml type names, e.g. q6_K/q8_0)\n"
+                             "       native_expert_parity --synthetic-exact GU/DOWN ... (fail if Exact is unsupported)\n");
         return 2;
     }
     int failures = 0;
@@ -439,7 +452,9 @@ int main(int argc, char** argv) {
     std::printf("ggml's Q5_K mins: %s\n", q5k == 1 ? "one FMA" : q5k == 0 ? "a product, then a sum" : "UNKNOWN");
     if (q5k < 0) ++failures;
     failures += q8_0_tie_fixture(s);
-    if (std::string(argv[1]) == "--synthetic") {
+    const bool require_exact = std::string(argv[1]) == "--synthetic-exact";
+    if (std::string(argv[1]) == "--synthetic" || require_exact) {
+        if (argc < 3) { std::fprintf(stderr, "native_expert_parity: supply at least one GU/DOWN pair\n"); return 2; }
         for (int i = 2; i < argc; ++i) {
             const std::string arg = argv[i];
             const size_t slash = arg.find('/');
@@ -456,6 +471,11 @@ int main(int argc, char** argv) {
             if (cpu::tq_supported(gu)) {   // folded with identity signs
                 f.had_block = 128;
                 f.had_gu = f.had_d = true;
+            }
+            if (require_exact && !lamina::kernels::native_expert_exact_supported(f.gu_type, f.d_type, f.gu_act, f.d_act)) {
+                std::fprintf(stderr, "%s: Exact arithmetic is unsupported\n", arg.c_str());
+                ++failures;
+                continue;
             }
             failures += check_blob(f, synthetic_blob(f, i), i, "synthetic", s);
         }

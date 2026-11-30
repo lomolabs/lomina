@@ -522,8 +522,8 @@ __global__ void rows_out_kernel(const float4* __restrict__ src, const int32_t* _
 }
 
 // Activation-contract-aware native expert kernels: --expert-math exact.  The kernels above are --expert-math fast
-// (llama.cpp's q8_1 contract, every format).  NativeFmt's Q4_K/Q5_K gate/up layers use Q8_K rows, while Q8_0 down
-// layers use Q8_0 hidden rows; these kernels keep those formats all the way through the grouped hit path.
+// (llama.cpp's q8_1 contract, every format).  Q4_K/Q5_K/Q6_K gate/up uses Q8_K rows; Q8_0 gate/up uses Q8_0.
+// These kernels keep the CPU activation formats all the way through the grouped hit path.
 __device__ __forceinline__ int native_q8_0_contract_code(float xi, float amax) {
     const float inv = amax == 0.0f ? 0.0f : __fdiv_rn(127.0f, amax);
     const float z = amax == 0.0f ? 0.0f : __fmul_rn(xi, inv);
@@ -537,7 +537,7 @@ __global__ void __launch_bounds__(GUS_WARPS * 32) native_gus_contract_kernel(
     const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_tok, const void* __restrict__ xq,
     int64_t x_stride, NativeExpertLayout L, void* __restrict__ hq) {
     using F = Fmt<TG>;
-    static_assert(TG == 12 || TG == 13, "native Q8_K GU is only defined for K-quants");
+    static_assert(TG == 8 || TG == 12 || TG == 13 || TG == 14, "the implemented CPU-order gate/up dots");
     const int g = blockIdx.y;
     if (g >= *n_groups) return;
     __shared__ float sh[GUS_BATCH][32];
@@ -551,14 +551,20 @@ __global__ void __launch_bounds__(GUS_WARPS * 32) native_gus_contract_kernel(
     for (int b0 = e0; b0 < e1; b0 += GUS_BATCH) {
         const int b1 = min(e1, b0 + GUS_BATCH);
         for (int e = b0; e < b1; ++e) {
-            const block_q8_K* x = (const block_q8_K*) ((const uint8_t*) xq + (size_t) ent_tok[e] * (size_t) x_stride);
+            const uint8_t* x = (const uint8_t*) xq + (size_t) ent_tok[e] * (size_t) x_stride;
             // The warp's four dots at once, one per eight-lane group: group q takes row q >> 1 of the gate (q even)
             // or the up (q odd) matrix, each in the CPU's own order (row_dot_k_q8_k_cpu_avx2), so the values are
             // bitwise those of the four dots in turn.
             static_assert(GUS_ROWS == 2, "four eight-lane groups: the gate and up dots of two rows");
             const int q = lane >> 3;
-            const float dv = row_dot_k_q8_k_stride<TG == 13>((q & 1 ? wu : wg) + (size_t) (q >> 1) * L.gu_row,
-                                                             block_stride, x, nb, lane, L.q5k_fma);
+            const uint8_t* wrow = (q & 1 ? wu : wg) + (size_t) (q >> 1) * L.gu_row;
+            float dv;
+            if constexpr (TG == 8)
+                dv = row_dot_q8_0_q8_0(wrow, block_stride, (const block_q8_0*) x, nb, lane);
+            else if constexpr (TG == 14)
+                dv = row_dot_q6_k_q8_k_cpu_avx2(wrow, block_stride, (const block_q8_K*) x, nb, lane);
+            else
+                dv = row_dot_k_q8_k_stride<TG == 13>(wrow, block_stride, (const block_q8_K*) x, nb, lane, L.q5k_fma);
             float sg[GUS_ROWS], su[GUS_ROWS];
             sg[0] = __shfl_sync(0xffffffffu, dv, 0);
             su[0] = __shfl_sync(0xffffffffu, dv, 8);
@@ -622,23 +628,28 @@ __global__ void exact_dot_rows_kernel(int type, const uint8_t* __restrict__ rows
     float v = 0.0f;
     if (type == 12) v = row_dot_k_q8_k_stride<false>(row, bs, (const block_q8_K*) x, nb, lane, fma_mins);
     else if (type == 13) v = row_dot_k_q8_k_stride<true>(row, bs, (const block_q8_K*) x, nb, lane, fma_mins);
+    else if (type == 14) v = row_dot_q6_k_q8_k_cpu_avx2(row, bs, (const block_q8_K*) x, nb, lane);
     else if (type == 8) v = row_dot_q8_0_q8_0(row, bs, (const block_q8_0*) x, nb, lane);
     else if (type == 7) v = row_dot_q5_1_q8_1_cpu_avx2(row, (const block_q8_1*) x, nb, lane);
     if ((lane & 7) == 0 && r < n_rows) out[r] = v;
 }
 
 __global__ void native_q8_0_contract_probe_kernel(const float* x, uint8_t* y, int nblocks) {
-    const int b = blockIdx.x;
-    if (b >= nblocks || threadIdx.x != 0) return;
+    const int b = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    if (b >= nblocks) return;
+    const int lane = threadIdx.x & 31;
     const float* xb = x + (size_t) b * 32;
     uint8_t* out = y + (size_t) b * 34;
-    float amax = 0.0f;
-    for (int i = 0; i < 32; ++i) amax = fmaxf(amax, fabsf(xb[i]));
+    const float xi = xb[lane];
+    float amax = fabsf(xi);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
     const float d32 = amax / 127.0f;
-    const uint16_t bits = f16_from_f32(d32);
-    out[0] = (uint8_t) bits; out[1] = (uint8_t) (bits >> 8);
-    for (int i = 0; i < 32; ++i)
-        out[2 + i] = (uint8_t) (int8_t) native_q8_0_contract_code(xb[i], amax);
+    if (lane == 0) {
+        const uint16_t bits = f16_from_f32(d32);
+        out[0] = (uint8_t) bits; out[1] = (uint8_t) (bits >> 8);
+    }
+    out[2 + lane] = (uint8_t) (int8_t) native_q8_0_contract_code(xi, amax);
 }
 
 template<int TD>
@@ -1212,8 +1223,8 @@ bool g_q5k_fma = true;
 
 void native_exact_dot_rows(int type, const void* rows, size_t row_bytes, int n_rows, const void* x, int64_t n,
                            float* out, void* stream) {
-    const int qk = type == 12 || type == 13 ? 256 : 32;
-    if (n_rows <= 0 || n % qk != 0 || (type != 7 && type != 8 && type != 12 && type != 13)) {
+    const int qk = type == 12 || type == 13 || type == 14 ? 256 : 32;
+    if (n_rows <= 0 || n % qk != 0 || (type != 7 && type != 8 && type != 12 && type != 13 && type != 14)) {
         std::fprintf(stderr, "native_exact_dot_rows: type %d, %lld values\n", type, (long long) n);
         std::exit(1);
     }
@@ -1223,10 +1234,15 @@ void native_exact_dot_rows(int type, const void* rows, size_t row_bytes, int n_r
     check("native_exact_dot_rows");
 }
 
+void native_quantize_q8_0(const float* x, int64_t n, void* y, void* stream) {
+    if (n <= 0 || n % 32 != 0) { std::fprintf(stderr, "native_quantize_q8_0: n must be a positive multiple of 32\n"); std::exit(1); }
+    native_q8_0_contract_probe_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(x, (uint8_t*) y,
+                                                                                                  (int) (n / 32));
+    check("native_quantize_q8_0");
+}
+
 void native_q8_0_contract_probe(const float* x, int64_t n, void* y, void* stream) {
-    if (n <= 0 || n % 32 != 0) { std::fprintf(stderr, "native_q8_0_contract_probe: n must be a positive multiple of 32\n"); std::exit(1); }
-    native_q8_0_contract_probe_kernel<<<(unsigned) (n / 32), 1, 0, (cudaStream_t) stream>>>(x, (uint8_t*) y, (int) (n / 32));
-    check("native_q8_0_contract_probe");
+    native_quantize_q8_0(x, n, y, stream);
 }
 
 
@@ -1236,9 +1252,9 @@ ExpertMath expert_math() noexcept { return g_expert_math; }
 int gpu_expert_act(int cpu_act) noexcept { return g_expert_math == ExpertMath::Exact ? cpu_act : 9; }
 
 bool native_expert_exact_supported(int gu_type, int d_type, int gu_act, int d_act) noexcept {
-    // native_expert_grouped's contract dispatch: Q8_K gate/up kernels, then the contract down kernels.  A Q4_K / Q5_K
-    // down's Q8_K hidden is not among them: the gate/up kernel writes Q8_0 or Q8_1 (n_ff 640 has no K-quant down)
-    const bool gu = gu_act == 15 && (gu_type == 12 || gu_type == 13);
+    // The gate/up kernel writes Q8_0 or Q8_1 hidden rows (Flash-Next's n_ff 640 has no K-quant down).
+    const bool gu = (gu_act == 15 && (gu_type == 12 || gu_type == 13 || gu_type == 14)) ||
+                    (gu_act == 8 && gu_type == 8);
     const bool dn = (d_act == 8 && d_type == 8) || (d_act == 9 && d_type == 7);
     return gu && dn;
 }
@@ -1315,8 +1331,8 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                      (long long) L.n_ff, (long long) L.n_embd);
         std::exit(1);
     }
-    // the Q8_1 kernels read their rows unpadded (n_embd / 32 blocks of 36 bytes); only the Q8_K ones take x_stride
-    if (L.gu_act != 15 && x_stride != (L.n_embd / 32) * 36) {
+    // Fast's Q8_1 kernels read unpadded rows; the CPU-order Q8_K/Q8_0 kernels take x_stride.
+    if (L.gu_act == 9 && x_stride != (L.n_embd / 32) * 36) {
         std::fprintf(stderr, "native_expert_grouped: q8_1 rows of %lld bytes, the kernels read %lld\n", (long long) x_stride,
                      (long long) (L.n_embd / 32) * 36);
         std::exit(1);
@@ -1347,13 +1363,17 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         check("native_expert_grouped/down");
         return;
     }
-    if (L.gu_act == 15) {
+    if (L.gu_act == 15 || L.gu_act == 8) {
         switch (L.gu_type) {
+        case 8: native_gus_contract_kernel<8><<<ggu, GUS_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok,
+                                                                               x_q8_1, x_stride, L, scratch); break;
         case 12: native_gus_contract_kernel<12><<<ggu, GUS_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok,
                                                                                 x_q8_1, x_stride, L, scratch); break;
         case 13: native_gus_contract_kernel<13><<<ggu, GUS_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok,
                                                                                 x_q8_1, x_stride, L, scratch); break;
-        default: std::fprintf(stderr, "native_expert_grouped: Q8_K gate/up type %d\n", L.gu_type); std::exit(1);
+        case 14: native_gus_contract_kernel<14><<<ggu, GUS_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok,
+                                                                                x_q8_1, x_stride, L, scratch); break;
+        default: std::fprintf(stderr, "native_expert_grouped: CPU-order gate/up type %d\n", L.gu_type); std::exit(1);
         }
     } else if (gu80(L)) {
         switch (L.gu_type) {
@@ -1372,7 +1392,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     if (L.d_act == 8 && L.d_type == 8) {
         native_down_contract_kernel<8><<<gd, DOWN_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst,
                                                                        scratch, L, out);
-    } else if (L.gu_act == 15 && L.d_act == 9 && L.d_type == 7) {
+    } else if ((L.gu_act == 15 || L.gu_act == 8) && L.d_act == 9 && L.d_type == 7) {
         native_down_contract_kernel<7><<<gd, DOWN_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst,
                                                                        scratch, L, out);
     } else if (L.d_act == 15 && L.d_type == 12) {
