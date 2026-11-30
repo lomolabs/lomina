@@ -120,7 +120,12 @@ void bench() {
     cpu::kq256_set_prefetch(0);
     const double k0 = best([&] { cpu::kq256_gu_rows(GGML_TYPE_Q6_K, blob.data(), row, (size_t) R / 2 * row, n, act, 1, op, 0, R / 2); });
     std::printf("Q6_K gate/up rows streamed, one token, one thread: ggml %.2f GB/s, kernel %.2f;", g, k0);
-    for (const size_t pf : {(size_t) 2048, (size_t) 4096, (size_t) 6144, (size_t) 8192}) {
+    // the fixed list, and LAMINA_KQ_PREFETCH_BYTES's distance when it names another (one thread: the engine's own sweep
+    // under the pool's load is an arm with LAMINA_BATCH_STATS's rate per busy thread)
+    std::vector<size_t> distances = {2048, 4096, 6144, 8192};
+    const size_t env_pf = cpu::kq256_prefetch_from("1", std::getenv("LAMINA_KQ_PREFETCH_BYTES"));
+    if (std::find(distances.begin(), distances.end(), env_pf) == distances.end()) distances.push_back(env_pf);
+    for (const size_t pf : distances) {
         cpu::kq256_set_prefetch(pf);
         const double k1 = best([&] { cpu::kq256_gu_rows(GGML_TYPE_Q6_K, blob.data(), row, (size_t) R / 2 * row, n, act, 1, op, 0, R / 2); });
         std::printf(" prefetch %zu: %.2f (%.2fx)", pf, k1, k1 / g);
