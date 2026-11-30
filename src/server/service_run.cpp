@@ -578,7 +578,8 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
             const json pcie_share = !jget(last, "offloaded").is_null() && routed
                                         ? json(py_round((double) jint(last["offloaded"]) / (double) routed, 3)) : json(nullptr);
             const int64_t seen = prompt_tokens_seen((int64_t) ids.size(), last);
-            json h = {{"id", request_id}, {"time", started}, {"duration_s", py_round(now_s() - started, 1)},
+            json h = {{"id", request_id}, {"correlation_id", cancel.correlation_id},
+                      {"time", started}, {"duration_s", py_round(now_s() - started, 1)},
                       {"finish", finish}, {"prompt_tokens", seen}, {"reused", jget(last, "reused")}, {"output_tokens", n},
                       {"first_engine_token_s", first_engine_token_s ? json(*first_engine_token_s) : json(nullptr)},
                       {"prompt_total", ids.size()}, {"prompt_read", jget(last, "prompt_read")},

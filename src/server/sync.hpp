@@ -39,6 +39,7 @@ public:
         return flag_.load();
     }
     std::string request_id;
+    std::string correlation_id;   ///< per-HTTP public observation identity; not an admission token
     /// with batch slots (no turn to wait for): when the wait for the engine ends (a steady-clock second), set by
     /// Service::run and cleared once the request is sent
     std::optional<double> queue_deadline;

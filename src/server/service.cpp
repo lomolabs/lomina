@@ -393,13 +393,14 @@ json request_timings(int64_t prompt_tokens, int64_t generated, const json& last)
     json t = {{"cache_n", cache_n}, {"prompt_n", prompt_n}, {"prompt_ms", py_round(prompt_ms, 1)},
               {"prompt_per_token_ms", prompt_n ? json(py_round(prompt_ms / (double) prompt_n, 3)) : json(nullptr)},
               {"prompt_per_second", prompt_n && prompt_ms > 0 ? json(py_round((double) prompt_n / (prompt_ms / 1000), 1)) : json(nullptr)},
-              {"predicted_n", generated}, {"predicted_ms", py_round(decode_ms, 1)},
+              {"predicted_n", generated}, {"native_generated_tokens", decoded}, {"predicted_ms", py_round(decode_ms, 1)},
               {"predicted_per_token_ms", decoded ? json(py_round(decode_ms / (double) decoded, 3)) : json(nullptr)},
               {"predicted_per_second", decoded && decode_ms > 0 ? json(py_round((double) decoded / (decode_ms / 1000), 1)) : json(nullptr)}};
     if (!jget(last, "drafts_offered").is_null()) {
         t["draft_n"] = last["drafts_offered"];
         t["draft_n_accepted"] = jget(last, "drafts_accepted");
     }
+    if (jget(last, "scheduling_max_gap_ms").is_number()) t["scheduling_max_gap_ms"] = last["scheduling_max_gap_ms"];
     if (truthy(jget(last, "expert_tiers"))) t["expert_tiers"] = last["expert_tiers"];
     return t;
 }
@@ -425,6 +426,11 @@ json request_stats(const std::vector<json>& segments) {
         }
         if (any) result[key] = is_float ? json(sum) : json((int64_t) sum);
     }
+    double scheduling_gap = -1;
+    for (const auto& segment : segments)
+        if (jget(segment, "scheduling_max_gap_ms").is_number())
+            scheduling_gap = std::max(scheduling_gap, segment["scheduling_max_gap_ms"].get<double>());
+    if (scheduling_gap >= 0) result["scheduling_max_gap_ms"] = scheduling_gap;
     std::vector<json> tiers;
     for (const auto& s : segments)
         if (truthy(jget(s, "expert_tiers"))) tiers.push_back(s["expert_tiers"]);

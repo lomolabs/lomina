@@ -40,12 +40,14 @@ void openai_chunks(Service& svc, const json& req, const std::vector<int32_t>& id
                    int64_t max_new, Cancel& cancel, const Runner* run, const std::optional<std::string>& force,
                    const ChunkSink& out) {
     const std::string cid = "chatcmpl-" + random_hex(24);
+    if (cancel.correlation_id.empty()) cancel.correlation_id = "http-" + random_hex(24);
     const int64_t created = (int64_t) now_s();
     const std::string model = svc.model_for(req);
     // llama.cpp's flag and its default: a client that wants prompt progress asks for it
     const bool want_progress = truthy(jget(req, "return_progress"));
     auto chunk = [&](json delta, const json& finish = nullptr) {
         return json{{"id", cid}, {"object", "chat.completion.chunk"}, {"created", created}, {"model", model},
+                    {"lamina_correlation_id", cancel.correlation_id},
                     {"choices", json::array({{{"index", 0}, {"delta", std::move(delta)}, {"finish_reason", finish}}})}};
     };
     {
@@ -113,6 +115,8 @@ void openai_chunks(Service& svc, const json& req, const std::vector<int32_t>& id
         // cached_tokens: the part of the prompt the conversation cache already held (OpenAI's field)
         last["usage"] = {{"prompt_tokens", pt}, {"completion_tokens", ct}, {"total_tokens", pt + ct},
                          {"prompt_tokens_details", {{"cached_tokens", truthy(jget(x, "reused")) ? x["reused"] : json(0)}}}};
+        if (jget(x, "reasoning_tokens").is_number_integer())
+            last["usage"]["completion_tokens_details"] = {{"reasoning_tokens", x["reasoning_tokens"]}};
         if (truthy(jget(x, "timings"))) last["timings"] = x["timings"];   // llama.cpp's field: the speed its clients show
         return out(&last);
     };
