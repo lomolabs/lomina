@@ -531,8 +531,9 @@ __device__ __forceinline__ int native_q8_0_contract_code(float xi, float amax) {
     return max(-127, min(127, q));
 }
 
-template<int TG>
-__global__ void __launch_bounds__(GUS_WARPS * 32) native_gus_contract_kernel(
+// V: 0 the byte-wise dots, 1 the packed ones (LAMINA_EXACT_DP4A=1), 2 packed with each lane's blocks unrolled (=2)
+template<int TG, int V>
+__global__ void __launch_bounds__(GUS_WARPS * 32, V == 2 ? 1 : 0) native_gus_contract_kernel(
     const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
     const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_tok, const void* __restrict__ xq,
     int64_t x_stride, NativeExpertLayout L, void* __restrict__ hq) {
@@ -559,7 +560,15 @@ __global__ void __launch_bounds__(GUS_WARPS * 32) native_gus_contract_kernel(
             const int q = lane >> 3;
             const uint8_t* wrow = (q & 1 ? wu : wg) + (size_t) (q >> 1) * L.gu_row;
             float dv;
-            if constexpr (TG == 8)
+            if constexpr (V > 0) {   // LAMINA_EXACT_DP4A: the same values from word loads and dp4a (iq_dot.cuh)
+                constexpr int U = V == 2 ? (TG == 8 ? 4 : 2) : 1;
+                if constexpr (TG == 8)
+                    dv = row_dot_q8_0_q8_0_dp4a<U>(wrow, block_stride, (const block_q8_0*) x, nb, lane);
+                else if constexpr (TG == 14)
+                    dv = row_dot_q6_k_q8_k_dp4a<U>(wrow, block_stride, (const block_q8_K*) x, nb, lane);
+                else
+                    dv = row_dot_k_q8_k_dp4a<TG == 13, U>(wrow, block_stride, (const block_q8_K*) x, nb, lane, L.q5k_fma);
+            } else if constexpr (TG == 8)
                 dv = row_dot_q8_0_q8_0(wrow, block_stride, (const block_q8_0*) x, nb, lane);
             else if constexpr (TG == 14)
                 dv = row_dot_q6_k_q8_k_cpu_avx2(wrow, block_stride, (const block_q8_K*) x, nb, lane);
@@ -652,8 +661,8 @@ __global__ void native_q8_0_contract_probe_kernel(const float* x, uint8_t* y, in
     out[2 + lane] = (uint8_t) (int8_t) native_q8_0_contract_code(xi, amax);
 }
 
-template<int TD>
-__global__ void __launch_bounds__(DOWN_WARPS * 32) native_down_contract_kernel(
+template<int TD, int V>
+__global__ void __launch_bounds__(DOWN_WARPS * 32, V == 2 ? 1 : 0) native_down_contract_kernel(
     const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
     const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_dst, const void* __restrict__ hq,
     NativeExpertLayout L, float* __restrict__ out) {
@@ -683,14 +692,18 @@ __global__ void __launch_bounds__(DOWN_WARPS * 32) native_down_contract_kernel(
             float vq = 0.0f;
             if (L.d_act == 8) {
                 const block_q8_0* x = (const block_q8_0*) ((const uint8_t*) hq + (size_t) e * hb * 34);
-                vq = row_dot_q8_0_q8_0(wrow, block_stride, x, nb, lane);
+                if constexpr (V > 0) vq = row_dot_q8_0_q8_0_dp4a<V == 2 ? 4 : 1>(wrow, block_stride, x, nb, lane);
+                else vq = row_dot_q8_0_q8_0(wrow, block_stride, x, nb, lane);
             } else if (L.d_act == 15) {
                 const block_q8_K* x = (const block_q8_K*) ((const uint8_t*) hq + (size_t) e * hb * 292);
-                if constexpr (TD == 12 || TD == 13)
+                if constexpr ((TD == 12 || TD == 13) && V > 0)
+                    vq = row_dot_k_q8_k_dp4a<TD == 13, V == 2 ? 2 : 1>(wrow, block_stride, x, nb, lane, L.q5k_fma);
+                else if constexpr (TD == 12 || TD == 13)
                     vq = row_dot_k_q8_k_stride<TD == 13>(wrow, block_stride, x, nb, lane, L.q5k_fma);
             } else if constexpr (TD == 7) {
                 const block_q8_1* x = (const block_q8_1*) ((const uint8_t*) hq + (size_t) e * hb * 36);
-                vq = row_dot_q5_1_q8_1_cpu_avx2(wrow, x, nb, lane);
+                if constexpr (V > 0) vq = row_dot_q5_1_q8_1_dp4a<V == 2 ? 4 : 1>(wrow, x, nb, lane);
+                else vq = row_dot_q5_1_q8_1_cpu_avx2(wrow, x, nb, lane);
             }
 #pragma unroll
             for (int i = 0; i < DOWN_ROWS; ++i) v[i] = __shfl_sync(0xffffffffu, vq, 8 * i);
@@ -1247,6 +1260,18 @@ void native_q8_0_contract_probe(const float* x, int64_t n, void* y, void* stream
 
 
 void set_expert_math(ExpertMath m) noexcept { g_expert_math = m; }
+
+// LAMINA_EXACT_DP4A=1 (opt-in): --expert-math exact's GPU dots from word loads and dp4a, bitwise the byte-wise ones
+static int exact_dp4a() noexcept {
+    static const int mode = [] {
+        const char* v = std::getenv("LAMINA_EXACT_DP4A");
+        const int m = v != nullptr && (v[0] == '1' || v[0] == '2') && v[1] == '\0' ? v[0] - '0' : 0;
+        if (m) std::fprintf(stderr, "lamina: exact expert dots on the GPU: word loads and dp4a%s (LAMINA_EXACT_DP4A=%d)\n",
+                            m == 2 ? ", blocks unrolled" : "", m);
+        return m;
+    }();
+    return mode;
+}
 void set_exact_q5_K_fma(bool fused) noexcept { g_q5k_fma = fused; }
 ExpertMath expert_math() noexcept { return g_expert_math; }
 int gpu_expert_act(int cpu_act) noexcept { return g_expert_math == ExpertMath::Exact ? cpu_act : 9; }
@@ -1341,6 +1366,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     auto* hq = (block_q8_1*) scratch;
     const auto* X = (const block_q8_1*) x_q8_1;
     const dim3 ggu((unsigned) (L.n_ff / 32), (unsigned) cap_groups);
+    const int dp4a = exact_dp4a();
     if (L.had_block > 0) {   // Hadamard-folded: the trellis formats, at the geometry their kernels take
         if (L.had_block != 128 || L.n_embd != 2560 || L.n_ff != 640) {
             std::fprintf(stderr, "native_expert_grouped: a rotation of %d over %lld x %lld\n", L.had_block, (long long) L.n_embd,
@@ -1365,13 +1391,29 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     }
     if (L.gu_act == 15 || L.gu_act == 8) {
         switch (L.gu_type) {
-        case 8: native_gus_contract_kernel<8><<<ggu, GUS_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok,
+        case 8: if (dp4a == 2) native_gus_contract_kernel<8, 2><<<ggu, GUS_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok,
+                                                                               x_q8_1, x_stride, L, scratch);
+                 else if (dp4a == 1) native_gus_contract_kernel<8, 1><<<ggu, GUS_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok,
+                                                                               x_q8_1, x_stride, L, scratch);
+                 else native_gus_contract_kernel<8, 0><<<ggu, GUS_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok,
                                                                                x_q8_1, x_stride, L, scratch); break;
-        case 12: native_gus_contract_kernel<12><<<ggu, GUS_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok,
+        case 12: if (dp4a == 2) native_gus_contract_kernel<12, 2><<<ggu, GUS_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok,
+                                                                                x_q8_1, x_stride, L, scratch);
+                 else if (dp4a == 1) native_gus_contract_kernel<12, 1><<<ggu, GUS_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok,
+                                                                                x_q8_1, x_stride, L, scratch);
+                 else native_gus_contract_kernel<12, 0><<<ggu, GUS_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok,
                                                                                 x_q8_1, x_stride, L, scratch); break;
-        case 13: native_gus_contract_kernel<13><<<ggu, GUS_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok,
+        case 13: if (dp4a == 2) native_gus_contract_kernel<13, 2><<<ggu, GUS_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok,
+                                                                                x_q8_1, x_stride, L, scratch);
+                 else if (dp4a == 1) native_gus_contract_kernel<13, 1><<<ggu, GUS_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok,
+                                                                                x_q8_1, x_stride, L, scratch);
+                 else native_gus_contract_kernel<13, 0><<<ggu, GUS_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok,
                                                                                 x_q8_1, x_stride, L, scratch); break;
-        case 14: native_gus_contract_kernel<14><<<ggu, GUS_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok,
+        case 14: if (dp4a == 2) native_gus_contract_kernel<14, 2><<<ggu, GUS_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok,
+                                                                                x_q8_1, x_stride, L, scratch);
+                 else if (dp4a == 1) native_gus_contract_kernel<14, 1><<<ggu, GUS_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok,
+                                                                                x_q8_1, x_stride, L, scratch);
+                 else native_gus_contract_kernel<14, 0><<<ggu, GUS_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok,
                                                                                 x_q8_1, x_stride, L, scratch); break;
         default: std::fprintf(stderr, "native_expert_grouped: CPU-order gate/up type %d\n", L.gu_type); std::exit(1);
         }
@@ -1390,16 +1432,32 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     check("native_expert_grouped/gu");
     const dim3 gd((unsigned) (L.n_embd / (DOWN_WARPS * DOWN_ROWS)), (unsigned) cap_groups);
     if (L.d_act == 8 && L.d_type == 8) {
-        native_down_contract_kernel<8><<<gd, DOWN_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst,
+        if (dp4a == 2) native_down_contract_kernel<8, 2><<<gd, DOWN_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst,
+                                                                       scratch, L, out);
+        else if (dp4a == 1) native_down_contract_kernel<8, 1><<<gd, DOWN_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst,
+                                                                       scratch, L, out);
+        else native_down_contract_kernel<8, 0><<<gd, DOWN_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst,
                                                                        scratch, L, out);
     } else if ((L.gu_act == 15 || L.gu_act == 8) && L.d_act == 9 && L.d_type == 7) {
-        native_down_contract_kernel<7><<<gd, DOWN_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst,
+        if (dp4a == 2) native_down_contract_kernel<7, 2><<<gd, DOWN_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst,
+                                                                       scratch, L, out);
+        else if (dp4a == 1) native_down_contract_kernel<7, 1><<<gd, DOWN_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst,
+                                                                       scratch, L, out);
+        else native_down_contract_kernel<7, 0><<<gd, DOWN_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst,
                                                                        scratch, L, out);
     } else if (L.d_act == 15 && L.d_type == 12) {
-        native_down_contract_kernel<12><<<gd, DOWN_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst,
+        if (dp4a == 2) native_down_contract_kernel<12, 2><<<gd, DOWN_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst,
+                                                                        scratch, L, out);
+        else if (dp4a == 1) native_down_contract_kernel<12, 1><<<gd, DOWN_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst,
+                                                                        scratch, L, out);
+        else native_down_contract_kernel<12, 0><<<gd, DOWN_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst,
                                                                         scratch, L, out);
     } else if (L.d_act == 15 && L.d_type == 13) {
-        native_down_contract_kernel<13><<<gd, DOWN_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst,
+        if (dp4a == 2) native_down_contract_kernel<13, 2><<<gd, DOWN_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst,
+                                                                        scratch, L, out);
+        else if (dp4a == 1) native_down_contract_kernel<13, 1><<<gd, DOWN_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst,
+                                                                        scratch, L, out);
+        else native_down_contract_kernel<13, 0><<<gd, DOWN_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst,
                                                                         scratch, L, out);
     } else if (const int G = down_sub_g(L); G > 0) {
         const dim3 gs((unsigned) (L.n_embd / (DOWN_WARPS * 32 / G)), (unsigned) cap_groups);

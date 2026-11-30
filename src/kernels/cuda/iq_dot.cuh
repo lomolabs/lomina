@@ -1215,5 +1215,235 @@ __device__ __forceinline__ float row_dot_q8_0_q8_0(const uint8_t* row, size_t ro
     return __shfl_sync(mask, result, 0, 8);
 }
 
+// ---------------------------------------------------------------- --expert-math exact, packed (LAMINA_EXACT_DP4A=1)
+// The same dots as the four above, lane for lane.  Each lane's int32 sum per block is the same set of integer
+// products as there (an int32 sum of them does not depend on its order and none overflows), formed from 32-bit word
+// loads and dp4a instead of one byte at a time; every FP32 step after it (products, FMAs, the hsum_float_8 order) is
+// the same instruction on the same values.  So each result is bitwise the byte-wise form's.  Words: Q4_K/Q5_K, Q5_1
+// and the Q8_K/Q8_1 activations are 4-byte aligned; Q6_K (210-byte blocks) and Q8_0 (34) only 2-byte aligned, so
+// their words are two 16-bit loads.  All values are little-endian bytes, as the byte-wise forms read them.
+__device__ __forceinline__ uint32_t ld32_a4(const void* p) { return *(const uint32_t*) p; }
+__device__ __forceinline__ uint32_t ld32_a2(const void* p) {
+    const uint16_t* q = (const uint16_t*) p;
+    return (uint32_t) q[0] | ((uint32_t) q[1] << 16);
+}
+
+// U: the blocks loop unrolled U times, so a lane has U blocks' loads in flight; the FP32 chain still runs block by
+// block in order (unrolling reorders no floating-point operation)
+template<bool Q5, int U = 1>
+__device__ __forceinline__ float row_dot_k_q8_k_dp4a(const uint8_t* row, size_t block_stride, const block_q8_K* x,
+                                                     int nb, int lane, bool fma_mins) {
+    using W = typename std::conditional<Q5, block_q5_K, block_q4_K>::type;
+    const int l = lane & 7;
+    float acc = 0.0f;
+    float acc_m = 0.0f;
+    float summs = 0.0f;
+#pragma unroll U
+    for (int kbx = 0; kbx < nb; ++kbx) {
+        const W* w = (const W*) (row + (size_t) kbx * block_stride);
+        const block_q8_K* a = x + kbx;
+        uint8_t sc[8], mn[8];
+        unpack_k_scales_mins(w->scales, sc, mn);
+        {
+            // byte p of each word is value 4 * l + p of the byte-wise form's inner loop
+            uint32_t qh4 = 0;
+            if constexpr (Q5) qh4 = ld32_a4(w->qh + 4 * l);
+            int32_t si = 0;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const uint32_t q = ld32_a4(w->qs + j * 32 + 4 * l);
+                uint32_t qlo = q & 0x0f0f0f0fu;
+                uint32_t qhi = (q >> 4) & 0x0f0f0f0fu;
+                if constexpr (Q5) {
+                    qlo |= ((qh4 >> (2 * j + 0)) & 0x01010101u) << 4;
+                    qhi |= ((qh4 >> (2 * j + 1)) & 0x01010101u) << 4;
+                }
+                const int lo = __dp4a((int) qlo, (int) ld32_a4(a->qs + j * 64 + 4 * l), 0);
+                const int hi = __dp4a((int) qhi, (int) ld32_a4(a->qs + j * 64 + 32 + 4 * l), 0);
+                si += (int32_t) sc[2 * j + 0] * lo + (int32_t) sc[2 * j + 1] * hi;
+            }
+            const float2 dm = __half22float2(w->dm);
+            const float d = __fmul_rn(a->d, dm.x);
+            acc = fmaf(d, (float) si, acc);
+        }
+        int32_t mi = 0;
+        if (l < 4) {
+            const int group = l * 4;
+            const int qsum0 = (int) a->bsums[group + 0] + (int) a->bsums[group + 1];
+            const int qsum1 = (int) a->bsums[group + 2] + (int) a->bsums[group + 3];
+            mi = (int32_t) mn[2 * l + 0] * qsum0 +
+                 (int32_t) mn[2 * l + 1] * qsum1;
+        }
+        if constexpr (Q5) {
+            const int32_t mi0 = __shfl_sync(0xffffffffu, mi, 0, 8);
+            const int32_t mi1 = __shfl_sync(0xffffffffu, mi, 1, 8);
+            const int32_t mi2 = __shfl_sync(0xffffffffu, mi, 2, 8);
+            const int32_t mi3 = __shfl_sync(0xffffffffu, mi, 3, 8);
+            if (l == 0) {
+                const int32_t t01 = mi0 + mi1;
+                const int32_t t23 = mi2 + mi3;
+                const int32_t total = t01 + t23;
+                const float2 dm = __half22float2(w->dm);
+                const float dmin = -__fmul_rn(a->d, dm.y);
+                summs = fma_mins ? fmaf(dmin, (float) total, summs)
+                                 : __fadd_rn(summs, __fmul_rn(dmin, (float) total));
+            }
+        } else if (l < 4) {
+            const float2 dm = __half22float2(w->dm);
+            const float dmin = -__fmul_rn(a->d, dm.y);
+            acc_m = fmaf(dmin, (float) mi, acc_m);
+        }
+    }
+    const unsigned mask = 0xffffffffu;
+    const float v = acc;
+    const float a0 = __shfl_sync(mask, v, 0, 8);
+    const float a1 = __shfl_sync(mask, v, 1, 8);
+    const float a2 = __shfl_sync(mask, v, 2, 8);
+    const float a3 = __shfl_sync(mask, v, 3, 8);
+    const float a4 = __shfl_sync(mask, v, 4, 8);
+    const float a5 = __shfl_sync(mask, v, 5, 8);
+    const float a6 = __shfl_sync(mask, v, 6, 8);
+    const float a7 = __shfl_sync(mask, v, 7, 8);
+    const float m0 = __shfl_sync(mask, l < 4 ? acc_m : 0.0f, 0, 8);
+    const float m1 = __shfl_sync(mask, l < 4 ? acc_m : 0.0f, 1, 8);
+    const float m2 = __shfl_sync(mask, l < 4 ? acc_m : 0.0f, 2, 8);
+    const float m3 = __shfl_sync(mask, l < 4 ? acc_m : 0.0f, 3, 8);
+    float result = 0.0f;
+    if (l == 0) {
+        const float r0 = __fadd_rn(a0, a4);
+        const float r1 = __fadd_rn(a1, a5);
+        const float r2 = __fadd_rn(a2, a6);
+        const float r3 = __fadd_rn(a3, a7);
+        const float main = __fadd_rn(__fadd_rn(r0, r2), __fadd_rn(r1, r3));
+        if constexpr (Q5) result = __fadd_rn(main, summs);
+        else {
+            const float minsum = __fadd_rn(__fadd_rn(m0, m2), __fadd_rn(m1, m3));
+            result = __fadd_rn(main, minsum);
+        }
+    }
+    return __shfl_sync(mask, result, 0, 8);
+}
+
+// q6_k_q8_k_lane_sum (exact_q6.hpp) with word loads: the same integer products, the same -32 correction by lane
+__device__ __forceinline__ int32_t q6_k_q8_k_lane_sum_dp4a(const uint8_t* ql, const uint8_t* qh, const int8_t* scales,
+                                                           const int8_t* qs, const int16_t* bsums, int l) {
+    int32_t sum = 0;
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const uint32_t h4 = ld32_a2(qh + j * 32 + 4 * l);
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            const uint32_t l4 = ld32_a2(ql + j * 64 + (g & 1) * 32 + 4 * l);
+            const uint32_t low = (l4 >> (g >= 2 ? 4 : 0)) & 0x0f0f0f0fu;
+            const uint32_t high = ((h4 >> (2 * g)) & 0x03030303u) << 4;
+            const int dot = __dp4a((int) (low | high), (int) ld32_a4(qs + j * 128 + g * 32 + 4 * l), 0);
+            sum += (int32_t) scales[j * 8 + 2 * g + l / 4] * dot;
+        }
+    }
+    return sum - 32 * ((int32_t) scales[2 * l] * bsums[2 * l] +
+                       (int32_t) scales[2 * l + 1] * bsums[2 * l + 1]);
+}
+
+template<int U = 1>
+__device__ __forceinline__ float row_dot_q6_k_q8_k_dp4a(const uint8_t* row, size_t block_stride,
+                                                       const block_q8_K* x, int nb, int lane) {
+    const int l = lane & 7;
+    float acc = 0.0f;
+#pragma unroll U
+    for (int b = 0; b < nb; ++b) {
+        const auto* w = (const block_q6_K*) (row + (size_t) b * block_stride);
+        const int32_t si = q6_k_q8_k_lane_sum_dp4a(w->ql, w->qh, w->scales, x[b].qs, x[b].bsums, l);
+        const float d = __fmul_rn(x[b].d, __half2float(w->d));
+        acc = __fmaf_rn(d, (float) si, acc);
+    }
+    const unsigned mask = 0xffffffffu;
+    const float a0 = __shfl_sync(mask, acc, 0, 8), a1 = __shfl_sync(mask, acc, 1, 8);
+    const float a2 = __shfl_sync(mask, acc, 2, 8), a3 = __shfl_sync(mask, acc, 3, 8);
+    const float a4 = __shfl_sync(mask, acc, 4, 8), a5 = __shfl_sync(mask, acc, 5, 8);
+    const float a6 = __shfl_sync(mask, acc, 6, 8), a7 = __shfl_sync(mask, acc, 7, 8);
+    float result = 0.0f;
+    if (l == 0) {
+        const float r0 = __fadd_rn(a0, a4), r1 = __fadd_rn(a1, a5);
+        const float r2 = __fadd_rn(a2, a6), r3 = __fadd_rn(a3, a7);
+        result = __fadd_rn(__fadd_rn(r0, r2), __fadd_rn(r1, r3));
+    }
+    return __shfl_sync(mask, result, 0, 8);
+}
+
+template<int U = 1>
+__device__ __forceinline__ float row_dot_q8_0_q8_0_dp4a(const uint8_t* row, size_t row_stride,
+                                                        const block_q8_0* x, int nb, int lane) {
+    const int l = lane & 7;
+    float acc = 0.0f;
+#pragma unroll U
+    for (int kbx = 0; kbx < nb; ++kbx) {
+        const auto* w = (const block_q8_0*) (row + (size_t) kbx * row_stride);
+        const block_q8_0* a = x + kbx;
+        const int32_t si = __dp4a((int) ld32_a2(w->qs + 4 * l), (int) ld32_a2(a->qs + 4 * l), 0);
+        const float d = __fmul_rn(__half2float(w->d), __half2float(a->d));
+        acc = fmaf(d, (float) si, acc);
+    }
+    const unsigned mask = 0xffffffffu;
+    const float v = acc;
+    const float a0 = __shfl_sync(mask, v, 0, 8), a1 = __shfl_sync(mask, v, 1, 8);
+    const float a2 = __shfl_sync(mask, v, 2, 8), a3 = __shfl_sync(mask, v, 3, 8);
+    const float a4 = __shfl_sync(mask, v, 4, 8), a5 = __shfl_sync(mask, v, 5, 8);
+    const float a6 = __shfl_sync(mask, v, 6, 8), a7 = __shfl_sync(mask, v, 7, 8);
+    float result = 0.0f;
+    if (l == 0) {
+        const float r0 = __fadd_rn(a0, a4), r1 = __fadd_rn(a1, a5);
+        const float r2 = __fadd_rn(a2, a6), r3 = __fadd_rn(a3, a7);
+        result = __fadd_rn(__fadd_rn(r0, r2), __fadd_rn(r1, r3));
+    }
+    return __shfl_sync(mask, result, 0, 8);
+}
+
+template<int U = 1>
+__device__ __forceinline__ float row_dot_q5_1_q8_1_dp4a(const uint8_t* row, const block_q8_1* x, int nb, int lane) {
+    const int l = lane & 7;
+    float acc = 0.0f;
+    float summs = 0.0f;
+    {
+        const block_q5_1* w = (const block_q5_1*) row;
+        const int qbase = l * 4;                       // values 4 * l .. 4 * l + 3 of the 32
+        const int qoff = (l & 3) * 4;                  // their bytes: low nibbles (l < 4) or high nibbles (l >= 4)
+        const int qshift = l < 4 ? 0 : 4;
+#pragma unroll U
+        for (int ib = 0; ib < nb; ++ib) {
+            const uint32_t qh = (uint32_t) get_int_b4(w[ib].qh, 0);
+            const uint32_t q4 = (ld32_a4(w[ib].qs + qoff) >> qshift) & 0x0f0f0f0fu;
+            const uint32_t h = (qh >> qbase) & 0xfu;
+            const uint32_t hb = ((h & 1u) | ((h & 2u) << 7) | ((h & 4u) << 14) | ((h & 8u) << 21)) << 4;
+            const int sumi = __dp4a((int) (q4 | hb), (int) ld32_a4((const int8_t*) x[ib].qs + qbase), 0);
+            const float2 dm5 = __half22float2(w[ib].dm);
+            const float2 ds8 = __half22float2(x[ib].ds);
+            const float d5d8 = __fmul_rn(dm5.x, ds8.x);
+            acc = __fmaf_rn((float) sumi, d5d8, acc);
+            if (l == 0) {
+                summs = __fadd_rn(summs, __fmul_rn(dm5.y, ds8.y));
+            }
+        }
+    }
+    const unsigned mask = 0xffffffffu;
+    const float a0 = __shfl_sync(mask, acc, 0, 8);
+    const float a1 = __shfl_sync(mask, acc, 1, 8);
+    const float a2 = __shfl_sync(mask, acc, 2, 8);
+    const float a3 = __shfl_sync(mask, acc, 3, 8);
+    const float a4 = __shfl_sync(mask, acc, 4, 8);
+    const float a5 = __shfl_sync(mask, acc, 5, 8);
+    const float a6 = __shfl_sync(mask, acc, 6, 8);
+    const float a7 = __shfl_sync(mask, acc, 7, 8);
+    float result = 0.0f;
+    if (l == 0) {
+        const float lo0 = __fadd_rn(a0, a4);
+        const float lo1 = __fadd_rn(a1, a5);
+        const float lo2 = __fadd_rn(a2, a6);
+        const float lo3 = __fadd_rn(a3, a7);
+        const float left = __fadd_rn(__fadd_rn(lo0, lo2), __fadd_rn(lo1, lo3));
+        result = __fadd_rn(left, summs);
+    }
+    return __shfl_sync(mask, result, 0, 8);
+}
+
 }  // namespace
 }  // namespace lamina::kernels

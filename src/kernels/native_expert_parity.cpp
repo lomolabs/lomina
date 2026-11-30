@@ -437,6 +437,84 @@ std::vector<uint8_t> synthetic_blob(const cpu::NativeFmt& f, int seed) {
 
 }  // namespace
 
+// --bench GU/DOWN ...: native_expert_grouped's time on a decode window's layer - G distinct experts in VRAM (more bytes
+// than the L2 holds), E entries each - for --expert-math fast and exact (this process's LAMINA_EXACT_DP4A), and the
+// exact outputs' hash, so runs under each switch value can be compared bit for bit.
+int bench_grouped(const std::string& arg, int G, int E, cudaStream_t s) {
+    const size_t slash = arg.find('/');
+    const int gu = slash == std::string::npos ? -1 : type_of(arg.substr(0, slash));
+    const int dn = slash == std::string::npos ? -1 : type_of(arg.substr(slash + 1));
+    cpu::NativeFmt f;
+    std::string err;
+    if (gu < 0 || dn < 0 || !cpu::native_fmt(gu, dn, H, FF, f, err)) { std::printf("%s: %s\n", arg.c_str(), err.c_str()); return 1; }
+    const std::vector<uint8_t> blob = synthetic_blob(f, 1);
+    const int T = G * E;
+    std::mt19937 rng(7);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::vector<float> x((size_t) E * H);
+    for (float& v : x) v = nd(rng);
+    void *dblobs, *dx, *dxq, *dscr;
+    float* dout;
+    unsigned long long* dptr;
+    int32_t *dstart, *dn_, *ddst, *dtok;
+    cudaMalloc(&dblobs, (size_t) G * blob.size());
+    for (int g = 0; g < G; ++g) cudaMemcpy((uint8_t*) dblobs + (size_t) g * blob.size(), blob.data(), blob.size(), cudaMemcpyHostToDevice);
+    cudaMalloc(&dx, x.size() * 4);
+    cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice);
+    cudaMalloc(&dxq, (size_t) E * (std::max)(H / 32 * 36, H / 256 * 292));
+    cudaMalloc(&dscr, lamina::kernels::native_expert_scratch_bytes(T, FF, false));
+    cudaMalloc((void**) &dout, (size_t) T * H * 4);
+    cudaMalloc((void**) &dptr, (size_t) G * 8);
+    cudaMalloc((void**) &dstart, (size_t) (G + 1) * 4);
+    cudaMalloc((void**) &dn_, 4);
+    cudaMalloc((void**) &ddst, (size_t) T * 4);
+    cudaMalloc((void**) &dtok, (size_t) T * 4);
+    std::vector<unsigned long long> ptrs(G);
+    std::vector<int32_t> start(G + 1), dst(T), tok(T);
+    for (int g = 0; g < G; ++g) ptrs[g] = (unsigned long long) dblobs + (unsigned long long) g * blob.size();
+    for (int g = 0; g <= G; ++g) start[g] = g * E;
+    for (int i = 0; i < T; ++i) { dst[i] = i; tok[i] = i % E; }
+    cudaMemcpy(dptr, ptrs.data(), (size_t) G * 8, cudaMemcpyHostToDevice);
+    cudaMemcpy(dstart, start.data(), (size_t) (G + 1) * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(dn_, &G, 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(ddst, dst.data(), (size_t) T * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(dtok, tok.data(), (size_t) T * 4, cudaMemcpyHostToDevice);
+    cudaEvent_t a, b;
+    cudaEventCreate(&a);
+    cudaEventCreate(&b);
+    for (int mode = 0; mode < 2; ++mode) {   // 0 fast (llama.cpp's q8_1), 1 exact
+        const bool contract = mode == 1;
+        if (contract && !lamina::kernels::native_expert_exact_supported(f.gu_type, f.d_type, f.gu_act, f.d_act)) continue;
+        auto L = contract ? lamina::kernels::native_expert_layout(f.gu_type, f.d_type, H, FF, f.gu_act, f.d_act)
+                          : lamina::kernels::native_expert_layout(f.gu_type, f.d_type, H, FF);
+        if (L.gu_act == 15) lamina::kernels::quantize_q8_K((const float*) dx, (uint8_t*) dxq, (int64_t) E * H, s);
+        else if (L.gu_act == 8) lamina::kernels::native_quantize_q8_0((const float*) dx, (int64_t) E * H, dxq, s);
+        else lamina::kernels::quantize_q8_1_rows((const float*) dx, E, H, dxq, s);
+        const int64_t xstride = L.gu_act == 15 ? (H / 256) * 292 : (H / 32) * (L.gu_act == 8 ? 34 : 36);
+        auto call = [&] { lamina::kernels::native_expert_grouped(L, dptr, dstart, dn_, ddst, dtok, G, T, dxq, xstride, dscr, dout, s); };
+        for (int i = 0; i < 20; ++i) call();
+        const int iters = 400;
+        cudaEventRecord(a, s);
+        for (int i = 0; i < iters; ++i) call();
+        cudaEventRecord(b, s);
+        cudaEventSynchronize(b);
+        float ms = 0.0f;
+        cudaEventElapsedTime(&ms, a, b);
+        const double us = 1000.0 * ms / iters;
+        std::vector<float> out((size_t) T * H);
+        cudaMemcpy(out.data(), dout, out.size() * 4, cudaMemcpyDeviceToHost);
+        uint64_t h = 1469598103934665603ull;
+        for (float v : out) { uint32_t u; std::memcpy(&u, &v, 4); h = (h ^ u) * 1099511628211ull; }
+        std::printf("bench %-12s G %2d E %d %-5s %8.1f us/call %7.1f GB/s  outputs %016llx\n", arg.c_str(), G, E,
+                    contract ? "exact" : "fast", us, (double) G * blob.size() / us / 1e3, (unsigned long long) h);
+    }
+    cudaEventDestroy(a);
+    cudaEventDestroy(b);
+    cudaFree(dblobs); cudaFree(dx); cudaFree(dxq); cudaFree(dscr); cudaFree(dout); cudaFree(dptr);
+    cudaFree(dstart); cudaFree(dn_); cudaFree(ddst); cudaFree(dtok);
+    return 0;
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) {
         std::fprintf(stderr, "usage: native_expert_parity <shard1.gguf> [layer ...]\n"
@@ -452,6 +530,12 @@ int main(int argc, char** argv) {
     std::printf("ggml's Q5_K mins: %s\n", q5k == 1 ? "one FMA" : q5k == 0 ? "a product, then a sum" : "UNKNOWN");
     if (q5k < 0) ++failures;
     failures += q8_0_tie_fixture(s);
+    if (std::string(argv[1]) == "--bench") {
+        int bad = 0;
+        for (int i = 2; i < argc; ++i)
+            for (int e = 1; e <= 2; ++e) bad += bench_grouped(argv[i], 11, e, s);
+        return bad ? 1 : 0;
+    }
     const bool require_exact = std::string(argv[1]) == "--synthetic-exact";
     if (std::string(argv[1]) == "--synthetic" || require_exact) {
         if (argc < 3) { std::fprintf(stderr, "native_expert_parity: supply at least one GU/DOWN pair\n"); return 2; }
