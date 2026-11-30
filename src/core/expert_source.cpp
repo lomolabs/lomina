@@ -721,12 +721,28 @@ bool ArenaExpertSource::open(int64_t n_layers, int64_t n_expert, int threads, st
             at.push_back(total);
             total += (room[(size_t) l] + kAlign - 1) / kAlign * kAlign;
         }
-        void* m = mmap(nullptr, (size_t) total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        // LAMINA_ARENA_HUGEPAGES=1 (opt-in): ask for 2 MiB transparent huge pages. The CPU expert pool streams
+        // whole 4+ MB expert blobs; on 4 KiB pages every page boundary costs a TLB walk and stops the hardware
+        // prefetchers. Only the paging of the arena changes: the same original bytes at the same layer offsets.
+        static const bool huge = [] {
+            const char* v = std::getenv("LAMINA_ARENA_HUGEPAGES");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        const uint64_t slack = huge ? kAlign : 0;   // room to start the arena on a 2 MiB boundary
+        void* m = mmap(nullptr, (size_t) (total + slack), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (m != MAP_FAILED) {
             anon_ = m;
-            anon_bytes_ = total;
+            anon_bytes_ = total + slack;
             anon = true;
-            for (int64_t l = 0; l < n_layers; ++l) layer_base_.push_back((uint8_t*) m + at[(size_t) l]);
+            uint8_t* base = (uint8_t*) m;
+            if (huge) {
+                base = (uint8_t*) (((uintptr_t) m + (uintptr_t) (kAlign - 1)) & ~(uintptr_t) (kAlign - 1));
+                if (madvise(base, (size_t) total, MADV_HUGEPAGE) != 0)
+                    std::fprintf(stderr, "lamina: the kernel refused huge pages for the expert arena; it keeps 4 KiB pages\n");
+                else
+                    std::fprintf(stderr, "lamina: expert arena of %.1f GiB advised to 2 MiB huge pages\n", (double) total / (1ull << 30));
+            }
+            for (int64_t l = 0; l < n_layers; ++l) layer_base_.push_back(base + at[(size_t) l]);
         }
     }
 #endif
