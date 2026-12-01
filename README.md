@@ -7,7 +7,7 @@ measured against llama.cpp.
 
 [![Checks](https://github.com/lomolabs/lomina/actions/workflows/public-checks.yml/badge.svg?branch=main)](https://github.com/lomolabs/lomina/actions/workflows/public-checks.yml)
 [![CodeQL](https://github.com/lomolabs/lomina/actions/workflows/codeql.yml/badge.svg?branch=main)](https://github.com/lomolabs/lomina/actions/workflows/codeql.yml)
-[MIT](LICENSE)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
 **Upstream Lamina + [67 engine patches](docs/PATCHES.md) + Linux performance tuning.** Each patch is one commit, and
 [docs/PATCHES.md](docs/PATCHES.md) lists them all by area, with links; the report measures what they do.
