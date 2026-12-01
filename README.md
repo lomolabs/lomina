@@ -1,15 +1,30 @@
+<img src="docs/images/lomo-icon.png" alt="lomo.dev" width="64" height="64">
+
 # Lomina
+
+Lamina, tuned on a two-socket workstation for workstation and server hardware: exact, full-context LLM serving,
+measured against llama.cpp.
+
+[![Checks](https://github.com/lomolabs/lomina/actions/workflows/public-checks.yml/badge.svg?branch=main)](https://github.com/lomolabs/lomina/actions/workflows/public-checks.yml)
+[![CodeQL](https://github.com/lomolabs/lomina/actions/workflows/codeql.yml/badge.svg?branch=main)](https://github.com/lomolabs/lomina/actions/workflows/codeql.yml)
+[MIT](LICENSE)
+
+**Upstream Lamina + [67 engine patches](docs/PATCHES.md) + Linux performance tuning.** Each patch is one commit, and
+[docs/PATCHES.md](docs/PATCHES.md) lists them all by area, with links; the report measures what they do.
+
+[Patches](docs/PATCHES.md) · [Report](https://perf.lomo.dev/notes/system-performance-workbench/) · [PDF](https://perf.lomo.dev/downloads/system-performance-workbench.pdf) · [Dependencies](#dependencies) · [Build and run](#build-and-run) · [Security](SECURITY.md) · [lomo.dev](https://lomo.dev) · [Work with us](https://lomo.dev/contact/)
 
 Lomina is [lomo.dev](https://lomo.dev)'s tuned fork of [Lamina](https://github.com/eddoursul/Lamina). It serves
 Qwen3.8-Flash-Next, a mixture-of-experts model with 125 billion parameters besides its per-layer embedding tables, as
 two or four full-context streams on a ThinkStation P920 announced in 2017, with an RTX 3090 (24 GB) and an RTX 3060
 (12 GB). Consumer cards, no NVLink between them. We measured it against llama.cpp on the same weights.
 
-**[Read the report](https://perf.lomo.dev/notes/system-performance-workbench/)** |
-[PDF](https://perf.lomo.dev/downloads/system-performance-workbench.pdf) |
-[All patches](docs/PATCHES.md) |
-[lomo.dev](https://lomo.dev) |
-[Work with us](https://lomo.dev/contact/)
+> **Built for workstation and server hardware, not desktop PCs.** Lomina is tuned for machines with two CPU sockets
+> and NUMA nodes, many memory channels, well over 100 GiB of RAM and dedicated NVIDIA GPUs with fixed power limits. The
+> tuning borrows practices from datacenter and telecom NFV (network functions virtualization) hosts: pinned
+> cores, NUMA-local memory, huge-page backing, GPU interrupts kept off the engine's cores and capped GPU power. It
+> cannot be expected to run optimally on a desktop PC. On a PC, start from upstream Lamina's defaults and measure each
+> switch before you keep it.
 
 [![One stream against llama.cpp --fit: decode speed and energy per output token](docs/figures/t45-llamacpp-ratios-wide.svg)](https://perf.lomo.dev/notes/system-performance-workbench/#against-llama-cpp)
 
@@ -54,7 +69,8 @@ both.
 67 commits on upstream Lamina commit
 [26052602](https://github.com/eddoursul/Lamina/commit/26052602f00aa4339fd5b26076e6e3a73a852b28), the engine the report
 measured, and three after the series: a format fix in a test tool that a CodeQL scan found, a log line, and docs
-brought up to date. Each one is listed, with a link, in [docs/PATCHES.md](docs/PATCHES.md). From commit 17 on, most
+brought up to date. Each one is listed, with a link, in [docs/PATCHES.md](docs/PATCHES.md). Later commits add this
+repository's checks and documents and change no engine code; one adds a missing `#include` to a test for GCC. From commit 17 on, most
 commit messages explain the change and why the output stays exact; the first 16 carry a subject line only.
 
 - **Exact math on both GPUs and the CPU.** Exact contracts for the Q6_K and Q8_0 expert layers of the 6-bit file, so an
@@ -166,19 +182,71 @@ from RAPL (each socket's package and DRAM) plus both GPUs' board power. Method a
 
 [![Q4 against Q6, suite by suite: every interval includes zero](docs/figures/a11-accuracy-q4-q6-wide.svg)](https://perf.lomo.dev/notes/system-performance-workbench/#same-output-measured-quality)
 
+## Security checks
+
+- **Public checks** on every push to `main` and every pull request: the Python tools' tests, the CPU batch scheduler
+  test built with GCC, and a TruffleHog secret scan of the new commits, and of the whole history once a week
+  ([public-checks.yml](.github/workflows/public-checks.yml)). The engine's build, the server tests and the GPU tests
+  need CUDA, a GPU or a model file, so they are not run here (CONTRIBUTING.md says how to run them).
+- **CodeQL** on every push to `main`, every pull request and once a week, with GitHub's security-extended queries over
+  the C/C++ host code (scanned without a build, which leaves out the CUDA files), the Python, the web UI's JavaScript
+  and the workflow files ([codeql.yml](.github/workflows/codeql.yml)).
+- **Dependabot** alerts on known vulnerabilities in the pinned Python packages and opens a fix when one is found, and
+  keeps the pinned GitHub Actions current. **Dependency review** checks pull requests for new vulnerable dependencies (GitHub runs it for public repositories).
+- Before publication: CodeQL with the same queries over the final code, Gitleaks and TruffleHog over the whole history,
+  and an independent review of the whole history for leaks. No real secrets: Gitleaks' 14 hits are a protocol field
+  name and a test's fake values, and TruffleHog found none. Against upstream's code, CodeQL found two new results, both
+  in Lomina's code: a format mismatch in a test tool, fixed in commit 68 ([docs/PATCHES.md](docs/PATCHES.md)), and a
+  test that writes its transcript to a path from an environment variable, which is intended. About 40 results in
+  upstream's code remain as upstream publishes them.
+- Report a vulnerability: [SECURITY.md](SECURITY.md).
+
+## Dependencies
+
+[LAMINA.md](LAMINA.md#what-you-need) has upstream's full list, with the other models it runs.
+
+**To build**
+
+- Linux with GCC. That is what we build and run on; upstream Lamina also builds on Windows with Visual Studio 2022's
+  C++ tools, but we have not tested Lomina there. The code is C++20.
+- The CUDA toolkit 13.0 or newer, and an NVIDIA driver for CUDA 13.
+- CMake 3.24 or newer and Ninja. Setup installs the versions `requirements-build.txt` pins (CMake 4.4.3, Ninja 1.13.2)
+  into its own Python environment.
+- Git to clone, and network access for the first build: setup fetches llama.cpp at the pinned commit `3cf03257`.
+- Python 3.10 or newer for setup. The tools and their tests use the packages pinned in `requirements.txt` (numpy,
+  PyYAML, tqdm), and `regex`.
+
+**To run it as the report did**
+
+- NVIDIA GPUs of compute capability 8.0 or newer. The report's box has an RTX 3090 and an RTX 3060 (compute 8.6).
+- A 64-bit x86 CPU with AVX2 (AVX-512 is used when present). Lomina's CPU kernel changes, the prefetching expert
+  kernels and the exact Q6_K row kernel, are in the AVX2 path; with `LAMINA_KQ_PREFETCH=1` the engine uses them on
+  AVX-512 CPUs too, as on the report's Xeons.
+- RAM for the expert arena, pinned while the model runs: 101.8 GiB for the 6-bit file, plus the system. The q6-quad
+  profile's far K/V tier pins about 10 GB more. The report's box has 754 GiB in 12 channels.
+- Unsloth's UD-Q6_K_XL GGUF of Qwen3.8-Flash-Next, 169.2 GB in six files. Setup does not download it.
+- An SSD: at every token the engine reads rows of the 6-bit file's 54.4 GB per-layer embedding table from the file.
+- Linux for the NUMA split and the huge pages. `LAMINA_ARENA_NUMA_SPLIT` needs exactly two NUMA nodes and uses plain
+  `mbind` system calls (no libnuma); `LAMINA_ARENA_HUGEPAGES` asks with `madvise`, so transparent huge pages must be
+  set to `always` or `madvise`.
+
 ## Build and run
 
-Lomina builds and runs like Lamina. [LAMINA.md](LAMINA.md), upstream's README, has the full steps; clone this
-repository instead of upstream.
+On Linux, from a clone:
 
 ```
 git clone https://github.com/lomolabs/lomina
 cd lomina
+./setup.sh --check
 ./setup.sh --model ud-q4_k_xl
 ```
 
-Setup builds the engine for this PC's GPUs and prepares the 4-bit model with a config and a launcher. Without
-`--model` it builds the engine only.
+`--check` says what the machine has and what is missing, and changes nothing on the system (`setup.sh` first makes
+its own Python environment, `.venv`). Setup then builds the engine for the machine's GPUs (`--cuda-archs 86` builds
+for RTX 30 cards), downloads the 4-bit model (112 GB) and writes a config and a launcher; without `--model` it builds
+the engine only. Setup installs no system software: the CUDA toolkit, GCC and Git
+come from your distribution or from NVIDIA. [docs/SETUP.md](docs/SETUP.md) has every option, and
+[LAMINA.md](LAMINA.md), upstream's README, the rest of the steps.
 
 Setup does not fetch the 6-bit file. Download Unsloth's UD-Q6_K_XL GGUF of Qwen3.8-Flash-Next yourself, copy the
 generated config, name the file after `--native` and give it a port of its own
@@ -194,7 +262,20 @@ block, for example:
 }
 ```
 
+Prepare the host the way the report did; it measures most of these steps:
+
+- Transparent huge pages on `madvise` or `always`: `cat /sys/kernel/mm/transparent_hugepage/enabled`.
+- Pin the server to a fixed set of cores, the same number on each socket, and keep other work off them, for example
+  with `taskset -c` or systemd's `CPUAffinity=`.
+- Keep the GPUs' interrupts off those cores, and set the GPUs' power limits with `nvidia-smi -pl`.
+- Keep the hardware prefetchers on.
+
 Batch slots for two or four streams: [docs/FLASH_BATCH.md](docs/FLASH_BATCH.md).
+
+**Tests.** `-DLAMINA_BUILD_TESTS=ON` builds the test suite; `ctest -L cpu` runs the tests that need no GPU, and `ctest`
+all of them on a machine with one. The tools' tests: `python -m unittest discover -s tools -p "test_*.py"`. The
+server's tests, `python -m unittest discover -s tests/server`, need a built server and `LAMINA_TEST_GGUF` naming a
+model file; without them most are skipped.
 
 ## Scope
 
@@ -208,7 +289,6 @@ and its contributors. Both are MIT-licensed. This repository starts from Lamina'
 [26052602](https://github.com/eddoursul/Lamina/commit/26052602f00aa4339fd5b26076e6e3a73a852b28), imported as one
 commit; Lamina's own history is in its repository, and [NOTICE](NOTICE) says what the import leaves out.
 [LICENSE](LICENSE) is upstream's file, unchanged. NOTICE also lists what Lomina adds and under which terms.
-Security reports: [SECURITY.md](SECURITY.md).
 
 ## About lomo.dev
 
