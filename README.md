@@ -2,19 +2,21 @@
 
 # Lomina
 
-Lamina, tuned on a two-socket workstation for workstation and server hardware: exact, full-context LLM serving,
-measured against llama.cpp.
+The [Strata](https://github.com/Niko1221/Strata) inference engine, tuned for workstation and server loads: exact, full-context LLM serving on a
+two-socket workstation, measured against llama.cpp.
 
 [![Checks](https://github.com/lomolabs/lomina/actions/workflows/public-checks.yml/badge.svg?branch=main)](https://github.com/lomolabs/lomina/actions/workflows/public-checks.yml)
 [![CodeQL](https://github.com/lomolabs/lomina/actions/workflows/codeql.yml/badge.svg?branch=main)](https://github.com/lomolabs/lomina/actions/workflows/codeql.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
-**Upstream Lamina + [67 engine patches](docs/PATCHES.md) + Linux performance tuning.** Each patch is one commit, and
+**Strata engine + Lamina fork + [67 engine patches](docs/PATCHES.md) + Linux performance tuning.** Each patch is one commit, and
 [docs/PATCHES.md](docs/PATCHES.md) lists them all by area, with links; the report measures what they do.
 
 [Patches](docs/PATCHES.md) · [Report](https://perf.lomo.dev/notes/system-performance-workbench/) · [PDF](https://perf.lomo.dev/downloads/system-performance-workbench.pdf) · [Dependencies](#dependencies) · [Build and run](#build-and-run) · [Security](SECURITY.md) · [lomo.dev](https://lomo.dev) · [Work with us](https://lomo.dev/contact/)
 
-Lomina is [lomo.dev](https://lomo.dev)'s tuned fork of [Lamina](https://github.com/eddoursul/Lamina). It serves
+[Strata](https://github.com/Niko1221/Strata), by Niko1221 and the Strata contributors, is the engine all of this stands on.
+[Lamina](https://github.com/eddoursul/Lamina) by Eddoursul is a fork of Strata, and Lomina is [lomo.dev](https://lomo.dev)'s
+fork of Lamina, tuned for workstation and server loads. It serves
 Qwen3.8-Flash-Next, a mixture-of-experts model with 125 billion parameters besides its per-layer embedding tables, as
 two or four full-context streams on a ThinkStation P920 announced in 2017, with an RTX 3090 (24 GB) and an RTX 3060
 (12 GB). Consumer cards, no NVLink between them. We measured it against llama.cpp on the same weights.
@@ -23,8 +25,8 @@ two or four full-context streams on a ThinkStation P920 announced in 2017, with 
 > and NUMA nodes, many memory channels, well over 100 GiB of RAM and dedicated NVIDIA GPUs with fixed power limits. The
 > tuning borrows practices from datacenter and telecom NFV (network functions virtualization) hosts: pinned
 > cores, NUMA-local memory, huge-page backing, GPU interrupts kept off the engine's cores and capped GPU power. It
-> cannot be expected to run optimally on a desktop PC. On a PC, start from upstream Lamina's defaults and measure each
-> switch before you keep it.
+> cannot be expected to run optimally on a desktop PC. On a PC, start from [Strata](https://github.com/Niko1221/Strata), made for consumer
+> hardware, or from upstream Lamina's defaults, and measure each switch before you keep it.
 
 [![One stream against llama.cpp --fit: decode speed and energy per output token](docs/figures/t45-llamacpp-ratios-wide.svg)](https://perf.lomo.dev/notes/system-performance-workbench/#against-llama-cpp)
 
@@ -285,7 +287,8 @@ does, but our switch settings come from that box. Measure on yours before you co
 ## Credits and license
 
 Lomina is a fork of Lamina by Eddoursul, which is a fork of [Strata](https://github.com/Niko1221/Strata) by Niko1221
-and its contributors. Both are MIT-licensed. This repository starts from Lamina's tree at commit
+and its contributors. Both are MIT-licensed. Strata is the engine underneath all three, and we thank Niko1221, the
+Strata contributors and Eddoursul for it. This repository starts from Lamina's tree at commit
 [26052602](https://github.com/eddoursul/Lamina/commit/26052602f00aa4339fd5b26076e6e3a73a852b28), imported as one
 commit; Lamina's own history is in its repository, and [NOTICE](NOTICE) says what the import leaves out.
 [LICENSE](LICENSE) is upstream's file, unchanged. NOTICE also lists what Lomina adds and under which terms.
