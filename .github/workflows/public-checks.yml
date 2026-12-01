@@ -1,0 +1,74 @@
+# Public checks: what runs without a GPU, the CUDA toolkit or a model file. The engine itself needs CUDA and an NVIDIA
+# GPU to build and test, and the server tests need a built server and a model (CONTRIBUTING.md). The secret scan covers the pushed commits on push, the pull request's commits on a pull
+# request, and the whole history on the weekly run.
+name: Public checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: "41 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: public-checks-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  python:
+    name: Python tools' tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install the pinned packages
+        run: python -m pip install -r requirements.txt regex==2026.2.28
+      - name: Compile every Python file
+        run: python -m compileall -q .
+      - name: Tools' tests
+        run: python -m unittest discover -s tools -p "test_*.py"
+
+  scheduler:
+    name: Batch scheduler test (CPU, GCC)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build
+        run: g++ -std=c++20 -O1 -g -Wall -Wextra -pthread -Iinclude tests/program/flash_batch_test.cpp src/program/serve_io.cpp -o flash_batch_test
+      - name: Run
+        run: ./flash_batch_test
+
+  secrets:
+    name: Secret scan (TruffleHog)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: TruffleHog
+        uses: trufflesecurity/trufflehog@4ef51f69ca6347aaa76a5e64a87eac9c0c909f71 # v3.100.1
+        with:
+          version: 3.100.1

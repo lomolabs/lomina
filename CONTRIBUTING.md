@@ -39,8 +39,10 @@ the issue when there is one. For a large change or a new default, open an issue 
 - **Tests.** The engine builds without warnings; the test suite builds with `-DLAMINA_BUILD_TESTS=ON` and runs with
   `ctest`. The server's and the tools' tests run from the clone's folder: `python -m unittest discover -s tests/server`
   (with `LAMINA_TEST_GGUF` naming a Flash-Next GGUF, its first shard: the server answers recorded requests on a mock
-  engine) and `python -m unittest discover -s tools -p "test_*.py"` (with `regex` installed). This repository has
-  no CI workflow: run the tests that need no GPU (`ctest -L cpu`), the tools' tests and the GPU tests yourself.
+  engine) and `python -m unittest discover -s tools -p "test_*.py"` (with `regex` installed). This repository's
+  public checks run the tools' tests, a CPU scheduler test and a secret scan, and CodeQL scans the C/C++ host
+  code, the Python and the JavaScript (`.github/workflows/`); the engine's build, `ctest -L cpu`, the server tests
+  and the GPU tests are for you to run.
 - **Docs** describe what is, not what changed: update the ones your change makes wrong.
 
 Report what you ran as passed, failed or not run, with the commands and the hardware. Never submit measurements,

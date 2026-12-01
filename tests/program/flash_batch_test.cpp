@@ -12,6 +12,7 @@
 #include <cassert>
 #include <cstdio>
 #include <map>
+#include <memory>
 #include <set>
 #include <fstream>
 #include <regex>

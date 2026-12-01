@@ -1,0 +1,8 @@
+# Dependabot keeps the pinned GitHub Actions current. Alerts and security updates for the Python packages in
+# requirements.txt and requirements-build.txt are on in the repository settings.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
