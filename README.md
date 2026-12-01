@@ -1,4 +1,4 @@
-<img src="docs/images/lomo-icon.png" alt="lomo.dev" width="64" height="64">
+<img src="docs/images/lomo-dev-mark.png" alt="lomo.dev" width="64" height="64">
 
 # Lomina
 
