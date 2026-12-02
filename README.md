@@ -2,8 +2,8 @@
 
 # Lomina
 
-The [Strata](https://github.com/Niko1221/Strata) inference engine, tuned for workstation and server loads: exact, full-context LLM serving on a
-two-socket workstation, measured against llama.cpp.
+Built on the [Strata](https://github.com/Niko1221/Strata) inference engine, tuned for workstation and server loads: exact, full-context LLM
+serving on a two-socket workstation, measured against llama.cpp.
 
 [![Checks](https://github.com/lomolabs/lomina/actions/workflows/public-checks.yml/badge.svg?branch=main)](https://github.com/lomolabs/lomina/actions/workflows/public-checks.yml)
 [![CodeQL](https://github.com/lomolabs/lomina/actions/workflows/codeql.yml/badge.svg?branch=main)](https://github.com/lomolabs/lomina/actions/workflows/codeql.yml)
