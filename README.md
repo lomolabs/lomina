@@ -26,7 +26,8 @@ two or four full-context streams on a ThinkStation P920 announced in 2017, with 
 > tuning borrows practices from datacenter and telecom NFV (network functions virtualization) hosts: pinned
 > cores, NUMA-local memory, huge-page backing, GPU interrupts kept off the engine's cores and capped GPU power. It
 > cannot be expected to run optimally on a desktop PC. On a PC, start from [Strata](https://github.com/Niko1221/Strata), made for consumer
-> hardware, or from upstream Lamina's defaults, and measure each switch before you keep it.
+> hardware, or from upstream Lamina's defaults; check which defaults trade exactness for speed, and measure each
+> switch before you keep it.
 
 [![One stream against llama.cpp --fit: decode speed and energy per output token](docs/figures/t45-llamacpp-ratios-wide.svg)](https://perf.lomo.dev/notes/system-performance-workbench/#against-llama-cpp)
 
@@ -152,8 +153,8 @@ effect.
 
 **The exactness rule.**
 
-- Temperature-0 output stays byte-identical by default. Every switch is off by default, and with a switch unset its
-  new code does not run.
+- Temperature-0 output stays byte-identical by default. Every switch is off by default, except `LAMINA_ADMIT_LOG` (an
+  admission log line under `--batch`, on by default), and with any other switch unset its new code does not run.
 - Placement and memory switches (huge pages, the NUMA split, the spare core, shared draft weights) change no value.
   Each expert row is still computed whole, and the host adds the rows in a fixed order.
 - Switches that compute the same values another way must give the same bits. `kq_parity` checks the prefetching CPU
@@ -225,7 +226,7 @@ from RAPL (each socket's package and DRAM) plus both GPUs' board power. Method a
   kernels and the exact Q6_K row kernel, are in the AVX2 path; with `LAMINA_KQ_PREFETCH=1` the engine uses them on
   AVX-512 CPUs too, as on the report's Xeons.
 - RAM for the expert arena, pinned while the model runs: 101.8 GiB for the 6-bit file, plus the system. The q6-quad
-  profile's far K/V tier pins about 12 GB more. The report's box has 754 GiB in 12 channels.
+  profile's far K/V tier pins about 10.7 GiB more. The report's box has 754 GiB in 12 channels.
 - Unsloth's UD-Q6_K_XL GGUF of Qwen3.8-Flash-Next, 169.2 GB in six files. Setup does not download it.
 - An SSD: at every token the engine reads rows of the 6-bit file's 54.4 GB per-layer embedding table from the file.
 - Linux for the NUMA split and the huge pages. `LAMINA_ARENA_NUMA_SPLIT` needs exactly two NUMA nodes and uses plain
@@ -287,8 +288,8 @@ does, but our switch settings come from that box. Measure on yours before you co
 ## Credits and license
 
 Lomina is a fork of Lamina by Eddoursul, which is a fork of [Strata](https://github.com/Niko1221/Strata) by Niko1221
-and its contributors. Both are MIT-licensed. Strata is the engine underneath all three, and we thank Niko1221, the
-Strata contributors and Eddoursul for it. This repository starts from Lamina's tree at commit
+and its contributors. Both are MIT-licensed. Strata is the engine underneath Lamina and Lomina; we thank Niko1221 and
+the Strata contributors for it, and Eddoursul for Lamina. This repository starts from Lamina's tree at commit
 [26052602](https://github.com/eddoursul/Lamina/commit/26052602f00aa4339fd5b26076e6e3a73a852b28), imported as one
 commit; Lamina's own history is in its repository, and [NOTICE](NOTICE) says what the import leaves out.
 [LICENSE](LICENSE) is upstream's file, unchanged. NOTICE also lists what Lomina adds and under which terms.
