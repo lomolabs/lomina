@@ -167,8 +167,8 @@ effect.
   rounding and stays out of our profiles.
 
 **Tests in the tree.** Lomina adds 22 test files under [tests/](tests/) and extends `tests/server/test_http.py`:
-CPU exactness tests (`exact_q6_test`, `rope_table_test`, `secondary_activation_test`), the K/V tiers (`kv_tier_test`,
-`kv_far_stage_test`, `kv_elastic_subset_test`, which need a GPU and exit with 77 without one), the batch scheduler
+CPU exactness tests (`exact_q6_test`, `rope_table_test`, `secondary_activation_test`), the K/V tiers and the elastic K/V
+(`kv_tier_test`, `kv_far_stage_test`, `kv_elastic_subset_test`, which need a GPU and exit with 77 without one), the batch scheduler
 with a recorded baseline (`flash_batch_test`, `flash_batch_combined_test`, `flash_batch_yield_test`), non-finite
 handling (`nan_recovery_test`, `nan_scan_test`, `nonfinite_retry_test`), the counters (`batch_stats_test`,
 `sel_stats_test`), the server's slot queue and admission order (`slot_queue_test`, `engine_queue_fifo_test`,
@@ -193,8 +193,8 @@ from RAPL (each socket's package and DRAM) plus both GPUs' board power. Method a
 - **CodeQL** on every push to `main`, every pull request and once a week, with GitHub's security-extended queries over
   the C/C++ host code (scanned without a build, which leaves out the CUDA files), the Python, the web UI's JavaScript
   and the workflow files ([codeql.yml](.github/workflows/codeql.yml)).
-- **Dependabot** alerts on known vulnerabilities in the pinned Python packages and opens a fix when one is found, and
-  keeps the pinned GitHub Actions current. **Dependency review** checks pull requests for new vulnerable dependencies (GitHub runs it for public repositories).
+- **Dependabot** alerts on known vulnerabilities in the Python packages of requirements.txt and requirements-build.txt
+  and opens a fix when one is found (repository settings), and keeps the pinned GitHub Actions current. **Dependency review** checks pull requests for new vulnerable dependencies (GitHub runs it for public repositories).
 - Before publication: CodeQL with the same queries over the final code, Gitleaks and TruffleHog over the whole history,
   and an independent review of the whole history for leaks. No real secrets: Gitleaks' 14 hits are a protocol field
   name and a test's fake values, and TruffleHog found none. Against upstream's code, CodeQL found two new results, both
@@ -225,7 +225,7 @@ from RAPL (each socket's package and DRAM) plus both GPUs' board power. Method a
   kernels and the exact Q6_K row kernel, are in the AVX2 path; with `LAMINA_KQ_PREFETCH=1` the engine uses them on
   AVX-512 CPUs too, as on the report's Xeons.
 - RAM for the expert arena, pinned while the model runs: 101.8 GiB for the 6-bit file, plus the system. The q6-quad
-  profile's far K/V tier pins about 10 GB more. The report's box has 754 GiB in 12 channels.
+  profile's far K/V tier pins about 12 GB more. The report's box has 754 GiB in 12 channels.
 - Unsloth's UD-Q6_K_XL GGUF of Qwen3.8-Flash-Next, 169.2 GB in six files. Setup does not download it.
 - An SSD: at every token the engine reads rows of the 6-bit file's 54.4 GB per-layer embedding table from the file.
 - Linux for the NUMA split and the huge pages. `LAMINA_ARENA_NUMA_SPLIT` needs exactly two NUMA nodes and uses plain

@@ -1,7 +1,7 @@
 # Lomina's patches
 
 Lomina is upstream Lamina plus these 67 commits, the engine the report measured, and three after the series: a
-format fix in a test tool that a CodeQL scan found, a log line, and docs brought up to date. Each switch is an environment variable and is off by default; with
+format fix in a test tool that a CodeQL scan found, a log line, and docs brought up to date. Each environment switch is off by default; with
 a switch unset, its new code does not run. From commit 17 on, most commit messages explain the change and why the
 output stays exact.
 

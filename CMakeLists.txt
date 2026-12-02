@@ -877,7 +877,7 @@ if(TARGET cpp-httplib AND TARGET ggml-base)
   endif()
 endif()
 
-# The tests that need no GPU (nor a CUDA driver): `ctest -L cpu`, what CI runs (.github/workflows/build.yml)
+# The tests that need no GPU (nor a CUDA driver): `ctest -L cpu`
 if(LAMINA_BUILD_TESTS)
   foreach(_t suffix_drafter_test bf16_bits_test tool_args_test pool_stress expert_multi_test iq_avx2_parity exact_q6_test rope_table_test
              q8k_quant_parity kq_parity numa_test draft_pass_test adaptive_policy_test expert_profile_save_test prompt_cache_spread_test
