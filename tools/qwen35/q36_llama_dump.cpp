@@ -13,7 +13,9 @@
 //   --prompt is tokenized with special tokens parsed and no BOS added (Qwen adds none).
 #include "llama.h"
 #include "ggml-backend.h"
+#include "ggml-cpu.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -30,10 +32,35 @@ struct Capture {
 bool on_tensor(struct ggml_tensor* t, bool ask, void* user) {
     auto* c = (Capture*) user;
     const char* name = ggml_get_name(t);
-    if (std::strncmp(name, "l_out-", 6) != 0) return ask ? false : true;
+    // LAMINA_DUMP_NAMES="a,b,..." + LAMINA_DUMP_DIR: every evaluation of a tensor of those names (f32), to
+    // DIR/<name>.<k>.f32 in order (the port's layer-level comparisons)
+    static const char* names = std::getenv("LAMINA_DUMP_NAMES");
+    static const char* ddir = std::getenv("LAMINA_DUMP_DIR");
+    if (names && ddir) {
+        const std::string list = std::string(",") + names + ",", key = std::string(",") + name + ",";
+        if (list.find(key) != std::string::npos) {
+            if (ask) return true;
+            static std::map<std::string, int> seen;
+            const int k = seen[name]++;
+            if (t->type == GGML_TYPE_F32) {
+                std::vector<float> v((size_t) ggml_nelements(t));
+                if (ggml_is_contiguous(t)) ggml_backend_tensor_get(t, v.data(), 0, ggml_nbytes(t));
+                const std::string path = std::string(ddir) + "/" + name + "." + std::to_string(k) + ".f32";
+                if (FILE* f = std::fopen(path.c_str(), "wb")) {
+                    std::fwrite(v.data(), 4, v.size(), f);
+                    std::fclose(f);
+                }
+            }
+            return true;
+        }
+    }
+    // Qwen3.6: "l_out-N" [n_embd, T]; Qwen4 (qwen4exp): "l_last-N", the hyper-connection residual [n_embd, hc, T]
+    // (c->n_embd is then n_embd * hc, llama_model_n_embd_out)
+    const bool hc = std::strncmp(name, "l_last-", 7) == 0;
+    if (!hc && std::strncmp(name, "l_out-", 6) != 0) return ask ? false : true;
     if (ask) return true;
-    const int il = std::atoi(name + 6);
-    if (t->type != GGML_TYPE_F32 || t->ne[0] != c->n_embd) return true;
+    const int il = std::atoi(name + (hc ? 7 : 6));
+    if (t->type != GGML_TYPE_F32 || t->ne[0] * (hc ? t->ne[1] : 1) != c->n_embd) return true;
     std::vector<float>& v = c->layers[il];
     v.resize((size_t) ggml_nelements(t));
     ggml_backend_tensor_get(t, v.data(), 0, ggml_nbytes(t));
@@ -75,6 +102,17 @@ int main(int argc, char** argv) {
     llama_backend_init();
     llama_model_params mp = llama_model_default_params();
     mp.n_gpu_layers = ngl;
+    // Qwen4: the PLE n-gram table (per_layer_token_embd, 11.5 GB at IQ4_NL) stays in host memory, as Unsloth runs it
+    // (-ot per_layer_token_embd=CPU); without the override -ngl 99 would place it in VRAM
+    static const llama_model_tensor_buft_override cpu_ple[] = {{"per_layer_token_embd", ggml_backend_cpu_buffer_type()},
+                                                               {nullptr, nullptr}};
+    // LAMINA_DUMP_CPU_MOE: the routed experts in host memory too, computed by llama.cpp's CPU backend (llama-server
+    // --cpu-moe, Unsloth's single-GPU setup for this model)
+    static const llama_model_tensor_buft_override cpu_moe[] = {{"per_layer_token_embd", ggml_backend_cpu_buffer_type()},
+                                                               {"\\.ffn_(up|down|gate|gate_up)_(ch|)exps", ggml_backend_cpu_buffer_type()},
+                                                               {nullptr, nullptr}};
+    if (std::getenv("LAMINA_DUMP_PLE_GPU") == nullptr) mp.tensor_buft_overrides = cpu_ple;
+    if (std::getenv("LAMINA_DUMP_CPU_MOE") != nullptr) mp.tensor_buft_overrides = cpu_moe;
     llama_model* mdl = llama_model_load_from_file(model.c_str(), mp);
     if (!mdl) { std::fprintf(stderr, "cannot load %s\n", model.c_str()); return 1; }
     const llama_vocab* vocab = llama_model_get_vocab(mdl);
@@ -88,7 +126,7 @@ int main(int argc, char** argv) {
         ids.resize(n);
     }
     Capture cap;
-    cap.n_embd = llama_model_n_embd(mdl);
+    cap.n_embd = std::getenv("LAMINA_DUMP_HC") ? llama_model_n_embd_out(mdl) : llama_model_n_embd(mdl);
     cap.n_layer = llama_model_n_layer(mdl);
     llama_context_params cp = llama_context_default_params();
     // LAMINA_DUMP_CTX: a smaller context / batch (the parity sequences are a few hundred tokens) for a file whose
@@ -96,7 +134,11 @@ int main(int argc, char** argv) {
     const char* cx = std::getenv("LAMINA_DUMP_CTX");
     const int nctx = cx ? std::atoi(cx) : 4096;
     cp.n_ctx = nctx;
-    cp.n_batch = cp.n_ubatch = nctx;
+    cp.n_batch = nctx;
+    // a long prompt in micro-batches of at most 2048 (LAMINA_DUMP_UBATCH): one batch of 16K would need a compute buffer
+    // the RTX 3060 does not have; the results are the same ubatch for ubatch as llama-server's default
+    const char* ub = std::getenv("LAMINA_DUMP_UBATCH");
+    cp.n_ubatch = std::min(nctx, ub ? std::atoi(ub) : 2048);
     cp.op_offload = ngl > 0;   // --ngl 0 is the CPU backend: no prompt matmuls offloaded to a GPU either
     cp.cb_eval = on_tensor;
     cp.cb_eval_user_data = &cap;
