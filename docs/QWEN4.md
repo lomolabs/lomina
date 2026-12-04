@@ -68,17 +68,20 @@ differently from a single token's, so the greedy text with drafts can drift from
 
 ## Speed
 
-One stream, the same file, the same 16 CPU cores and GPU power caps, an RTX 3090 and an RTX 3060 in one workstation.
-Temperature 0, two short prompts, up to 512 output tokens, median tok/s:
+One stream, the same file, the same 16 CPU cores and GPU power caps (RTX 3090 at 320 W, RTX 3060 at 140 W), one
+workstation, a 32K context. Temperature 0, two short prompts, up to 512 output tokens, median tok/s:
 
-| Setup | Lomina, MTP drafts | Lomina, no drafts | llama.cpp, Unsloth's setup with MTP drafts | llama.cpp `--fit` |
+| Setup | Lomina, MTP drafts | Lomina, no drafts | llama.cpp, Unsloth's setup with MTP drafts | llama.cpp, no drafts (both GPUs: all layers on GPU, a 6:30 split; one GPU: `--fit`) |
 | --- | ---: | ---: | ---: | ---: |
 | Both GPUs | 158.3 | 110.0 | 101.9 | 99.1 |
 | RTX 3090 alone | 153.8 | 104.6 | 102.4 | 84.3 |
 | RTX 3060 alone | 64.3 | 49.8 | 36.1 | 28.0 |
 
 - After a 32K-token prompt, both GPUs: 143.9 tok/s with drafts against 105.1 for llama.cpp in Unsloth's setup.
-- One GPU reads prompts 2.8x to 6.7x faster than Unsloth's setup, which computes the prompt's experts on the CPU.
-- On both GPUs, llama.cpp `--fit` reads long prompts faster: 3,983 against 2,906 tok/s at 32K.
+- On one GPU, Lomina reads 2K-32K prompts 2.8x to 6.7x faster than Unsloth's setup, which computes the prompt's
+  experts on the CPU; llama.cpp `--fit` on the RTX 3090 alone reads them faster than Lomina (2,920 against 2,204 tok/s
+  at 32K).
+- On both GPUs, llama.cpp with all layers on GPU reads prompts faster from 4K up: 3,983 against 2,906 tok/s at 32K.
+- Set up for the full 262,144-cell context (both GPUs, no drafts), Lomina decodes 99.8 tok/s, about even with llama.cpp.
 - Sampled decode is about even: the drafts run at temperature 0 only.
 - The RTX 3060 alone reached 84 C in our case under long runs; two of its runs stopped at that limit.
