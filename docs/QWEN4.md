@@ -63,8 +63,10 @@ llama.cpp CUDA over all 248,320 tokens. llama.cpp's own CPU-against-CUDA value i
 
 Both GPUs, `--layer-split 5,35`. With MTP drafts the greedy output equals the output without them, token for token,
 on the same layer split. A different split changes the bits (kernels tuned per card add in another order), so keep
-the split fixed when comparing outputs. With experts on the CPU (one GPU), a verify window's CPU products round
-differently from a single token's, so the greedy text with drafts can drift from the text without them.
+the split fixed when comparing outputs. With experts on the CPU (one GPU), the hottest experts move into VRAM as
+requests run and a near-tie can round differently on the CPU and the GPU, so temperature-0 output is not reproducible
+run to run there (with or without drafts); KL against llama.cpp stays near its floor (0.51-1.15x). On both GPUs every
+expert is in VRAM and repeated temperature-0 answers are byte-identical.
 
 ## Speed
 
