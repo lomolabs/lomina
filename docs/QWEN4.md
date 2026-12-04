@@ -38,7 +38,8 @@ Point the server config's `--native` at the first shard; the second shard is fou
 - For the full 262,144-cell context with f16 K/V, both cards fit with `--layer-split 12,28 --chunk 1024`.
 - One GPU: give only `--main-gpu`; the routed experts that do not fit in VRAM run on the CPU (`--cpu-threads N`) and
   the hottest ones move into VRAM as requests run.
-- One session per engine on this path: the batch slots (`parallel` > 1) are not ported to Qwen4.
+- One session per engine on this path: the batch slots (`parallel` > 1) are not ported to Qwen4. With `max_queue`,
+  waiting requests get the engine in arrival order; a client that leaves while waiting gives its place up.
 
 ## Accuracy
 

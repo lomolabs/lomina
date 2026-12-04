@@ -541,32 +541,54 @@ void Service::run_inner(const std::vector<int32_t>& ids, bool thinking, const js
         if (!emb.empty()) std::remove(emb.c_str());
     };
     std::unique_lock<std::timed_mutex> turn(fifo_, std::defer_lock);
+    // the single turn goes to the waiters in arrival order (a ticket each, see Service::take_ticket)
+    std::optional<uint64_t> ticket;
+    auto leave_queue = [&] {
+        if (ticket) drop_ticket(*ticket);
+        ticket.reset();
+    };
+    struct TicketGuard {   // any other way out of the wait also hands the front on
+        Service* svc;
+        std::optional<uint64_t>& t;
+        ~TicketGuard() {
+            if (t) svc->drop_ticket(*t);
+        }
+    } ticket_guard{this, ticket};
     try {
         if (!par) {
             // #1619: a request waiting for the single turn sends a keep-alive every QUEUE_BEAT_S; a client that left
             // while queued gives its place up
+            ticket = take_ticket();
             while (!turn.owns_lock()) {
                 if (cancel.is_set()) throw QueueCancelled("the client disconnected while waiting for the engine");
                 const double left = deadline ? *deadline - mono_s() : kQueueBeatS;
                 if (left <= 0) throw QueueWaitExpired("the inference queue wait deadline expired; retry later");
-                if (turn.try_lock_for(std::chrono::duration<double>(std::min(kQueueBeatS, left)))) {
+                const double beat = std::min(kQueueBeatS, left);
+                const auto t0 = std::chrono::steady_clock::now();
+                const bool front = wait_front(*ticket, beat);
+                const double spent = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                if (front && turn.try_lock_for(std::chrono::duration<double>(std::max(0.0, beat - spent)))) {
+                    leave_queue();   // the turn is held: the next waiter becomes the front
                     if (cancel.is_set()) throw QueueCancelled("the client disconnected while waiting for the engine");
                     if (deadline && mono_s() >= *deadline)
                         throw QueueWaitExpired("the inference queue wait deadline expired; retry later");
                 } else if (!sink("ping", nullptr, nullptr)) {
                     leaving = true;
+                    leave_queue();
                     outer_finally();
                     return;
                 }
             }
         }
     } catch (const QueueCancelled&) {
+        leave_queue();
         if (turn.owns_lock()) turn.unlock();
         outer_finally();
         sink("done", json{{"finish", "cancel"}, {"completion_tokens", 0}, {"reused", 0}, {"timings", nullptr},
                           {"reasoning_tokens", 0}, {"reasoning_recoveries", 0}}, nullptr);
         return;
     } catch (const QueueWaitExpired&) {
+        leave_queue();
         if (turn.owns_lock()) turn.unlock();
         {
             std::lock_guard<std::mutex> lk(status_mu);

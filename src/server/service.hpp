@@ -195,6 +195,35 @@ private:
     double rate_of(const json& s, const std::deque<std::pair<double, int64_t>>& rt);
 
     std::timed_mutex fifo_;
+    // the single turn's waiters in arrival order (one session, no batch slots): a ticket each; only the front ticket
+    // contends for fifo_, and it hands the front on once it holds the turn or leaves; a waiter that leaves before its
+    // turn is skipped.  (fifo_ alone was a polled timed mutex: the waiter whose poll landed first won.)
+    std::mutex tk_mu_;
+    std::condition_variable tk_cv_;
+    uint64_t tk_next_ = 0, tk_front_ = 0;
+    std::set<uint64_t> tk_gone_;
+    uint64_t take_ticket() {
+        std::lock_guard<std::mutex> lk(tk_mu_);
+        return tk_next_++;
+    }
+    /// the ticket's holder has the turn, or leaves the queue
+    void drop_ticket(uint64_t t) {
+        {
+            std::lock_guard<std::mutex> lk(tk_mu_);
+            if (t == tk_front_) {
+                ++tk_front_;
+                while (tk_gone_.erase(tk_front_)) ++tk_front_;
+            } else {
+                tk_gone_.insert(t);
+            }
+        }
+        tk_cv_.notify_all();
+    }
+    /// true once the ticket is at the front; false after waiting `wait` seconds without reaching it
+    bool wait_front(uint64_t t, double wait) {
+        std::unique_lock<std::mutex> lk(tk_mu_);
+        return tk_cv_.wait_for(lk, std::chrono::duration<double>(wait), [&] { return tk_front_ == t; });
+    }
     std::map<const json*, std::pair<json*, std::deque<std::pair<double, int64_t>>*>> live_reqs_;
     std::thread idle_thread_;
     std::atomic<bool> stopping_{false};
