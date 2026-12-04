@@ -6,6 +6,7 @@
 #include "lamina/artifact/gguf_split.hpp"
 #if defined(LAMINA_HAVE_QWEN35)
 #include "lamina/artifact/gguf_reader.hpp"
+#include "lamina/core/family_layout.hpp"
 #include "lamina/qwen35/engine.hpp"
 #endif
 #include "lamina/program/engine.hpp"
@@ -1284,6 +1285,7 @@ constexpr int kNotQwen35 = -1;
 int qwen35_switch(int argc, char** argv) {
     std::string model, main_gpu = "0", second;
     lamina::ModelFamily family = lamina::ModelFamily::Unknown;
+    const char* title = nullptr;   // the model's name for the message (Qwen4: not its family's Flash-Next)
     std::vector<char*> rest{argv[0]};
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--main-gpu") == 0 && i + 1 < argc) {
@@ -1302,7 +1304,16 @@ int qwen35_switch(int argc, char** argv) {
     try {
         const lamina::GgufFile meta(lamina::gguf_split_paths(model).front());
         family = lamina::model_family(meta);
-        if (family != lamina::ModelFamily::Qwen35Moe && family != lamina::ModelFamily::Qwen35) return kNotQwen35;
+        // Qwen4-35B-A3B (qwen4exp of another shape than Flash-Next's compiled one) runs on this path too
+        bool q4x = false;
+        if (family == lamina::ModelFamily::Qwen4Exp) {
+            lamina::core::ModelGeometry g;
+            int64_t top_k = 0;
+            std::string gerr;
+            q4x = lamina::core::geometry_from_gguf(meta, g, top_k, gerr) && !lamina::core::compiled_geometry_mismatch(g).empty();
+        }
+        if (family != lamina::ModelFamily::Qwen35Moe && family != lamina::ModelFamily::Qwen35 && !q4x) return kNotQwen35;
+        if (q4x) title = "Qwen4-35B-A3B";
     } catch (const std::exception&) {
         return kNotQwen35;   // not readable here: the engine below says why
     }
@@ -1356,7 +1367,7 @@ int qwen35_switch(int argc, char** argv) {
         rest.push_back(flag.data());
         rest.push_back(list.data());
     }
-    std::fprintf(stderr, "lamina: %s (%s) on GPU %d, %s%s%s\n", lamina::model_family_title(family),
+    std::fprintf(stderr, "lamina: %s (%s) on GPU %d, %s%s%s\n", title ? title : lamina::model_family_title(family),
                  lamina::model_family_arch(family), dev, gpus[(size_t) dev].name.c_str(),
                  more.empty() ? "" : "; a layer split may add ", more.c_str());
     return lamina::qwen35::run((int) rest.size(), rest.data());

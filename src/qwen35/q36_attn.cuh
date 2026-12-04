@@ -99,7 +99,8 @@ __device__ __forceinline__ void q8_store(__half* dst, const Q8Stage& s) {
 template <int G, bool Q8>
 __global__ void __launch_bounds__(256) k_fa_prompt(const float* __restrict__ q, const __half* __restrict__ kc,
                                                    const __half* __restrict__ vc, const float* __restrict__ gate,
-                                                   float* __restrict__ out, int T, int H, int ctx, int p0, float scale) {
+                                                   float* __restrict__ out, int T, int H, int ctx, int p0, float scale,
+                                                   const uint32_t* __restrict__ sel = nullptr, int sel_words = 0) {
     constexpr int TT = kRows / G;   // tokens a block
     extern __shared__ __align__(16) unsigned char fa_raw[];
     FaSmem& sm = *reinterpret_cast<FaSmem*>(fa_raw);
@@ -187,8 +188,11 @@ __global__ void __launch_bounds__(256) k_fa_prompt(const float* __restrict__ q, 
 #pragma unroll
             for (int e = 0; e < 2; ++e) {
                 const int cell = base + nc0 + 8 * n + 2 * tig + e;
-                s[n][e] = cell <= posA ? s[n][e] * scale : -INFINITY;
-                s[n][2 + e] = cell <= posB ? s[n][2 + e] * scale : -INFINITY;
+                // QSA: the token's selected cells only (q4x_kernels.cuh k_idx_select)
+                const bool onA = !sel || (okA && ((sel[(size_t) tA * sel_words + (cell >> 5)] >> (cell & 31)) & 1u));
+                const bool onB = !sel || (okB && ((sel[(size_t) tB * sel_words + (cell >> 5)] >> (cell & 31)) & 1u));
+                s[n][e] = cell <= posA && onA ? s[n][e] * scale : -INFINITY;
+                s[n][2 + e] = cell <= posB && onB ? s[n][2 + e] * scale : -INFINITY;
                 xA = fmaxf(xA, s[n][e]);
                 xB = fmaxf(xB, s[n][2 + e]);
             }

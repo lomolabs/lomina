@@ -73,10 +73,13 @@ inline bool geometry_from_gguf(const lamina::GgufFile& meta, ModelGeometry& g, i
         g.hc = g.hc_lr = 0;                 // a plain pre-norm residual
         g.idx_q_heads = g.idx_key_dim = 0;  // dense attention, no sparse indexer
     } else {
+        // Qwen4-35B-A3B carries its MTP block in the file (blk.40); Flash-Next's published files carry no such key
+        num("nextn_predict_layers", g.n_mtp_layers);
         num("hyper_connection.count", g.hc);
         num("hyper_connection.low_rank", g.hc_lr);
         num("attention.indexer.head_count", g.idx_q_heads);
         num("attention.indexer.key_length", g.idx_key_dim);
+        num("attention.indexer.top_k", g.idx_top_k);
     }
     g.n_layers = block_count - g.n_mtp_layers;
     g.ssm_conv_channels = 2 * g.ssm_state_size * g.ssm_k_heads + g.ssm_value_dim;

@@ -883,6 +883,17 @@ inline std::string check_architecture(const GgufFile& f) {
     const ModelFamily family = model_family_from_arch(arch->s);
     if (family == ModelFamily::Qwen35Moe) return check_architecture_qwen35(f, "qwen35moe", true);
     if (family == ModelFamily::Qwen35) return check_architecture_qwen35(f, "qwen35", false);
+    if (family == ModelFamily::Qwen4Exp) {
+        // Qwen4-35B-A3B: qwen4exp at another width than Flash-Next's compiled one.  The Qwen3.6 path (src/qwen35) runs
+        // it and checks its shape there, so here: every key its geometry is read from, as for qwen35moe
+        const MetaValue* e = f.get("qwen4exp.embedding_length");
+        if (e && e->is_num() && (int64_t) e->u != core::ModelGeometry{}.n_embd) {
+            std::string err = check_architecture_qwen35(f, "qwen4exp", true);
+            for (const char* k : {"qwen4exp.hyper_connection.count", "qwen4exp.hyper_connection.low_rank"})
+                if (err.empty() && !f.get(k)) err = std::string("missing ") + k;
+            return err;
+        }
+    }
     core::ModelGeometry g;   // anything else is refused by name by read_geometry
     std::string err = read_geometry(f, g);
     if (err.empty()) err = geometry_unsupported(g);

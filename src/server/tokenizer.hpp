@@ -74,6 +74,8 @@ private:
     std::vector<Literal> lits_;
     std::array<std::vector<uint32_t>, 256> by_first_;   ///< lits_ by their first byte, longest first
     std::unordered_map<uint64_t, std::pair<int32_t, int32_t>> merges_;   ///< (left, right) -> (rank, merged id)
+    bool ignore_merges_ = false;                                         ///< pre "qwen4": a whole piece that is a token
+    std::unordered_map<std::string, int32_t> whole_;                     ///< ... its bytes -> id (ignore_merges only)
     std::array<int32_t, 256> byte_token_{};    ///< a byte's single-symbol token
     size_t max_special_len_ = 1;
     std::string regex_;                        ///< the pre-tokenizer's pattern (llama.cpp's for `pre`)

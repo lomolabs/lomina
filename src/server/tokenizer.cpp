@@ -106,8 +106,11 @@ std::unique_ptr<Tokenizer> Tokenizer::from_gguf(const std::string& path) {
     auto t = std::make_unique<Tokenizer>();
     t->pre = str("tokenizer.ggml.pre");
     if (t->pre.empty()) t->pre = "qwen35";
-    if (t->pre != "qwen35" && t->pre != "qwen2" && t->pre != "qwen3")
+    if (t->pre != "qwen35" && t->pre != "qwen2" && t->pre != "qwen3" && t->pre != "qwen4")
         throw std::runtime_error(path + ": the pre-tokenizer '" + t->pre + "' is not one this server runs");
+    // qwen4 (Qwen4-35B-A3B): qwen35's split, tiktoken-encoded - a piece that is a token is that token, unmerged
+    // (llama.cpp: tokenizer_pre "qwen4" -> LLAMA_VOCAB_PRE_TYPE_QWEN35 with ignore_merges)
+    t->ignore_merges_ = t->pre == "qwen4";
     t->regex_ = kQwen35Regex;
     t->chat_template = str("tokenizer.chat_template");
     t->architecture = str("general.architecture");
@@ -158,6 +161,8 @@ std::unique_ptr<Tokenizer> Tokenizer::from_gguf(const std::string& path) {
         if (!alphabet_to_bytes(texts[i], raw)) {
             if (types[i] == 3 || types[i] == 4) raw = texts[i];
             else raw.clear();   // not decodable: such a token decodes to nothing (none in these vocabularies)
+        } else if (t->ignore_merges_) {
+            t->whole_.emplace(raw, (int32_t) i);   // the piece -> token table of ignore_merges (the first id of a text)
         }
         t->bytes_[i] = raw;
     }
@@ -209,6 +214,13 @@ const std::string& Tokenizer::token_bytes(int32_t id) const {
 }
 
 void Tokenizer::bpe(const std::string& piece, std::vector<int32_t>& out) const {
+    if (ignore_merges_) {
+        const auto it = whole_.find(piece);
+        if (it != whole_.end()) {
+            out.push_back(it->second);
+            return;
+        }
+    }
     const size_t n = piece.size();
     std::vector<int32_t> parts(n);
     for (size_t i = 0; i < n; ++i) parts[i] = byte_token_[(unsigned char) piece[i]];

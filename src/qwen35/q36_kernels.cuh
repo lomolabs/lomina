@@ -14,6 +14,7 @@
 #include <cfloat>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 
 namespace q36k {
 
@@ -149,11 +150,27 @@ inline void launch_q8_rows_t(const void* w, const half* dpl, const void* x, floa
                                                                                     static_cast<const QB*>(x), y, nb, n_out);
 }
 
+/// The grid's warp cap for k_q8_rows (a grid-stride loop over the rows beyond; each row is one warp's dot whatever the cap:
+/// the same rows, the same sums).  gfx1201: 1024 (a 2048-row product took 21 us as 2048 warps and 5.2 us as 1024).  CUDA:
+/// 8192 (RTX 3090 + 3060, Qwen4-35B-A3B decode: 112 tok/s vs 108 at 1024, logits byte-identical; a 1024-warp grid is 128
+/// blocks on the 3090's 82 SMs).  LAMINA_Q36_Q8_MAXW overrides it.
+inline int q8_max_warps() {
+    static const int v = [] {
+        const char* e = std::getenv("LAMINA_Q36_Q8_MAXW");
+        const int n = e ? std::atoi(e) : 0;
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+        return n >= 64 ? n : 1024;
+#else
+        return n >= 64 ? n : 8192;
+#endif
+    }();
+    return v;
+}
+
 template <int NC, int NJ, bool PK>
-/// At most 1024 warps in the grid, a grid-stride loop over the rows beyond: a 2048-row product took 21 us on gfx1201 as 2048 warps and
-/// 5.2 us as 1024 (a grid above 32768 threads is several times slower there; the same rows, the same sums).
+/// At most q8_max_warps() warps in the grid, a grid-stride loop over the rows beyond.
 inline void launch_q8_rows(const void* w, const half* dpl, const void* x, float* y, int nb, int n_out, cudaStream_t s) {
-    launch_q8_rows_t<NC, NJ, PK>(w, dpl, x, y, nb, n_out, 8, 1024, s);
+    launch_q8_rows_t<NC, NJ, PK>(w, dpl, x, y, nb, n_out, 8, q8_max_warps(), s);
 }
 
 /// The shared expert's gate and up products and SwiGLU + q8_1 in one launch: 32 rows (one q8_1 block of h) per 1024-thread

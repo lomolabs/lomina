@@ -34,6 +34,7 @@
 #include "lamina/program/serve_io.hpp"
 #include "q36_attn.cuh"
 #include "q36_kernels.cuh"
+#include "q4x_kernels.cuh"
 #if defined(LAMINA_Q36_CPU_POOL)
 #include "lamina/kernels/cpu/native_expert.hpp"
 #include "lamina/kernels/cpu/pool.hpp"
@@ -315,6 +316,10 @@ struct RowSel {
     const int32_t* delta = nullptr;  // device [T]
     __half* const* kc = nullptr;     // device [n_sessions]: this layer's K / V base of each session (FP16 or q8_0 rows)
     __half* const* vc = nullptr;
+    // Qwen4's QSA selection (q4x_kernels.cuh k_idx_select): bit c of sel[row * sel_words + c / 32] set when the row
+    // attends to cell c; null: every cell up to the row's position
+    const uint32_t* sel = nullptr;
+    int sel_words = 0;
 };
 
 /// K and V in q8_0 (--kv q8_0): a KV head's cell is a row of its 256 values in int8, then its eight 32-value blocks'
@@ -457,6 +462,16 @@ __global__ void __launch_bounds__(256) k_attn_dec(const float* q, const __half* 
     }
     for (int base = p0; base < end; base += kAttnTile) {
         const int n = min(kAttnTile, end - base);
+        uint32_t selw[NR];   // QSA: the rows' selected cells of this tile (kAttnTile == 32, tiles 32-aligned)
+        if (rs.sel) {
+            uint32_t any = 0u;
+#pragma unroll
+            for (int r = 0; r < NR; ++r) {
+                selw[r] = rs.sel[(size_t) (r0 + r) * rs.sel_words + (base >> 5)];
+                any |= selw[r];
+            }
+            if (any == 0u) continue;   // no row attends to these cells: skip their K / V
+        }
         __syncthreads();   // the last tile's V is read (and the queries written)
         widen(kb, base, n);
         __syncthreads();
@@ -475,7 +490,8 @@ __global__ void __launch_bounds__(256) k_attn_dec(const float* q, const __half* 
         // the tile's scores into each row's running max, sum and accumulator (online softmax)
 #pragma unroll
         for (int r = 0; r < NR; ++r) {
-            const float sv = lane < n && base + lane <= pos[r] ? s[r] * scale : -INFINITY;
+            const bool on = !rs.sel || ((selw[r] >> lane) & 1u);
+            const float sv = lane < n && base + lane <= pos[r] && on ? s[r] * scale : -INFINITY;
             const float mn = fmaxf(m[r], warp_max(sv));
             const float alpha = mn == -INFINITY ? 1.f : expf(m[r] - mn);
             const float p = sv == -INFINITY ? 0.f : expf(sv - mn);
@@ -525,7 +541,8 @@ constexpr AttnDec kAttnDec[2][8] = {
      k_attn_dec<6, false>, k_attn_dec<7, false>, k_attn_dec<8, false>},
     {k_attn_dec<1, true>, k_attn_dec<2, true>, k_attn_dec<3, true>, k_attn_dec<4, true>, k_attn_dec<5, true>,
      k_attn_dec<6, true>, k_attn_dec<7, true>, k_attn_dec<8, true>}};
-using FaPrompt = void (*)(const float*, const __half*, const __half*, const float*, float*, int, int, int, int, float);
+using FaPrompt = void (*)(const float*, const __half*, const __half*, const float*, float*, int, int, int, int, float,
+                         const uint32_t*, int);
 // [q8_0 K / V][query heads a KV head - 1]
 constexpr FaPrompt kFaPrompt[2][8] = {
     {q36a::k_fa_prompt<1, false>, q36a::k_fa_prompt<2, false>, q36a::k_fa_prompt<3, false>, q36a::k_fa_prompt<4, false>,
@@ -850,6 +867,13 @@ __global__ void __launch_bounds__(128) k_conv_seq(float* hist, const float* qkv,
     hist[c * 3 + 2] = v2;
 }
 
+/// The GDN output gate: SiLU (Qwen3.6, Qwen3.8-27B) or, for Qwen4 (q4x), sigmoid ("the one numerical difference from
+/// Qwen3.5's GDN" in llama.cpp's qwen4exp.cpp).  Set per device by Engine::init.
+__device__ int g_gdn_sig = 0;
+__device__ __forceinline__ float q4x_zgate(float zz) {
+    return g_gdn_sig ? 1.0f / (1.0f + __expf(-zz)) : zz / (1.0f + __expf(-zz));
+}
+
 /// The gated delta rule + SiLU-gated norm for T tokens in ONE launch (the prompt): fused_gdn_step_norm's kernel
 /// (block = one V head, 128 columns x 4 row groups, state [row][head][col]) with its 32 state rows per thread kept in
 /// registers across the tokens.  h (T, C) = q | k | v, gate / beta (T, HV), z / y (T, ZV).
@@ -913,7 +937,7 @@ __global__ void __launch_bounds__(512) k_gdn_seq(float* state, const float* h, i
             const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
             const float scale = rsqrtf(ss / (float) S + eps);
             const float zz = z[(size_t) t * ZV + head * S + col];
-            y[(size_t) t * ZV + head * S + col] = oc * scale * gamma[col] * (zz / (1.0f + __expf(-zz)));
+            y[(size_t) t * ZV + head * S + col] = oc * scale * gamma[col] * q4x_zgate(zz);
         }
         __syncthreads();   // sk / sq / the reductions are rewritten by the next token
     }
@@ -1001,7 +1025,7 @@ __global__ void __launch_bounds__(128) k_gdn_norm(const float* o_raw, const floa
     const float oc = o_raw[i];
     const float scale = rsqrtf(block128_sum(oc * oc, part) / 128.0f + eps);
     const float zz = z[i];
-    y[i] = oc * scale * gamma[threadIdx.x] * (zz / (1.0f + __expf(-zz)));
+    y[i] = oc * scale * gamma[threadIdx.x] * q4x_zgate(zz);
 }
 
 // ------------------------------------------------------------------------------------------------ the model
@@ -1035,6 +1059,15 @@ struct Layer {
     size_t src_gsz = 0, src_dsz = 0;
     uint8_t* hblobs = nullptr;  // hybrid mode: every expert's blob in host memory, `stride` apart
     int n_slots = 0;            // hybrid mode: the experts resident in VRAM
+    // Qwen4 (Model::q4x): the hyper-connection mixers before the mixer and before the MoE (norm gammas [kHc][N]; the
+    // down + inject rows as one matrix [hc_lr + kHc rows]; up [hc_dim rows]), and the PLE module on its layer
+    const float *hc_attn_norm = nullptr, *hc_ffn_norm = nullptr;
+    Mat hc_attn_di, hc_attn_up, hc_ffn_di, hc_ffn_up;
+    bool ple = false;
+    const float *ple_key = nullptr, *ple_value = nullptr;   // f32 [hc_dim][N], [N][N] (the file's BF16, widened)
+    const float *ple_nk = nullptr, *ple_nq = nullptr, *ple_nc = nullptr, *ple_conv = nullptr;   // [kHc][N] x3, [hc_dim][4]
+    // Qwen4 QSA indexer (attention layers): projections widened to f32 ([heads * 128][N], [128][N]) and norms [128]
+    const float *idx_q = nullptr, *idx_k = nullptr, *idx_qn = nullptr, *idx_kn = nullptr;
 };
 
 struct Model {
@@ -1056,6 +1089,22 @@ struct Model {
     int n_rot = 64;
     std::vector<Layer> layers;
     const float* out_norm = nullptr;
+    // Qwen4-35B-A3B (qwen4exp at 2048 wide, NOT the Flash-Next path's compiled shape): hyper-connections on every layer,
+    // the head's mixer in place of output_norm, the PLE n-gram table (in host memory, mapped for the device)
+    bool q4x = false;
+    int hc_lr = 0;                              // hyper_connection.low_rank
+    const float* hc_head_norm = nullptr;        // output_hc_norm [kHc][N]
+    Mat hc_head_down, hc_head_up;               // output_hc_down [hc_lr rows], output_hc_up [hc_dim rows]
+    int ple_layer = -1;
+    q4x::PleHash ple_hash{};
+    uint8_t* ple_tab = nullptr;                 // the engram rows, pinned and mapped (cudaHostAllocMapped | Portable)
+    size_t ple_tab_bytes = 0;
+    int64_t res_width() const { return q4x ? (int64_t) q4x::kHc * g.n_embd : g.n_embd; }   // a residual row's floats
+    // Qwen4 QSA: on when the context exceeds what dense attention computes exactly (top_k + block - 1 cells)
+    bool qsa = false;
+    int idx_blk = 4, idx_ntop = 512, idx_heads = 4;
+    const float* mtp_hc_head_norm = nullptr;   // Qwen4's MTP block: its hyper-connection head
+    Mat mtp_hc_head_down, mtp_hc_head_up;
     Mat head;
     const uint8_t* embd = nullptr;
     const uint8_t* embd_mtp = nullptr;   // the MTP block's: embd, or its copy on the last stage's GPU
@@ -1159,6 +1208,10 @@ uint64_t buffer_bytes_per_row(const Model& m) {
                             (g.n_expert + 1);
     uint64_t bytes = 4 * floats + 2 * max_in + 3 * max_in;   // + the FP16 and q8_1 images of a projection's input
     if (m.moe) bytes += Kp * (12 * (uint64_t) g.n_ff + 2 * N + 2 * g.n_ff);   // the prompt experts' MMQ buffers
+    if (m.q4x) {   // the wide residual, the mixers' buffers, the PLE buffers, and the wider projection inputs (hc_dim)
+        const uint64_t HW = (uint64_t) q4x::kHc * N, LR = (uint64_t) m.hc_lr;
+        bytes += 4 * ((HW - N) + 2 * HW + 2 * LR + 2 * q4x::kHc + 2 * N + 3 * HW) + 5 * HW;
+    }
     return bytes;
 }
 
@@ -1205,6 +1258,8 @@ bool plan_stages(Model& m, const lamina::GgufModel& gm, const std::vector<int>& 
             if (t.name.rfind("blk.", 0) == 0) {
                 const size_t l = (size_t) std::strtoull(t.name.c_str() + 4, nullptr, 10);
                 if (l <= nl) cost[l] += b;
+            } else if (t.name == "per_layer_token_embd.weight") {
+                // the PLE n-gram table: host memory (Qwen4)
             } else if (t.name == "token_embd.weight") {
                 embd += b;
             } else {
@@ -1213,8 +1268,9 @@ bool plan_stages(Model& m, const lamina::GgufModel& gm, const std::vector<int>& 
         }
     const uint64_t kv = (uint64_t) g.n_head_kv * m.kv_row() * 2 * (uint64_t) ctx;
     for (size_t l = 0; l <= nl; ++l)
-        if (l == nl ? g.n_mtp_layers > 0 : lamina::core::is_qsa_layer(g, (int64_t) l)) cost[l] += kv;
-    tail += cost[nl];
+        if (l == nl ? m.has_mtp : lamina::core::is_qsa_layer(g, (int64_t) l))
+            cost[l] += kv + (m.qsa && l < nl ? (uint64_t) ctx * q4x::kIdxDim * 2 * 5 / 4 : 0);   // + QSA's key caches
+    if (m.has_mtp) tail += cost[nl];
     const uint64_t overhead = ((uint64_t) 3 << 29) + (uint64_t) chunk * buffer_bytes_per_row(m);
     std::vector<uint64_t> room(devs.size());
     for (size_t i = 0; i < devs.size(); ++i) {
@@ -1282,13 +1338,23 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp, co
     m.file = std::make_shared<lamina::GgufModel>(lamina::GgufModel::open(path));
     const lamina::GgufModel& gm = *m.file;
     if (!lamina::core::geometry_from_gguf(gm.meta(), m.g, m.top_k, err)) return false;
-    if (m.g.family != lamina::ModelFamily::Qwen35Moe && m.g.family != lamina::ModelFamily::Qwen35) {
-        err = "this path runs Qwen3.6-35B-A3B (qwen35moe) and Qwen3.8-27B (qwen35) files";
+    // Qwen4-35B-A3B: a qwen4exp file of another shape than the Flash-Next path's compiled one (2048 wide, 40 layers)
+    m.q4x = m.g.family == lamina::ModelFamily::Qwen4Exp && !lamina::core::compiled_geometry_mismatch(m.g).empty();
+    if (m.g.family != lamina::ModelFamily::Qwen35Moe && m.g.family != lamina::ModelFamily::Qwen35 && !m.q4x) {
+        err = "this path runs Qwen3.6-35B-A3B (qwen35moe), Qwen3.8-27B (qwen35) and Qwen4-35B-A3B (qwen4exp) files";
         return false;
     }
-    m.moe = m.g.family == lamina::ModelFamily::Qwen35Moe;
+    m.moe = m.g.family == lamina::ModelFamily::Qwen35Moe || m.q4x;
     size_t checked = 0;
-    if (!lamina::core::check_gguf_layout(gm, m.g, err, &checked)) return false;
+    if (m.q4x) {   // its fused tensors (attn_qkv_gate, ssm_beta_alpha, hc_*_down_inject) are not in the layout tables
+        if (m.g.hc != q4x::kHc || m.g.hc_lr <= 0 || m.g.n_mtp_layers > 1 || m.g.n_embd % 256 != 0) {
+            err = "a Qwen4 shape this driver does not take (4 hyper-connection streams, at most one MTP block)";
+            return false;
+        }
+        m.hc_lr = (int) m.g.hc_lr;
+    } else if (!lamina::core::check_gguf_layout(gm, m.g, err, &checked)) {
+        return false;
+    }
     const auto& g = m.g;
     if (g.head_dim != 256 || g.ssm_state_size != 128 || g.ssm_d_conv != 4 || (m.moe && (g.n_expert > 512 || m.top_k > 15)) ||
         g.n_head_kv < 1 || g.n_head % g.n_head_kv != 0 || g.n_head / g.n_head_kv > 8) {
@@ -1300,6 +1366,64 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp, co
     if (const lamina::MetaValue* v = gm.meta().get(p + "attention.layer_norm_rms_epsilon")) m.eps = (float) v->num();
     if (const lamina::MetaValue* v = gm.meta().get(p + "rope.freq_base")) m.rope_base = (float) v->num();
     if (const lamina::MetaValue* v = gm.meta().get(p + "rope.dimension_count")) m.n_rot = (int) v->u;
+    // Qwen4's MTP block has a hyper-connection head this path does not run yet: not loaded (no drafts)
+    m.has_mtp = g.n_mtp_layers > 0 && (!m.q4x || want_mtp);   // Qwen4: only with --mtp (VRAM)
+    if (m.q4x) {   // QSA past the dense-exact bound (see run_engine)
+        const char* qe = std::getenv("LAMINA_Q4X_QSA");
+        const char* dl = std::getenv("LAMINA_Q4X_DENSE_LONG");
+        m.idx_blk = (int) g.idx_block;
+        m.idx_ntop = (int) (g.idx_top_k / g.idx_block);
+        m.idx_heads = (int) g.idx_q_heads;
+        m.qsa = ctx > (int) (g.idx_top_k + g.idx_block - 1) && !(qe && std::string(qe) == "0") &&
+                !(dl && std::string(dl) == "1") && g.idx_key_dim == q4x::kIdxDim && g.idx_q_heads <= 4;
+    }
+    if (m.q4x) {   // the PLE n-gram table's keys
+        auto num = [&](const std::string& k, int64_t& dst) {
+            const lamina::MetaValue* v = gm.meta().get(p + k);
+            if (!v || !v->is_num()) return false;
+            dst = (int64_t) v->u;
+            return true;
+        };
+        auto arr = [&](const std::string& k, std::vector<uint64_t>& dst) {
+            const lamina::MetaValue* v = gm.meta().get(p + k);
+            if (!v || v->type != lamina::MetaType::ARRAY) return false;
+            dst.clear();
+            for (const lamina::MetaValue& e : v->items) dst.push_back(e.u);
+            return dst.size() == v->count;
+        };
+        std::vector<uint64_t> layers, mul, off, voc;
+        int64_t ngram = 0, per = 0, kern = 0, eos = 0, width = 0;
+        if (arr("ple.layers", layers) && !layers.empty()) {
+            if (layers.size() != 1 || !num("ple.ngram_size", ngram) || !num("ple.heads_per_ngram", per) ||
+                !num("ple.conv_kernel", kern) || !num("ple.eos_token_id", eos) ||
+                !num("embedding_length_per_layer_input", width) || !arr("ple.layer_multipliers", mul) ||
+                !arr("ple.head_offsets", off) || !arr("ple.head_vocab_sizes", voc)) {
+                err = "the PLE keys are incomplete";
+                return false;
+            }
+            const int64_t heads = (ngram - 1) * per;
+            if (ngram != 3 || kern != 4 || width != q4x::kPleRow || heads > q4x::kPleMaxHeads ||
+                heads * width != g.n_embd || (int64_t) mul.size() < ngram || (int64_t) off.size() < heads ||
+                (int64_t) voc.size() < heads || layers[0] >= (uint64_t) g.n_layers ||
+                lamina::core::is_qsa_layer(g, (int64_t) layers[0])) {
+                err = "a PLE shape this driver's kernels do not take (3-grams, conv kernel 4, rows of 128 filling the "
+                      "embedding, on a GDN layer)";
+                return false;
+            }
+            m.ple_layer = (int) layers[0];
+            q4x::PleHash& ph = m.ple_hash;
+            for (int i = 0; i < 3; ++i) ph.mul[i] = mul[(size_t) i];
+            for (int64_t h = 0; h < heads; ++h) {
+                ph.off[h] = (uint32_t) off[(size_t) h];
+                ph.voc[h] = (uint32_t) voc[(size_t) h];
+            }
+            ph.eos = (int32_t) eos;
+            ph.n_heads = (int) heads;
+            ph.per_gram = (int) per;
+            ph.ngram = (int) ngram;
+            ph.row_bytes = row_bytes(20, q4x::kPleRow);
+        }
+    }
     if (!plan_stages(m, gm, devs, split, ctx, chunk, err)) return false;
     uint64_t bytes = 0;
     auto find = [&](const std::string& name, size_t& s) -> const lamina::TensorInfo* {
@@ -1340,20 +1464,64 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp, co
     // the MTP block whenever the file has one, with or without drafts (--mtp): the VRAM it takes is then the same
     // either way, so the hybrid mode's slot tables - and with them the greedy text - do not depend on --mtp
     (void) want_mtp;
-    m.has_mtp = g.n_mtp_layers > 0;
     for (int64_t l = 0; l < g.n_layers + (m.has_mtp ? 1 : 0); ++l) {
         const bool is_mtp = l == g.n_layers;
         CK(cudaSetDevice(m.dev_of(l)));   // a layer's tensors on its stage's GPU
         Layer& y = is_mtp ? m.mtp : m.layers[(size_t) l];
         y.attn = is_mtp || lamina::core::is_qsa_layer(g, l);
-        y.attn_norm = f32(L(l, "attn_norm.weight"));
-        y.post_norm = f32(L(l, "post_attention_norm.weight"));
+        if (m.q4x) {   // hyper-connections in place of the two norms
+            y.hc_attn_norm = f32(L(l, "hc_attn_norm.weight"));
+            y.hc_ffn_norm = f32(L(l, "hc_ffn_norm.weight"));
+            y.hc_attn_di = mat(L(l, "hc_attn_down_inject.weight"));
+            y.hc_attn_up = mat(L(l, "hc_attn_up.weight"));
+            y.hc_ffn_di = mat(L(l, "hc_ffn_down_inject.weight"));
+            y.hc_ffn_up = mat(L(l, "hc_ffn_up.weight"));
+            const int64_t H = g.hc_dim();
+            for (const Mat* w : {&y.hc_attn_di, &y.hc_ffn_di})
+                if (w->n_in != H || w->n_out != m.hc_lr + q4x::kHc) {
+                    err = L(l, "hc_*_down_inject is not [hc_dim, low_rank + streams]");
+                    return false;
+                }
+            for (const Mat* w : {&y.hc_attn_up, &y.hc_ffn_up})
+                if (w->n_in != m.hc_lr || w->n_out != H) {
+                    err = L(l, "hc_*_up is not [low_rank, hc_dim]");
+                    return false;
+                }
+            if (l == m.ple_layer) {
+                y.ple = true;
+                y.ple_key = f32(L(l, "ple_key.weight"));
+                y.ple_value = f32(L(l, "ple_value.weight"));
+                y.ple_nk = f32(L(l, "ple_norm_key.weight"));
+                y.ple_nq = f32(L(l, "ple_norm_query.weight"));
+                y.ple_nc = f32(L(l, "ple_norm_conv.weight"));
+                y.ple_conv = f32(L(l, "ple_conv1d.weight"));
+            }
+        } else {
+            y.attn_norm = f32(L(l, "attn_norm.weight"));
+            y.post_norm = f32(L(l, "post_attention_norm.weight"));
+        }
         if (!y.attn) {
-            y.qkv = mat(L(l, "attn_qkv.weight"));
-            y.zg = mat(L(l, "attn_gate.weight"));
+            if (m.q4x) {   // [qkv | z] in one matrix: two views of its rows; [beta | alpha] in one, widened to f32
+                const Mat qz = mat(L(l, "attn_qkv_gate.weight"));
+                if (qz.n_out != g.ssm_conv_channels + g.ssm_value_dim) {
+                    err = L(l, "attn_qkv_gate is not [n_embd, conv channels + value dim]");
+                    return false;
+                }
+                y.qkv = qz;
+                y.qkv.n_out = (int) g.ssm_conv_channels;
+                y.zg = qz;
+                y.zg.n_out = (int) g.ssm_value_dim;
+                y.zg.d = qz.d + row_bytes(qz.type, qz.n_in) * (size_t) g.ssm_conv_channels;
+                const float* ba = f32(L(l, "ssm_beta_alpha.weight"));
+                y.beta = ba;
+                y.alpha = ba + (size_t) g.ssm_v_heads * g.n_embd;
+            } else {
+                y.qkv = mat(L(l, "attn_qkv.weight"));
+                y.zg = mat(L(l, "attn_gate.weight"));
+                y.alpha = f32(L(l, "ssm_alpha.weight"));
+                y.beta = f32(L(l, "ssm_beta.weight"));
+            }
             y.ssm_out = mat(L(l, "ssm_out.weight"));
-            y.alpha = f32(L(l, "ssm_alpha.weight"));
-            y.beta = f32(L(l, "ssm_beta.weight"));
             y.dt = f32(L(l, "ssm_dt.bias"));
             y.ssm_a = f32(L(l, "ssm_a"));
             y.conv = f32(L(l, "ssm_conv1d.weight"));
@@ -1365,6 +1533,12 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp, co
             y.wo = mat(L(l, "attn_output.weight"));
             y.q_norm = f32(L(l, "attn_q_norm.weight"));
             y.k_norm = f32(L(l, "attn_k_norm.weight"));
+            if (m.q4x) {   // the QSA indexer (used when the context passes the dense-exact bound)
+                y.idx_q = f32(L(l, "indexer.q_proj.weight"));
+                y.idx_k = f32(L(l, "indexer.k_proj.weight"));
+                y.idx_qn = f32(L(l, "indexer.q_norm.weight"));
+                y.idx_kn = f32(L(l, "indexer.k_norm.weight"));
+            }
         }
         if (!m.moe) {   // a dense FFN
             y.ffn_gate = mat(L(l, "ffn_gate.weight"));
@@ -1409,13 +1583,31 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp, co
     }
     if (m.has_mtp) {
         const int64_t l = g.n_layers;
+        CK(cudaSetDevice(m.dev_of(l)));
         m.eh_proj = mat(L(l, "nextn.eh_proj.weight"));
         m.mtp_enorm = f32(L(l, "nextn.enorm.weight"));
-        m.mtp_hnorm = f32(L(l, "nextn.hnorm.weight"));
-        m.mtp_shnorm = f32(L(l, "nextn.shared_head_norm.weight"));
+        m.mtp_hnorm = f32(L(l, "nextn.hnorm.weight"));   // Qwen4: [kHc][N], a gamma per hyper-connection stream
+        if (m.q4x) {   // the block's own hyper-connection head (graph_mtp's hc_head mixer) in place of shared_head_norm
+            m.mtp_hc_head_norm = f32(L(l, "nextn.hc_head_norm.weight"));
+            m.mtp_hc_head_down = mat(L(l, "nextn.hc_head_down.weight"));
+            m.mtp_hc_head_up = mat(L(l, "nextn.hc_head_up.weight"));
+        } else {
+            m.mtp_shnorm = f32(L(l, "nextn.shared_head_norm.weight"));
+        }
     }
     CK(cudaSetDevice(m.stage_dev.back()));
-    m.out_norm = f32("output_norm.weight");
+    if (m.q4x) {   // the head's hyper-connection mixer is the output norm
+        m.hc_head_norm = f32("output_hc_norm.weight");
+        m.hc_head_down = mat("output_hc_down.weight");
+        m.hc_head_up = mat("output_hc_up.weight");
+        if (m.hc_head_down.n_in != g.hc_dim() || m.hc_head_down.n_out != m.hc_lr || m.hc_head_up.n_in != m.hc_lr ||
+            m.hc_head_up.n_out != g.hc_dim()) {
+            err = "output_hc_down / output_hc_up are not [hc_dim, low_rank] / [low_rank, hc_dim]";
+            return false;
+        }
+    } else {
+        m.out_norm = f32("output_norm.weight");
+    }
     m.head = mat("output.weight");
     CK(cudaSetDevice(m.stage_dev.front()));
     {
@@ -1442,6 +1634,39 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp, co
             bytes += nb;
             CK(cudaSetDevice(m.stage_dev.front()));
         }
+    }
+    if (m.q4x && m.ple_layer >= 0) {   // the PLE n-gram table: pinned host memory the first stage's kernels read in place
+        size_t s = 0;
+        const lamina::TensorInfo* t = find("per_layer_token_embd.weight", s);
+        if (t->type != 20 || t->shape.size() != 2 || t->shape[0] != (uint64_t) q4x::kPleRow) {
+            err = std::string("per_layer_token_embd is ") + t->type_name() + ", this driver reads IQ4_NL rows of 128";
+            return false;
+        }
+        for (int h = 0; h < m.ple_hash.n_heads; ++h)
+            if ((uint64_t) m.ple_hash.off[h] + m.ple_hash.voc[h] > t->shape[1]) {
+                err = "per_layer_token_embd has fewer rows than the PLE head ranges";
+                return false;
+            }
+        const auto tp = Clock::now();
+        const uint64_t nb = lamina::tensor_payload_bytes(*t);
+        CK(cudaSetDevice(m.stage_dev.front()));
+        void* hp = nullptr;
+        CK(hmalloc(&hp, nb, cudaHostAllocMapped | cudaHostAllocPortable));
+        const uint8_t* src = gm.shard(s).tensor_data(*t);
+        std::vector<std::thread> cp;
+        const int nt = 8;
+        for (int i = 0; i < nt; ++i)
+            cp.emplace_back([&, i] {
+                const uint64_t a = nb * i / nt, b = nb * (i + 1) / nt;
+                std::memcpy((uint8_t*) hp + a, src + a, b - a);
+            });
+        for (std::thread& th : cp) th.join();
+        void* dp = nullptr;
+        CK(cudaHostGetDevicePointer(&dp, hp, 0));
+        m.ple_tab = (uint8_t*) dp;
+        m.ple_tab_bytes = nb;
+        std::fprintf(stderr, "lamina: the PLE n-gram table (%.2f GiB, %d heads, layer %d) in pinned host memory in %.1f s\n",
+                     (double) nb / (1 << 30), m.ple_hash.n_heads, m.ple_layer, ms_since(tp) / 1000.0);
     }
     std::fprintf(stderr, "lamina: %s: %zu tensors (layout checked), %.2f GiB on the GPU in %.1f s (the routed "
                  "experts are placed after the engine's buffers)\n", path.c_str(), checked, (double) bytes / (1 << 30),
@@ -1486,6 +1711,21 @@ struct Engine {
     float *x, *h, *y, *qkv, *hc, *z, *alpha, *beta, *gdn_y, *qg, *kx, *vx, *q, *gate, *att, *logits_r, *eparts, *moe_out,
         *sg, *su, *shh, *sy, *sgate, *ewts, *logits;
     float* hmain = nullptr;   // [tmax][N] the main model's final normed hidden of each row (the MTP seeds)
+    // Qwen4 (Model::q4x): x is the hyper-connection residual [tmax][kHc][N]; the mixers' buffers; the PLE buffers (on
+    // the stage with the PLE layer) and the current session's PLE state (conv history, the last two tokens)
+    float *hcn = nullptr, *hgate = nullptr, *hdi = nullptr, *hlo = nullptr, *hinj = nullptr;
+    float *pemb = nullptr, *pkey = nullptr, *pval = nullptr, *pgat = nullptr, *pnrm = nullptr;
+    float* ple_hist = nullptr;
+    int32_t* ple_tok = nullptr;
+    std::vector<__half*> ikr, ikp;     // the current session's QSA caches (per layer; null where none)
+    float *hhead = nullptr, *hhead_m = nullptr, *mseed = nullptr;   // Qwen4: head-mixed rows; the MTP seeds [T][kHc N]
+    float* ple_hist_bak = nullptr;     // Qwen4 MTP: the PLE state before a verify window (commit() keeps its rows)
+    int32_t* ple_tok_bak = nullptr;
+    float *iq = nullptr, *ik = nullptr, *iqn = nullptr;   // a step's indexer rows: q [T][H 128], k [T][128], normed q
+    uint32_t* selm = nullptr;          // a step's selection masks [T][sel_words]
+    int sel_words = 0;
+    float* sel_scratch = nullptr;      // long contexts: block scores, [kSelRows][ctx / block + 1] (else shared memory)
+    static constexpr int kSelRows = 128;
     float* hlast = nullptr;   // [N] that of the last processed position (zeros before the first): the current session's
     void *q8, *xq, *escr;
     // a window's q8_1 rows of xq and q8 interleaved (native_mmvq_il, 2-8 rows), each flag whether its copy is the
@@ -1582,6 +1822,9 @@ struct Engine {
         std::vector<float*> conv, S;
         std::vector<__half*> kc, vc;
         float* hlast = nullptr;
+        float* ple_hist = nullptr;     // Qwen4: the PLE conv history [kPleHist][kHc N] (the PLE layer's stage)
+        std::vector<__half*> ikr, ikp;  // Qwen4 QSA, per layer: raw indexer keys [ctx][128], pooled [ctx / block][128]
+        int32_t* ple_tok = nullptr;    // Qwen4: the last two tokens [2] (-1: none)
         int64_t pos = 0;
         int32_t rdelta = 0;                 // rotary offset of the text after the last picture (see k_attn_prep)
         std::vector<int32_t> live;          // the tokens whose state it holds (cell i = live[i])
@@ -1699,7 +1942,22 @@ struct Engine {
             ss.kc.push_back(here ? dalloc_t<__half>((size_t) g.n_head_kv * ctx * m->kv_row() / 2) : nullptr);
             ss.vc.push_back(here ? dalloc_t<__half>((size_t) g.n_head_kv * ctx * m->kv_row() / 2) : nullptr);
         }
-        ss.hlast = dalloc((size_t) g.n_embd);
+        ss.hlast = dalloc((size_t) m->res_width());
+        for (size_t l = 0; l < m->layers.size(); ++l) {
+            const bool on = m->qsa && m->layers[l].attn && m->layers[l].idx_q != nullptr && l >= l0 && l < l1;
+            ss.ikr.push_back(on ? dalloc_t<__half>((size_t) ctx * q4x::kIdxDim) : nullptr);
+            ss.ikp.push_back(on ? dalloc_t<__half>((size_t) (ctx / m->idx_blk + 1) * q4x::kIdxDim) : nullptr);
+        }
+        if (m->q4x) {   // the MTP block's (index n_layers, the last stage)
+            const bool on = m->qsa && m->has_mtp && lst == this && m->mtp.idx_q != nullptr;
+            ss.ikr.push_back(on ? dalloc_t<__half>((size_t) ctx * q4x::kIdxDim) : nullptr);
+            ss.ikp.push_back(on ? dalloc_t<__half>((size_t) (ctx / m->idx_blk + 1) * q4x::kIdxDim) : nullptr);
+        }
+        if (m->q4x && m->ple_layer >= 0 && (size_t) m->ple_layer >= l0 && (size_t) m->ple_layer < l1) {
+            ss.ple_hist = dalloc((size_t) q4x::kPleHist * q4x::kHc * g.n_embd);
+            ss.ple_tok = dalloc_t<int32_t>(2);
+            CK(cudaMemset(ss.ple_tok, 0xff, 2 * sizeof(int32_t)));
+        }
     }
 
     /// The current session: `i`'s state, cache and position become the engine's (conv / S / kc / vc / pos / hlast).
@@ -1716,6 +1974,10 @@ struct Engine {
         Sess& ss = sess[(size_t) cur];
         conv = ss.conv; S = ss.S; kc = ss.kc; vc = ss.vc;
         hlast = ss.hlast;
+        ple_hist = ss.ple_hist;
+        ple_tok = ss.ple_tok;
+        ikr = ss.ikr;
+        ikp = ss.ikp;
         pos = ss.pos;
         ss.used = ++use_clock;
         set_delta_own(ss.rdelta);
@@ -1742,7 +2004,45 @@ struct Engine {
         const int64_t FW = m->moe ? g.n_ff_shexp : g.n_ff;   // the shared expert's width, or the dense FFN's
         const size_t C = (size_t) g.ssm_conv_channels;
         CK(stream_new(&st, cudaStreamNonBlocking));
-        x = dalloc(T * N); h = dalloc(T * N); y = dalloc(T * N); hmain = dalloc(T * N);
+        const size_t RW = (size_t) m->res_width(), HD_ = (size_t) q4x::kHc * N;   // a residual row; hc_dim (Qwen4)
+        x = dalloc(T * RW); h = dalloc(T * N); y = dalloc(T * N); hmain = dalloc(T * RW);
+        if (m->q4x) {
+            const int v = 1;
+            CK(cudaMemcpyToSymbol(g_gdn_sig, &v, sizeof v));   // the GDN output gate: sigmoid
+            hcn = dalloc(T * HD_); hgate = dalloc(T * HD_);
+            hhead = dalloc(T * N);   // the head mixer's rows (the logits read them)
+            if (m->has_mtp) {
+                mseed = dalloc(T * HD_);
+                hhead_m = dalloc(T * N);
+                ple_hist_bak = dalloc((size_t) q4x::kPleHist * HD_);
+                ple_tok_bak = dalloc_t<int32_t>(2);
+            }
+            hdi = dalloc(T * (size_t) (m->hc_lr + q4x::kHc)); hlo = dalloc(T * (size_t) m->hc_lr);
+            if (fuse_q && HD_ % 32 == 0 && m->hc_lr % 32 == 0) {
+                CK(dmalloc(&hcn_q, (size_t) kGemmT * (HD_ / 32) * sizeof(q36k::QB)));
+                CK(dmalloc(&hlo_q, (size_t) kGemmT * (size_t) (m->hc_lr / 32) * sizeof(q36k::QB)));
+            }
+            hinj = dalloc(T * q4x::kHc);
+            if (m->qsa) {   // the QSA indexer's step buffers and the selection masks
+                iq = dalloc(T * (size_t) m->idx_heads * q4x::kIdxDim);
+                ik = dalloc(T * (size_t) q4x::kIdxDim);
+                iqn = dalloc(T * (size_t) m->idx_heads * q4x::kIdxDim);
+                sel_words = (ctx + 31) / 32;
+                selm = dalloc_t<uint32_t>(T * (size_t) sel_words);
+                const size_t pools = (size_t) (ctx / m->idx_blk + 1);
+                // dynamic + the kernel's ~5 KiB of static shared memory within sm_86's 99 KiB a block
+                if (pools * sizeof(float) <= (size_t) 88 * 1024)
+                    CK(cudaFuncSetAttribute(q4x::k_idx_select, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                            (int) (pools * sizeof(float))));
+                else
+                    sel_scratch = dalloc((size_t) kSelRows * pools);
+                if (sel_mb) sc_dec = dalloc((size_t) kGemmT * pools);   // LAMINA_Q4X_SEL_MB: the decode rows' scores
+            }
+            if (m->ple_layer >= 0 && (size_t) m->ple_layer >= l0 && (size_t) m->ple_layer < l1) {
+                pemb = dalloc(T * N); pkey = dalloc(T * HD_); pval = dalloc(T * N);
+                pgat = dalloc(T * HD_); pnrm = dalloc(T * HD_);
+            }
+        }
         qkv = dalloc(T * C); hc = dalloc(T * C); z = dalloc(T * g.ssm_value_dim);
         alpha = dalloc(T * g.ssm_v_heads); beta = dalloc(T * g.ssm_v_heads); gdn_y = dalloc(T * g.ssm_value_dim);
         qg = dalloc(T * 2 * g.n_head * g.head_dim); kx = dalloc(T * g.n_head_kv * g.head_dim);
@@ -1752,7 +2052,8 @@ struct Engine {
         eparts = dalloc(T * Kp * N); moe_out = dalloc(T * N);
         sg = dalloc(T * FW); su = dalloc(T * FW); shh = dalloc(T * FW); sy = dalloc(T * N);
         sgate = dalloc(T); ewts = dalloc(T * Kp); logits = dalloc((size_t) kVerify * g.n_vocab);
-        const int max_in = (int) std::max<int64_t>({2 * g.n_embd, g.ssm_value_dim, g.n_head * g.head_dim, FW});
+        const int max_in = (int) std::max<int64_t>({2 * g.n_embd, g.ssm_value_dim, g.n_head * g.head_dim, FW,
+                                                     m->q4x ? (int64_t) q4x::kHc * g.n_embd : 0});
         CK(dmalloc(&q8, K::native_q8_1_bytes(max_in, 1) * T));
         CK(dmalloc(&xq, K::native_q8_1_bytes((int) N, 1) * T));
         if (il_mode) {
@@ -1808,6 +2109,13 @@ struct Engine {
                     big = std::max<int64_t>(big, (int64_t) w->n_in * w->n_out);
             };
             for (const Layer& L : m->layers) take(L);
+            if (m->q4x) {   // the hyper-connection products (their prompt rows may take the FP16 GEMM)
+                for (const Layer& L : m->layers)
+                    for (const Mat* w : {&L.hc_attn_di, &L.hc_attn_up, &L.hc_ffn_di, &L.hc_ffn_up})
+                        big = std::max<int64_t>(big, (int64_t) w->n_in * w->n_out);
+                for (const Mat* w : {&m->hc_head_down, &m->hc_head_up})
+                    big = std::max<int64_t>(big, (int64_t) w->n_in * w->n_out);
+            }
             if (m->has_mtp) {
                 take(m->mtp);
                 big = std::max<int64_t>(big, (int64_t) m->eh_proj.n_in * m->eh_proj.n_out);
@@ -1857,8 +2165,8 @@ struct Engine {
             }
         }
         if (m->has_mtp) {
-            mtp_cat = dalloc(T * 2 * N);
-            hmtp = dalloc(T * N);
+            mtp_cat = dalloc(T * 2 * N * (m->q4x ? q4x::kHc : 1));
+            hmtp = dalloc(T * RW);
             logits_m = dalloc((size_t) g.n_vocab);
             tok_m = dalloc_t<int32_t>(T);
             pos0_m = dalloc_t<int32_t>(1);
@@ -1924,7 +2232,7 @@ struct Engine {
         for (int i = 0; i < 2 && split; ++i) {
             if (nxt != nullptr) CK(event_new(&ev_out[i], cudaEventDisableTiming));
             if (l0 > 0) {
-                x_in[i] = dalloc(T * N);
+                x_in[i] = dalloc(T * RW);
                 CK(event_new(&ev_free[i], cudaEventDisableTiming));
             }
         }
@@ -1947,7 +2255,9 @@ struct Engine {
             if (conv[l]) CK(cudaMemsetAsync(conv[l], 0, (size_t) g.ssm_conv_channels * (g.ssm_d_conv - 1) * 4, st));
             if (S[l]) CK(cudaMemsetAsync(S[l], 0, (size_t) g.ssm_v_heads * g.ssm_state_size * g.ssm_state_size * 4, st));
         }
-        CK(cudaMemsetAsync(hlast, 0, (size_t) g.n_embd * 4, st));
+        CK(cudaMemsetAsync(hlast, 0, (size_t) m->res_width() * 4, st));
+        if (ple_hist) CK(cudaMemsetAsync(ple_hist, 0, (size_t) q4x::kPleHist * q4x::kHc * g.n_embd * 4, st));
+        if (ple_tok) CK(cudaMemsetAsync(ple_tok, 0xff, 2 * sizeof(int32_t), st));
         CK(cudaStreamSynchronize(st));
         pos = 0;
         sess[(size_t) cur].pos = 0;
@@ -2112,6 +2422,22 @@ struct Engine {
     // ---- the q8_1 images produced by the norm kernels themselves (fast_k, T <= kGemmT): xq_ready = the layer's input h is
     // already quantized in xq (k_moe_out_small of the layer before), xq_post = the MoE input h is (k_add_rms_q)
     bool xq_ready = false, xq_post = false;
+    // Qwen4 decode fusions, each giving the same bits as the separate kernels (logits byte-compared, RTX 3090 + 3060):
+    // fuse_hc: each hyper-connection combine and the next mixer's norm in one launch (k_hc_comb_norm); hcn_ready: the layer
+    // before left this layer's normed streams in hcn.  fuse_mixq: the mix writes h's q8_1 image (k_hc_mix_q).  fuse_q: the
+    // HC norm and low-rank step write their q8_1 images.  sel_mb: a decode step's QSA block scores on a grid (k_idx_score;
+    // alone, k_idx_select scored every block on one SM and decode slowed with the context).  LAMINA_Q4X_<NAME>=0: off.
+    static bool env_on(const char* k) {
+        const char* v = std::getenv(k);
+        return v == nullptr || std::string(v) != "0";
+    }
+    const bool fuse_hc = env_on("LAMINA_Q4X_FUSE_HC");
+    bool hcn_ready = false;
+    const bool fuse_mixq = env_on("LAMINA_Q4X_FUSE_MIXQ");
+    const bool fuse_q = env_on("LAMINA_Q4X_FUSE_Q");
+    void *hcn_q = nullptr, *hlo_q = nullptr;   // the q8_1 images of hcn and hlo (fuse_q), kGemmT rows
+    const bool sel_mb = env_on("LAMINA_Q4X_SEL_MB");
+    float* sc_dec = nullptr;
     void* vq = nullptr;
     void verify_q8(const char* what, const float* hsrc, int T, const std::string& tag) {
         const int N = (int) m->g.n_embd;
@@ -2368,6 +2694,118 @@ struct Engine {
     /// One layer for T rows: x (the residual) += mixer(h); then MoE; x += moe; `hout` = rms(x) * wn (the next norm).
     /// `li` indexes the layer's state; positions *dpos .. + T - 1 (device), p0 the same on the host (eager grids);
     /// `verify`: a verify window - the GDN state is read, not written (commit() writes it for the kept rows).
+    // ---- Qwen4 (q4x): hyper-connections and PLE (q4x_kernels.cuh)
+    /// LAMINA_Q4X_DUMP_LAYERS=FILE (debugging the port): a prompt chunk's residual after each layer, [layer][T][kHc N]
+    /// f32 appended (llama.cpp's "l_last-N" in q36_llama_dump --dump-layers with LAMINA_DUMP_HC=1, [pos][layer][..]).
+    /// LAMINA_Q4X_DUMP_L0=DIR (debugging): layer 0's intermediates of a prompt chunk, DIR/<what>.f32
+    void q4x_dump_l0(const char* what, const float* d, size_t n) {
+        static const char* dir = std::getenv("LAMINA_Q4X_DUMP_L0");
+        if (dir == nullptr || warming) return;
+        std::vector<float> hbuf(n);
+        CK(cudaMemcpyAsync(hbuf.data(), d, n * 4, cudaMemcpyDeviceToHost, st));
+        CK(cudaStreamSynchronize(st));
+        if (FILE* f = std::fopen((std::string(dir) + "/" + what + ".f32").c_str(), "wb")) {
+            std::fwrite(hbuf.data(), 4, n, f);
+            std::fclose(f);
+        }
+    }
+    void q4x_dump_layer(int T) {
+        static const char* path = std::getenv("LAMINA_Q4X_DUMP_LAYERS");
+        if (path == nullptr || warming) return;
+        std::vector<float> hbuf((size_t) T * m->res_width());
+        CK(cudaMemcpyAsync(hbuf.data(), x, hbuf.size() * 4, cudaMemcpyDeviceToHost, st));
+        CK(cudaStreamSynchronize(st));
+        if (FILE* f = std::fopen(path, "ab")) {
+            std::fwrite(hbuf.data(), 4, hbuf.size(), f);
+            std::fclose(f);
+        }
+    }
+    /// y [T][n_out] = W [n_out][n_in] (f32) x: the warp-per-row kernel for a decode batch, cuBLAS's SGEMM for a prompt
+    /// chunk (the PLE products: too wide for f32mm's split-K partials).
+    /// Qwen4 QSA for attention layer li over the step's T rows (h = the mixer input): the indexer's keys into the
+    /// session's cache, the blocks the step completes pooled, the queries, and each row's selection mask (rs.sel).
+    void qsa_select(const Layer& L, size_t li, int T, const int32_t* dpos, RowSel& rs) {
+        const int N = (int) m->g.n_embd, D = q4x::kIdxDim, Hh = m->idx_heads;
+        f32big(L.idx_k, h, ik, N, D, T);
+        f32big(L.idx_q, h, iq, N, Hh * D, T);
+        q4x::k_idx_store<<<T, D, 0, st>>>(ik, ikr[li], dpos);
+        q4x::k_idx_pool<<<(T + m->idx_blk - 1) / m->idx_blk + 1, D, 0, st>>>(ikr[li], ikp[li], L.idx_kn, dpos, T,
+                                                                             m->idx_blk, m->n_rot, m->rope_base, m->eps);
+        q4x::k_idx_q<<<dim3(T, Hh), D, 0, st>>>(iq, L.idx_qn, iqn, dpos, m->n_rot, m->rope_base, m->eps);
+        const int max_pools = ctx / m->idx_blk + 1;
+        if (sel_mb && sc_dec != nullptr && T <= kGemmT) {   // decode: the scores over the whole GPU, then the select
+            q4x::k_idx_score<<<dim3((unsigned) ((max_pools + 63) / 64), (unsigned) T), 256, 0, st>>>(
+                iqn, ikp[li], sc_dec, max_pools, dpos, Hh, m->idx_blk, m->idx_ntop, 1.0f / sqrtf((float) D));
+            q4x::k_idx_select<<<T, 512, 0, st>>>(iqn, ikp[li], selm, sel_words, dpos, Hh, m->idx_blk, m->idx_ntop,
+                                                1.0f / sqrtf((float) D), 0, sc_dec, max_pools, true);
+        } else if (sel_scratch == nullptr) {   // the scores in shared memory
+            q4x::k_idx_select<<<T, 512, (size_t) max_pools * sizeof(float), st>>>(iqn, ikp[li], selm, sel_words, dpos, Hh,
+                                                                               m->idx_blk, m->idx_ntop, 1.0f / sqrtf((float) D));
+        } else {   // long contexts: a global scratch row each, kSelRows rows a launch
+            for (int t0 = 0; t0 < T; t0 += kSelRows)
+                q4x::k_idx_select<<<std::min(kSelRows, T - t0), 512, 0, st>>>(iqn, ikp[li], selm, sel_words, dpos, Hh,
+                                                                              m->idx_blk, m->idx_ntop, 1.0f / sqrtf((float) D),
+                                                                              t0, sel_scratch, max_pools);
+        }
+        rs.sel = selm;
+        rs.sel_words = sel_words;
+    }
+    void f32big(const float* W, const float* xin, float* out, int n_in, int n_out, int T) {
+        if (T <= kGemmT) {
+            k_gemv_f32<<<dim3(rows8(n_out), T), kThreads, 0, st>>>(W, xin, out, n_in, n_out);
+            return;
+        }
+        const float one = 1.0f, zero = 0.0f;
+        if (cublasSgemm(blas, CUBLAS_OP_T, CUBLAS_OP_N, n_out, T, n_in, &one, W, n_in, xin, n_in, &zero, out, n_out) !=
+            CUBLAS_STATUS_SUCCESS) {
+            std::fprintf(stderr, "lamina: cublasSgemm failed\n");
+            throw Fatal{1};
+        }
+    }
+    /// A hyper-connection mixer over T residual rows at xs: out [T][N] = the block input; hinj its inject weights
+    /// (when `di` has the inject rows).
+    void hc_pre(const float* xs, const float* wnorm, const Mat& di, const Mat& up, int T, float* out) {
+        const bool img = hc_img(T);
+        q4x::k_hc_norm<<<dim3(T, q4x::kHc), 512, 0, st>>>(xs, wnorm, hcn, (int) m->g.n_embd, m->eps, img ? (q36k::QB*) hcn_q : nullptr);
+        hc_rest(di, up, T, out, nullptr, img);
+    }
+    /// LAMINA_Q4X_FUSE_Q: the HC norm and the low-rank step write their outputs' q8_1 images for the next products (the
+    /// same images native_quantize_q8_1 makes: one quantize launch fewer for each of them), decode steps and windows only.
+    bool hc_img(int T) const { return fuse_q && hcn_q != nullptr && T <= kGemmT; }
+    /// hc_pre after its norm (hcn already written: k_hc_comb_norm).  hq: also out's q8_1 image (k_hc_mix_q); img: the
+    /// norm wrote hcn's image into hcn_q (hc_img).
+    void hc_rest(const Mat& di, const Mat& up, int T, float* out, void* hq = nullptr, bool img = false) {
+        const int N = (int) m->g.n_embd, LR = m->hc_lr;
+        if (img) apply(di, hcn_q, hdi, T);
+        else mm(di, hcn, hdi, T);
+        q4x::k_hc_lo<<<T, 256, 0, st>>>(hdi, di.n_out, LR, hlo, di.n_out > LR ? hinj : nullptr,
+                                       img ? (q36k::QB*) hlo_q : nullptr);
+        if (img) apply(up, hlo_q, hgate, T);
+        else mm(up, hlo, hgate, T);
+        if (hq) {
+            q4x::k_hc_mix_q<<<dim3((N + 255) / 256, T), 256, 0, st>>>(hcn, hgate, out, (q36k::QB*) hq, N);
+            il_stale(hq);
+        } else {
+            q4x::k_hc_mix<<<dim3((N + 255) / 256, T), 256, 0, st>>>(hcn, hgate, out, N);
+        }
+    }
+    /// The PLE module on the residual x (before its layer's mixer): the n-gram rows of the step's tokens, key / value,
+    /// the gate, the dilated conv; x += gated + silu(conv).  The session's token history and conv history move on.
+    void ple_apply(const Layer& L, int T, bool verify = false) {
+        const int N = (int) m->g.n_embd, HW = q4x::kHc * N;
+        if (verify && ple_hist_bak) {   // a verify window: the state before it, for commit()
+            CK(cudaMemcpyAsync(ple_hist_bak, ple_hist, (size_t) q4x::kPleHist * HW * 4, cudaMemcpyDeviceToDevice, st));
+            CK(cudaMemcpyAsync(ple_tok_bak, ple_tok, 2 * sizeof(int32_t), cudaMemcpyDeviceToDevice, st));
+        }
+        q4x::k_ple_gather<<<dim3(T, m->ple_hash.n_heads), 32, 0, st>>>(tok, ple_tok, m->ple_tab, m->ple_hash, pemb);
+        q4x::k_ple_hist<<<1, 32, 0, st>>>(tok, T, ple_tok);
+        f32big(L.ple_key, pemb, pkey, N, HW, T);
+        f32big(L.ple_value, pemb, pval, N, N, T);
+        q4x::k_ple_gate<<<dim3(T, q4x::kHc), 256, 0, st>>>(pkey, pval, x, L.ple_nk, L.ple_nq, L.ple_nc, pgat, pnrm, N,
+                                                            m->eps);
+        q4x::k_ple_conv<<<(HW + 255) / 256, 256, 0, st>>>(x, pgat, pnrm, L.ple_conv, ple_hist, HW, T);
+    }
+
     void layer(const Layer& L, size_t li, int T, int64_t p0, const int32_t* dpos, bool graph_mode, bool verify,
                const float* wn, float* hout) {
         const auto& g = m->g;
@@ -2375,6 +2813,26 @@ struct Engine {
         const int HK = (int) g.ssm_k_heads, HV = (int) g.ssm_v_heads;
         const int C = (int) g.ssm_conv_channels;
         const int H = (int) g.n_head, HKV = (int) g.n_head_kv, HD = (int) g.head_dim;
+        if (m->q4x) {   // the mixer's input from the hyper-connection residual (after the PLE module on its layer)
+            if (L.ple) ple_apply(L, T, verify);
+            // LAMINA_Q4X_FUSE_MIXQ: the mix writes h's q8_1 image too (the projections' input: prep_in skips it)
+            void* hq = fuse_mixq && T <= kGemmT && N % 256 == 0 ? xq : nullptr;
+            const bool img = hc_img(T);
+            if (!hcn_ready)
+                q4x::k_hc_norm<<<dim3(T, q4x::kHc), 512, 0, st>>>(x, L.hc_attn_norm, hcn, N, m->eps,
+                                                                 img ? (q36k::QB*) hcn_q : nullptr);
+            hc_rest(L.hc_attn_di, L.hc_attn_up, T, h, hq, img);   // (hcn_ready: the layer before normed x into hcn)
+            hcn_ready = false;
+            xq_ready = hq != nullptr;
+            if (li <= 1 && T > 1) {
+                const std::string p = "l" + std::to_string(li) + ".";
+                q4x_dump_l0((p + "x_in").c_str(), x, (size_t) T * m->res_width());
+                q4x_dump_l0((p + "hc_norm").c_str(), hcn, (size_t) T * m->res_width());
+                q4x_dump_l0((p + "hc_di").c_str(), hdi, (size_t) T * (m->hc_lr + q4x::kHc));
+                q4x_dump_l0((p + "hc_gate").c_str(), hgate, (size_t) T * m->res_width());
+                q4x_dump_l0((p + "mix_attn").c_str(), h, (size_t) T * N);
+            }
+        }
         if (!L.attn) {
             float* qkv_b = verify ? v_qkv[li] : qkv;
             float* hc_b = verify ? v_hc[li] : hc;
@@ -2432,11 +2890,12 @@ struct Engine {
             k_attn_prep<<<dim3(H + HKV, T), kThreads, 0, st>>>(qg, kx, vx, L.q_norm, L.k_norm, q, gate, rows_mode ? nullptr : kc[li],
                                                               rows_mode ? nullptr : vc[li], H, HKV, HD, m->n_rot, dpos, ctx,
                                                               m->rope_base, m->eps, d_delta, mtab_now, rs, m->kv_q8);
+            if (m->qsa && !rows_mode && !ikr.empty() && ikr[li] != nullptr) qsa_select(L, li, T, dpos, rs);
             if (T > kGemmT) {
                 // a prompt chunk: flash attention on the tensor cores (q36_attn.cuh), the output gated
                 const int G = H / HKV, tt = q36a::kRows / G;
                 kFaPrompt[m->kv_q8][G - 1]<<<dim3((T + tt - 1) / tt, HKV), 256, sizeof(q36a::FaSmem), st>>>(
-                    q, kc[li], vc[li], gate, att, T, H, ctx, (int) p0, 1.0f / sqrtf((float) HD));
+                    q, kc[li], vc[li], gate, att, T, H, ctx, (int) p0, 1.0f / sqrtf((float) HD), rs.sel, rs.sel_words);
             } else {
                 // flash-decoding over 256-cell chunks (k_attn_dec); the chunk grid covers every cell a row can see
                 // (graph mode: the whole context, past-the-end chunks return at once)
@@ -2454,7 +2913,37 @@ struct Engine {
             }
             mm(L.wo, att, y, T);
         }
-        add_rms_post(L, T);
+        if (m->q4x) {   // the mixer's output into the streams, then the MoE's input from them
+            if (li <= 1 && T > 1) {
+                const std::string p = "l" + std::to_string(li) + ".";
+                q4x_dump_l0((p + "attn_out").c_str(), y, (size_t) T * N);
+                q4x_dump_l0((p + "inj_attn").c_str(), hinj, (size_t) T * q4x::kHc);
+                if (!L.attn) q4x_dump_l0((p + "z").c_str(), z, (size_t) T * g.ssm_value_dim);
+                if (!L.attn) q4x_dump_l0((p + "qkv").c_str(), qkv, (size_t) T * C);
+                if (!L.attn) q4x_dump_l0((p + "gdn_y").c_str(), gdn_y, (size_t) T * g.ssm_value_dim);
+                if (!L.attn) q4x_dump_l0((p + "alpha").c_str(), alpha, (size_t) T * HV);
+                if (!L.attn) q4x_dump_l0((p + "beta").c_str(), beta, (size_t) T * HV);
+            }
+            const bool fimg = hc_img(T);
+            if (fuse_hc)
+                q4x::k_hc_comb_norm<<<dim3(T, q4x::kHc), 512, 0, st>>>(x, y, hinj, L.hc_ffn_norm, hcn, N, m->eps,
+                                                                      fimg ? (q36k::QB*) hcn_q : nullptr);
+            else q4x::k_hc_combine<<<dim3((N + 255) / 256, T), 256, 0, st>>>(x, y, hinj, N);
+            if (li <= 1 && T > 1) q4x_dump_l0(("l" + std::to_string(li) + ".comb_attn").c_str(), x, (size_t) T * m->res_width());
+            void* hq = fuse_mixq && T <= kGemmT && N % 256 == 0 ? xq : nullptr;
+            if (!fuse_hc)
+                q4x::k_hc_norm<<<dim3(T, q4x::kHc), 512, 0, st>>>(x, L.hc_ffn_norm, hcn, N, m->eps,
+                                                                 fimg ? (q36k::QB*) hcn_q : nullptr);
+            hc_rest(L.hc_ffn_di, L.hc_ffn_up, T, h, hq, fimg);
+            if (li <= 1 && T > 1) q4x_dump_l0(("l" + std::to_string(li) + ".mix_ffn").c_str(), h, (size_t) T * N);
+            xq_post = false;
+            if (T <= kGemmT) {   // the experts' and the shared expert's q8_1 input (add_rms_post's fast path makes it)
+                if (!hq) quant(h, N, T, xq);
+                xq_post = true;
+            }
+        } else {
+            add_rms_post(L, T);
+        }
         if (!m->moe) {
             dense_ffn(L, T, wn, hout);
             return;
@@ -2534,6 +3023,27 @@ struct Engine {
         }
         if (!ext) f32mm(L.sh_gate_inp, h, sgate, N, 1, T);
         if (hy_rows) moe_hybrid_cpu(li, T);   // the CPU pool's experts (while the GPU runs the rest), merged
+        if (m->q4x) {   // the MoE's output (combine + gated shared expert) into zeroed y, then into the streams
+            CK(cudaMemsetAsync(y, 0, (size_t) T * N * 4, st));
+            float* xs = x;
+            x = y;
+            moe_end(T, prow, sy, ext ? logits_r + g.n_expert : sgate, nullptr, nullptr, ext ? (int) g.n_expert + 1 : 1);
+            x = xs;
+            if (li <= 1 && T > 1) q4x_dump_l0(("l" + std::to_string(li) + ".ffn_out").c_str(), y, (size_t) T * N);
+            // the next layer of this stage (no PLE module on it): its mixer's norm in the same launch
+            const Layer* nx = fuse_hc && li + 1 < l1 && li + 1 < m->layers.size() && !m->layers[li + 1].ple
+                                  ? &m->layers[li + 1] : nullptr;
+            if (nx) {
+                q4x::k_hc_comb_norm<<<dim3(T, q4x::kHc), 512, 0, st>>>(x, y, hinj, nx->hc_attn_norm, hcn, N, m->eps,
+                                                                      hc_img(T) ? (q36k::QB*) hcn_q : nullptr);
+                hcn_ready = true;
+            } else {
+                q4x::k_hc_combine<<<dim3((N + 255) / 256, T), 256, 0, st>>>(x, y, hinj, N);
+            }
+            if (li <= 1 && T > 1) q4x_dump_l0(("l" + std::to_string(li) + ".comb_ffn").c_str(), x, (size_t) T * m->res_width());
+            xq_ready = false;
+            return;
+        }
         // the combine, the shared expert's gate, the residual add and the next norm in one launch
         moe_end(T, prow, sy, ext ? logits_r + g.n_expert : sgate, wn, hout, ext ? (int) g.n_expert + 1 : 1);
     }
@@ -2573,20 +3083,36 @@ struct Engine {
             stream_begin(seq);
         }
         if (l0 == 0) {
-            K::iq_embed_rows(m->embd_type, m->embd, m->embd_row, m->embd_rows, tok, T, N, x, st);
-            if (map_on) k_put_rows<<<T, kThreads, 0, st>>>(x, d_img, d_map, N);   // a picture's cells take its rows
+            if (m->q4x) {   // the wide residual starts as kHc copies of the embedding
+                K::iq_embed_rows(m->embd_type, m->embd, m->embd_row, m->embd_rows, tok, T, N, y, st);
+                q4x::k_hc_init<<<T, kThreads, 0, st>>>(x, y, N);
+            } else {
+                K::iq_embed_rows(m->embd_type, m->embd, m->embd_row, m->embd_rows, tok, T, N, x, st);
+                if (map_on) k_put_rows<<<T, kThreads, 0, st>>>(x, d_img, d_map, N);   // a picture's cells take its rows
+            }
         }
         // the stage's first layer's norm (later layers: from k_moe_out; a later stage: over the residual handed in), its
-        // q8_1 image made by the layer
-        k_rms<<<T, kThreads, 0, st>>>(x, m->layers[l0].attn_norm, h, N, m->eps);
+        // q8_1 image made by the layer (Qwen4: each layer mixes its own input from the streams)
+        if (!m->q4x) k_rms<<<T, kThreads, 0, st>>>(x, m->layers[l0].attn_norm, h, N, m->eps);
         xq_ready = false;
         for (size_t l = l0; l < l1; ++l) {
             const bool last = l + 1 == m->layers.size();
             // the next layer's norm fused into this one's end; a stage's last layer hands x over (no norm: the next GPU's)
             const float* wn = last ? m->out_norm : l + 1 < l1 ? m->layers[l + 1].attn_norm : nullptr;
             layer(m->layers[l], l, T, p0, pos0, graph_mode, verify, wn, last ? hmain : h);
+            if (m->q4x && !graph_mode && T > 1) q4x_dump_layer(T);
         }
-        if (heads > 0 && l1 == m->layers.size()) head_rows(hmain + (size_t) (T - heads) * N, heads, logits, pick);
+        if (m->q4x && l1 == m->layers.size()) {
+            // hmain: every row's hyper-connection residual (the MTP seeds, hlast); the head's mixer is the output norm
+            CK(cudaMemcpyAsync(hmain, x, (size_t) T * m->res_width() * 4, cudaMemcpyDeviceToDevice, st));
+            if (heads > 0) {
+                hc_pre(x + (size_t) (T - heads) * m->res_width(), m->hc_head_norm, m->hc_head_down, m->hc_head_up, heads,
+                       hhead + (size_t) (T - heads) * N);
+                head_rows(hhead + (size_t) (T - heads) * N, heads, logits, pick);
+            }
+        } else if (heads > 0 && l1 == m->layers.size()) {
+            head_rows(hmain + (size_t) (T - heads) * N, heads, logits, pick);
+        }
     }
     /// The main model over every stage (one stage: its forward): each stage's layers - in the stage's graph that `gx`
     /// picks when `graph` - then the residual x copied to the next stage's GPU.
@@ -2600,7 +3126,7 @@ struct Engine {
                 CK(cudaEventRecord(e->ev_hand, e->st));
                 e->nxt->on();
                 CK(cudaStreamWaitEvent(e->nxt->st, e->ev_hand, 0));
-                CK(cudaMemcpyPeerAsync(e->nxt->x, e->nxt->dev, e->x, e->dev, (size_t) T * m->g.n_embd * 4, e->nxt->st));
+                CK(cudaMemcpyPeerAsync(e->nxt->x, e->nxt->dev, e->x, e->dev, (size_t) T * m->res_width() * 4, e->nxt->st));
             }
         }
         on();
@@ -2609,7 +3135,7 @@ struct Engine {
     /// next stage's input `slot` (chunks alternate the two), which that stage copies into x before its layers - so a stage
     /// runs the next chunk while the one after it runs this one.
     void pass_chunk(int T, int64_t p0, int heads, int slot) {
-        const size_t bytes = (size_t) T * m->g.n_embd * 4;
+        const size_t bytes = (size_t) T * m->res_width() * 4;
         for (Engine *e = this, *prev = nullptr; e != nullptr; prev = e, e = e->nxt) {
             e->on();
             if (prev != nullptr) {
@@ -2671,6 +3197,19 @@ struct Engine {
         const auto& g = m->g;
         const int N = (int) g.n_embd;
         if (main_hybrid && lhy(m->layers.size()) && T > hybrid_t && use_mmq) stream_begin({(int) m->layers.size()});
+        if (m->q4x) {   // graph_mtp: per stream eh_proj([enorm(e) | hnorm(h_s)]), the block, its hyper-connection head
+            const size_t RW = (size_t) m->res_width();
+            K::iq_embed_rows(m->embd_type, m->embd_mtp, m->embd_row, m->embd_rows, tok_m, T, N, y, st);
+            q4x::k_mtp_in<<<dim3(T, q4x::kHc), 256, 0, st>>>(y, seeds, m->mtp_enorm, m->mtp_hnorm, mtp_cat, N, m->eps);
+            mm(m->eh_proj, mtp_cat, x, T * q4x::kHc);
+            layer(m->mtp, m->layers.size(), T, p0, pos0_m, graph_mode, false, nullptr, nullptr);
+            CK(cudaMemcpyAsync(hmtp, x, (size_t) T * RW * 4, cudaMemcpyDeviceToDevice, st));   // the next draft's seeds
+            if (draft) {
+                hc_pre(x + (size_t) (T - 1) * RW, m->mtp_hc_head_norm, m->mtp_hc_head_down, m->mtp_hc_head_up, 1, hhead_m);
+                head_draft(hhead_m);
+            }
+            return;
+        }
         K::iq_embed_rows(m->embd_type, m->embd_mtp, m->embd_row, m->embd_rows, tok_m, T, N, y, st);
         if (map_on) k_put_rows<<<T, kThreads, 0, st>>>(y, d_img, d_map, N);
         k_rms_ld<<<T, kThreads, 0, st>>>(y, N, m->mtp_enorm, mtp_cat, 2 * N, N, m->eps);              // [e | ...]
@@ -2689,6 +3228,11 @@ struct Engine {
     void commit_own(int n_keep) {
         const auto& g = m->g;
         const int HK = (int) g.ssm_k_heads, HV = (int) g.ssm_v_heads, C = (int) g.ssm_conv_channels;
+        if (m->q4x && ple_hist && ple_hist_bak) {   // the PLE state from the snapshot and the kept rows
+            const int HW = q4x::kHc * (int) g.n_embd;
+            q4x::k_ple_commit<<<(HW + 255) / 256, 256, 0, st>>>(ple_hist, ple_hist_bak, pnrm, HW, n_keep);
+            q4x::k_ple_tok_commit<<<1, 32, 0, st>>>(ple_tok, ple_tok_bak, tok, n_keep);
+        }
         for (size_t l = l0; l < l1; ++l) {
             const Layer& L = m->layers[l];
             if (L.attn) continue;
@@ -2966,7 +3510,7 @@ struct Engine {
     /// prompt also runs through it (its K / V for every position: row q reads h_{q-1} and token q).  on_chunk(done) runs
     /// after every chunk; false ends the read there (a cancelled request): the tokens processed are returned.
     template <class F> int64_t process(const int32_t* toks, int64_t n, F on_chunk_) {
-        const int N = (int) m->g.n_embd;
+        const int N = (int) m->res_width();   // (the hidden rows: Qwen4 keeps the residual's width)
         auto on_chunk = [&](int64_t done) -> bool {   // a callback returning void never cancels
             if constexpr (std::is_void_v<decltype(on_chunk_(done))>) {
                 on_chunk_(done);
@@ -3241,7 +3785,18 @@ struct Engine {
                 CK(cudaMemcpy2DAsync(b.vc[l], row, a.vc[l], row, used, (size_t) g.n_head_kv, cudaMemcpyDeviceToDevice, st));
             }
         }
-        CK(cudaMemcpyAsync(b.hlast, a.hlast, (size_t) g.n_embd * 4, cudaMemcpyDeviceToDevice, st));
+        CK(cudaMemcpyAsync(b.hlast, a.hlast, (size_t) m->res_width() * 4, cudaMemcpyDeviceToDevice, st));
+        for (size_t l = 0; l < a.ikr.size() && l < b.ikr.size(); ++l)
+            if (a.ikr[l] && b.ikr[l] && a.pos > 0) {
+                CK(cudaMemcpyAsync(b.ikr[l], a.ikr[l], (size_t) a.pos * q4x::kIdxDim * 2, cudaMemcpyDeviceToDevice, st));
+                CK(cudaMemcpyAsync(b.ikp[l], a.ikp[l], (size_t) (a.pos / m->idx_blk + 1) * q4x::kIdxDim * 2,
+                                   cudaMemcpyDeviceToDevice, st));
+            }
+        if (a.ple_hist && b.ple_hist) {
+            CK(cudaMemcpyAsync(b.ple_hist, a.ple_hist, (size_t) q4x::kPleHist * q4x::kHc * g.n_embd * 4,
+                               cudaMemcpyDeviceToDevice, st));
+            CK(cudaMemcpyAsync(b.ple_tok, a.ple_tok, 2 * sizeof(int32_t), cudaMemcpyDeviceToDevice, st));
+        }
         CK(cudaStreamSynchronize(st));
         b.pos = a.pos;
         b.rdelta = a.rdelta;
@@ -3251,7 +3806,7 @@ struct Engine {
     }
     int hybrid_swaps_after_prompt = 2048;
     /// the MTP seed rows of a prompt chunk: a buffer the block's own forward does not use (`moe_out`, [tmax][N])
-    float* mtp_seed() { return moe_out; }
+    float* mtp_seed() { return m->q4x ? mseed : moe_out; }
 
     /// One speculative step with D MTP drafts (greedy): `x` is the next token (decided, not processed); `fix` the
     /// tokens of the rows the block must redo first (the drafts the last window accepted, seeded by hmain rows
@@ -3262,7 +3817,7 @@ struct Engine {
     /// hand-over of a stopped request to a batch slot) reuses it instead of reading them again.
     int spec_step(int x_tok, const std::vector<int32_t>& fix, int D, std::vector<int32_t>& drafts, int32_t* picks,
                   const std::atomic<bool>* cancel = nullptr) {
-        const int N = (int) m->g.n_embd;
+        const int N = (int) m->res_width();   // the hidden rows (Qwen4: the hyper-connection residual)
         Engine& L = *lst;   // the MTP block, the picks and hlast are the last stage's
         if (main_hybrid) D = std::min<int>(D, (int) (kRebalanceEvery - pos % kRebalanceEvery) - 1);
         const int T0 = (int) fix.size() + 1;   // the redo rows and the row of x
@@ -3343,9 +3898,10 @@ struct Engine {
     bool warming = false;
     void warmup() {
         const auto t0 = Clock::now();
-        warming = true;
+        for_each([](Engine& e) { e.warming = true; });   // every stage (the layer dumps skip the warm-up)
         const int32_t filler = 198;   // a newline: any token works
-        std::vector<int32_t> toks((size_t) tmax, filler);
+        // one prompt chunk (shorter when the context is: Qwen4's dense-exact cap), a GEMM chunk and a decode step
+        std::vector<int32_t> toks((size_t) std::max<int64_t>(kGemmT + 1, std::min<int64_t>(tmax, ctx - kGemmT - 4)), filler);
         process(toks.data(), (int64_t) toks.size(), [](int64_t) {});
         if (tmax > kGemmT + 1) process(toks.data(), kGemmT + 1, [](int64_t) {});   // the smallest GEMM chunk too
         process(&filler, 1, [](int64_t) {});
@@ -3355,7 +3911,7 @@ struct Engine {
             spec_step(filler, fix, mtp_d, drafts, picks);
         }
         sync_all();
-        warming = false;
+        for_each([](Engine& e) { e.warming = false; });
         for (Hy& H : hy) std::fill(H.score.begin(), H.score.end(), 0.0);
         hy_cpu = hy_gpu = hy_swaps = 0;
         hy_cpu_ms = 0;
@@ -4434,6 +4990,30 @@ static int run_engine(int argc, char** argv) {
     } catch (const std::exception& e) {
         std::fprintf(stderr, "lamina: %s\n", e.what());
         return 1;
+    }
+    if (m.q4x) {   // Qwen4 on this path: one session, no MTP drafts (its MTP block's hyper-connection head is not ported)
+        if (batch > 1) {
+            std::fprintf(stderr, "lamina: Qwen4-35B-A3B runs one session on this path: --batch %d ignored\n", batch);
+            batch = 0;
+        }
+        // MTP drafts from the file's own block (graph_mtp), with --mtp N
+        // dense attention is Qwen4's QSA while every visible block is selected: top_k / block blocks plus the incomplete
+        // tail, i.e. top_k + block - 1 cells; past that the QSA indexer selects (m.qsa, set by load()).  The selection keeps
+        // a row's block scores in shared memory (global scratch rows past ~98K cells), 262,144 cells at most.  LAMINA_Q4X_QSA=0: no indexer, the context capped at
+        // the dense-exact bound (A/B); LAMINA_Q4X_DENSE_LONG=1: dense attention past it (an experiment, not the model).
+        const int dense = (int) (m.g.idx_top_k + m.g.idx_block - 1);
+        std::fprintf(stderr, "lamina: Qwen4-35B-A3B: hyper-connections x%d (low rank %d), PLE on layer %d, %s\n", q4x::kHc,
+                     m.hc_lr, m.ple_layer, m.qsa ? "QSA sparse attention (top 2,048 cells by the indexer)"
+                                                 : "dense attention (equal to QSA up to the dense-exact bound)");
+        const char* longer = std::getenv("LAMINA_Q4X_DENSE_LONG");
+        if (!m.qsa && ctx > dense && !(longer && std::string(longer) == "1")) {
+            std::fprintf(stderr, "lamina: Qwen4-35B-A3B: context %d capped at %d cells (LAMINA_Q4X_QSA=0)\n", ctx, dense);
+            ctx = dense;
+        }
+        if (m.qsa && ctx > 262144) {
+            std::fprintf(stderr, "lamina: Qwen4-35B-A3B: context %d capped at 262144 cells\n", ctx);
+            ctx = 262144;
+        }
     }
     // a stage per GPU, chained; stage 0 drives them
     std::vector<std::unique_ptr<Engine>> stages;
