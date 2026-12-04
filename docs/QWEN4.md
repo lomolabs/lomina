@@ -1,0 +1,83 @@
+# Qwen4-35B-A3B on Lomina (branch `qwen4`)
+
+This branch runs Qwen4-35B-A3B (GGUF architecture `qwen4exp` at 2048 wide) on the engine's Qwen3.6 path
+(`src/qwen35`). Tested with Unsloth's UD-Q4_K_XL file (two shards). llama.cpp's Qwen4 implementation was the reference
+for every part below.
+
+## What the port adds
+
+| Part | How it runs here |
+| --- | --- |
+| Hyper-connections | 4 residual streams on every layer, low rank 256; the mixers before attention / GDN and before the MoE, and the head's own mixer in place of the output norm (`src/qwen35/q4x_kernels.cuh`) |
+| Per-layer n-gram embeddings (PLE) | the table (IQ4_NL, about 11.5 GB) stays in pinned host memory; the GPU hashes each token's n-grams and reads only those rows, in place |
+| GDN | Qwen4's sigmoid output gate; the fused `attn_qkv_gate`, `ssm_beta_alpha` and `hc_*_down_inject` tensors read as views |
+| QSA sparse attention | indexer keys in FP16, pooled per block of 4 cells, the exact top 512 blocks plus the incomplete tail (2,048 cells), masked attention; contexts up to 262,144 cells |
+| MTP drafts | the file's own draft block (`--mtp 1`), verify windows with GDN replay and PLE rollback; `--draft-vocab N` limits the draft head to the first N token ids |
+| Tokenizer | the `qwen4` pre-tokenizer (Qwen3.5's split with `ignore_merges`) |
+
+Decode speed work on top (each gives the same bits as the separate kernels, checked by byte-comparing full logits):
+a larger grid for the Q8_0 row kernel on CUDA, the hyper-connection combine fused with the next norm, the mixes and
+norms writing their q8_1 images, and the QSA block scores of a decode step spread over the GPU. Each fusion can be
+turned off with `LAMINA_Q4X_FUSE_HC=0`, `LAMINA_Q4X_FUSE_MIXQ=0`, `LAMINA_Q4X_FUSE_Q=0`, `LAMINA_Q4X_SEL_MB=0`.
+
+## Run
+
+Point the server config's `--native` at the first shard; the second shard is found next to it. On an RTX 3060 + RTX
+3090 pair, put the smaller card first so the head and most layers sit on the larger one:
+
+```
+"args": [
+  "--native", "/models/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+  "--main-gpu", "<RTX 3060 UUID>", "--second-gpu", "<RTX 3090 UUID>",
+  "--layer-split", "6,34", "--mtp", "1", "--draft-vocab", "65536",
+  "--max-context", "32768"
+]
+```
+
+- Without drafts, `--layer-split 5,35` leaves more room on the RTX 3090.
+- For the full 262,144-cell context with f16 K/V, both cards fit with `--layer-split 12,28 --chunk 1024`.
+- One GPU: give only `--main-gpu`; the routed experts that do not fit in VRAM run on the CPU (`--cpu-threads N`) and
+  the hottest ones move into VRAM as requests run.
+- One session per engine on this path: the batch slots (`parallel` > 1) are not ported to Qwen4.
+
+## Accuracy
+
+Teacher-forced: llama.cpp's CUDA backend generates the reference continuation, then llama.cpp CUDA, llama.cpp's CPU
+backend and Lomina score the same token ids; the exact KL divergence of each next-token distribution is taken against
+llama.cpp CUDA over all 248,320 tokens. llama.cpp's own CPU-against-CUDA value is the floor: on this model it is
+0.009 to 0.017 nats, so an absolute threshold like 0.01 does not separate an engine from llama.cpp itself. The gate is
+1.5x the floor.
+
+| Prompt tokens | Steps | Lomina mean KL | llama.cpp floor | Ratio |
+| ---: | ---: | ---: | ---: | ---: |
+| 61 | 513 | 0.0151 | 0.0147 | 1.03 |
+| 73 | 513 | 0.0112 | 0.0133 | 0.84 |
+| 73 | 513 | 0.0112 | 0.0131 | 0.85 |
+| 73 | 513 | 0.0143 | 0.0141 | 1.01 |
+| 1,646 | 198 | 0.0076 | 0.0170 | 0.45 |
+| 2,253 | 65 | 0.0112 | 0.0123 | 0.91 |
+| 6,878 | 257 | 0.0103 | 0.0103 | 1.00 |
+| 13,330 | 257 | 0.0080 | 0.0089 | 0.89 |
+| 13,330 at 262,144 cells (12,28, 1,024-token chunks) | 257 | 0.0096 | 0.0089 | 1.07 |
+
+Both GPUs, `--layer-split 5,35`. With MTP drafts the greedy output equals the output without them, token for token,
+on the same layer split. A different split changes the bits (kernels tuned per card add in another order), so keep
+the split fixed when comparing outputs. With experts on the CPU (one GPU), a verify window's CPU products round
+differently from a single token's, so the greedy text with drafts can drift from the text without them.
+
+## Speed
+
+One stream, the same file, the same 16 CPU cores and GPU power caps, an RTX 3090 and an RTX 3060 in one workstation.
+Temperature 0, two short prompts, up to 512 output tokens, median tok/s:
+
+| Setup | Lomina, MTP drafts | Lomina, no drafts | llama.cpp, Unsloth's setup with MTP drafts | llama.cpp `--fit` |
+| --- | ---: | ---: | ---: | ---: |
+| Both GPUs | 158.3 | 110.0 | 101.9 | 99.1 |
+| RTX 3090 alone | 153.8 | 104.6 | 102.4 | 84.3 |
+| RTX 3060 alone | 64.3 | 49.8 | 36.1 | 28.0 |
+
+- After a 32K-token prompt, both GPUs: 143.9 tok/s with drafts against 105.1 for llama.cpp in Unsloth's setup.
+- One GPU reads prompts 2.8x to 6.7x faster than Unsloth's setup, which computes the prompt's experts on the CPU.
+- On both GPUs, llama.cpp `--fit` reads long prompts faster: 3,983 against 2,906 tok/s at 32K.
+- Sampled decode is about even: the drafts run at temperature 0 only.
+- The RTX 3060 alone reached 84 C in our case under long runs; two of its runs stopped at that limit.

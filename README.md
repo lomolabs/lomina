@@ -9,6 +9,9 @@ serving on a two-socket workstation, measured against llama.cpp.
 [![CodeQL](https://github.com/lomolabs/lomina/actions/workflows/codeql.yml/badge.svg?branch=main)](https://github.com/lomolabs/lomina/actions/workflows/codeql.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
+**This branch, `qwen4`, adds Qwen4-35B-A3B:** hyper-connections, the n-gram embedding table, QSA sparse attention and
+the model's own MTP drafts, measured against llama.cpp on an RTX 3090 and an RTX 3060. See [docs/QWEN4.md](docs/QWEN4.md).
+
 **Strata engine + Lamina fork + [67 engine patches](docs/PATCHES.md) + Linux performance tuning.** Each patch is one commit, and
 [docs/PATCHES.md](docs/PATCHES.md) lists them all by area, with links; the report measures what they do.
 
