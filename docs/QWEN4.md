@@ -656,3 +656,71 @@ lookup drafts too. Each session has its own drafter, over its prompt and every t
   - a quote on 2 streams: 74.4 to 84.7 (+14%);
   - 2 streams at temperature 0: 94.3 to 93.9; 2 streams sampled: 85.9 to 83.1 (-3%).
   - The RTX 3090 was not measured.
+
+## Prompt staging loan (`LAMINA_Q36_STAGE_LOAN=1`, opt-in)
+
+In hybrid mode (one GPU, experts on the CPU) the Qwen4 engine keeps a pair of staging buffers on the GPU, 1.10 GiB in
+all for UD-Q4_K_XL. A prompt chunk longer than `--hybrid-rows` (128) streams each layer's 256 experts through them to
+MMQ. Nothing else uses that VRAM: decode steps, verify and lookup windows, batch rows and prompts of 128 tokens or fewer
+all run on the expert slots and the CPU pool.
+
+This change lends that VRAM to the slots. With the switch on:
+
+- The staging pair is built from CUDA VMM chunks (2 MiB). The same chunks also back the last slots of every hybrid layer.
+  Each chunk is lent to one layer, and each layer's slot array is one address range: its first slots sit on its own
+  chunks, the rest on staging chunks.
+- Every layer gets the same number of extra slots: the most the staging chunks hold, and at most 255 slots a layer in
+  all.
+  The log says how many, for example
+  `staging loan (LAMINA_Q36_STAGE_LOAN=1): 163 slots per layer, 149 on own VRAM and 14 on the staging pair's chunks`.
+  The "hybrid experts: N of 256" line then shows the total.
+- A streamed prompt chunk takes the loan. The lent slots then hold staging bytes, and the stream copies their experts
+  from host memory instead of from the slot.
+- The first batch that reads the slots afterwards (the prompt's short last chunk, the first decode step, another
+  stream's window, a rebalance) waits for the stream. It then copies the same experts back from host memory: 13-14
+  slot-rows, about 90 ms. The slot tables never change for the loan.
+- Prompts of 128 tokens or fewer, decode and windows never take the loan.
+
+**Outputs.** The loan changes how many experts are resident, so one-GPU logits change, as any change of the slot count
+does (GPU and CPU expert arithmetic round differently, see "Expert placement"). That is why it is opt-in and KL-gated.
+With the switch on, a run is deterministic: two fresh processes with the same requests give the same bytes. A run with
+N slots in all is byte-identical to the same run without the loan at N slots, so the loan itself adds nothing but the
+extra slots.
+
+**`--expert-slots N` with the loan:** N slots in all, as many as possible on staging chunks.
+
+**Where it applies:** one GPU (no layer split), main layers hybrid, the prompt path on MMQ, a GPU with VMM. Otherwise
+the engine says `LAMINA_Q36_STAGE_LOAN ignored: <why>` and runs as without it.
+
+**Logging:** `LAMINA_Q36_LOAN_LOG` set to any value prints each refill (`staging loan: 14 slot-rows back in 91.5 ms`).
+
+**Interactions** (each tested byte-identical against the build without the loan at the same slot count, except where
+noted):
+- Prompt groups (`--prompt-group`): the group's stream takes the loan once a group.
+- Pooled pages: no interaction (the K/V pool is not VMM-grown).
+- Batch rows (`--batch-mtp`): a window refills before it runs. While one stream reads a long prompt and the other
+  decodes, each chunk takes the loan and the next window gives it back: one refill a chunk. Not measured.
+- Lookup windows: at most 8 rows, never streamed.
+- Starting profile and rebalance: the profile fills all N slots; the rebalance refills first, then runs as before.
+
+**Tests** (262,144 cells, q8_0 K/V, prompt groups 8192, automatic slots, placement live; RTX 3090 `--mtp 2` with the
+starting profile from "Expert placement", RTX 3060 `--mtp 1`; a 6,878-token prompt and 256 forced steps):
+- Off: full logits, prefill state digests and stdout identical to the build without this change (149 slots on the
+  RTX 3090, 2 on the RTX 3060).
+- On, against the build without it at the same total slot count (32K cells; RTX 3090 168 slots = 155 own + 13 lent,
+  RTX 3060 20 = 7 + 13): identical with fixed slots, with the rebalance live, with 2 sessions in batch rows
+  (`--batch-mtp`, `LAMINA_Q36_IL=exact`; 257 + 513 steps) and with `--spec-lookup 16`; prefill digests identical.
+- On, deterministic: two fresh processes identical (RTX 3090 163 slots, RTX 3060 15).
+- KL (6 items, against llama.cpp CUDA, as a multiple of llama.cpp's own CPU-vs-CUDA floor, worst / pooled; gate 1.5x
+  per item): RTX 3090 without the loan (149 slots) 1.13 / 0.92, with it (163) 1.20 / 0.89; RTX 3060 without (2 slots)
+  1.05 / 0.86, with (15) 1.07 / 0.87.
+
+**Speed** (lamina-server, 2 slots, 262,144 cells, tok/s):
+- RTX 3090 at 280 W, 151 -> 164 slots, one run each, mean of 3 reps: temperature 0 one stream 140.9 -> 139.5 (-1.0%),
+  sampled 121.0 -> 123.3 (+1.9%), 2 streams 168.5 and 176.9 (no gain shown: the first 2-stream rep varies
+  with what ran before), 34K prompt 2,894 -> 2,869 (-0.9%; a refill of 93 ms per streamed prompt).
+- RTX 3060 at 100 W, on a build with the later NUMA duplicate arena on in both runs, 4 -> 17 experts per
+  layer in VRAM, one rep each: temperature 0 one stream 68.9 -> 73.3, sampled 60.1 -> 66.4, 2 streams 83.9 -> 90.7, a
+  quote request 88.3 -> 92.2 (its stream count was not recorded).
+- The slot counts differ by context and tool: lamina-q36 at 262,144 cells (KL, tests), lamina-server (speed), and
+  32K cells for the same-count checks, where more slots fit.

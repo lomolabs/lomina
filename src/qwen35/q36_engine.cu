@@ -22,6 +22,7 @@
 #include "lamina/core/expert_cache.hpp"   // the STRP profile reader / writer
 #include "lamina/core/cuda_host.hpp"
 #include "lamina/core/family_layout.hpp"
+#include "lamina/core/vmm.hpp"        // the staging loan
 #include "lamina/kernels/fused_gdn.hpp"
 #include "lamina/kernels/iq_kernels.hpp"
 #include "lamina/kernels/native_mmvq.hpp"
@@ -2110,6 +2111,62 @@ struct Engine {
     cudaEvent_t ev_copy[2] = {}, ev_used[2] = {};
     std::vector<int> stream_seq;   // the state indices a streamed forward visits, in order
     int stream_pos = 0;
+    // the staging loan (LAMINA_Q36_STAGE_LOAN=1, opt-in; one GPU, the hybrid prompt path on MMQ).  The staging
+    // pair is VMM chunks that also back every hybrid layer's last slots (loan_base .. n_slots - 1), so a layer has more
+    // slots for the same VRAM.  The slot tables never change for the loan: while streamed forwards use the staging
+    // (loan_out) those slots hold staging bytes, no hybrid-rows batch runs, and stream_kick copies their experts from
+    // host memory; the first hybrid-rows batch or rebalance after it puts the same experts back (loan_home).  So the
+    // placement and the bits are those of n_slots ordinary slots.
+    bool loan_on = false, loan_out = false;
+    int loan_base = 0;             // the first slot on the staging's chunks
+    size_t loan_tail_at = 0;       // a staging buffer's kMmqTail zero bytes start here (re-zeroed at each take)
+    long long loan_cycles = 0;     // refills since the start (warm-up included)
+    double loan_ms = 0;            // their time
+    cudaEvent_t ev_loan = nullptr;
+    /// A streamed forward starts: the staging takes the slots' chunks (after every earlier reader of those slots)
+    void loan_take() {
+        if (!loan_on || loan_out) return;
+        CK(cudaEventRecord(ev_loan, st));
+        CK(cudaStreamWaitEvent(cst, ev_loan, 0));
+        for (int b = 0; b < 2; ++b) CK(cudaMemsetAsync(stage[b] + loan_tail_at, 0, kMmqTail, cst));
+        loan_out = true;
+    }
+    /// Before anything reads or writes the slots again: the staging is done, the lent slots get their experts back from
+    /// host memory (whole strides: the padding is zero there) and each layer's kMmqTail is zero again
+    void loan_home() {
+        if (!loan_out) return;
+        if (stream_pos < (int) stream_seq.size()) {
+            std::fprintf(stderr, "lamina: staging loan: slots needed while the expert stream runs (layer %d of %zu)\n",
+                         stream_pos, stream_seq.size());
+            throw Fatal{1};
+        }
+        const auto t0 = Clock::now();
+        CK(cudaStreamSynchronize(cst));
+        int rows = 0;
+        for (size_t li = 0; li < hy.size(); ++li) {
+            if (!lhy(li)) continue;
+            const Layer& L = layer_at((int) li);
+            const Hy& H = hy[li];
+            for (int s = loan_base; s < L.n_slots;) {   // runs of slots holding consecutive experts, one copy each
+                int e = s + 1;
+                while (e < L.n_slots && H.exp_in_slot[(size_t) e] == H.exp_in_slot[(size_t) e - 1] + 1) ++e;
+                CK(cudaMemcpyAsync(L.blobs + (size_t) s * L.stride, L.hblobs + (size_t) H.exp_in_slot[(size_t) s] * L.stride,
+                                   (size_t) (e - s) * L.stride, cudaMemcpyHostToDevice, st));
+                s = e;
+            }
+            CK(cudaMemsetAsync(L.blobs + (size_t) L.n_slots * L.stride, 0, kMmqTail, st));
+            rows = std::max(rows, L.n_slots - loan_base);
+        }
+        CK(cudaStreamSynchronize(st));
+        loan_out = false;
+        const double ms = ms_since(t0);
+        ++loan_cycles;
+        loan_ms += ms;
+        static const bool say = std::getenv("LAMINA_Q36_LOAN_LOG") != nullptr;
+        if (say && !warming)
+            std::fprintf(stderr, "lamina: staging loan: %d slot-rows back in %.1f ms (refill %lld, %.0f ms in all)\n", rows,
+                         ms, loan_cycles, loan_ms);
+    }
     // layer-major prompt groups (--prompt-group N / LAMINA_Q36_PROMPT_GROUP=N tokens, opt-in; Qwen4, one GPU, the
     // hybrid prompt path on MMQ).  A group is group_n consecutive prompt chunks of tmax tokens: each layer runs over all
     // of them before the next layer, so its experts are streamed once a group instead of once a chunk; every (layer,
@@ -3501,6 +3558,7 @@ struct Engine {
         // layers: when only the MTP block is hybrid it has no staging buffers); the all-resident path below would read
         // its slot-indexed blobs by expert id (--hybrid-rows under 8)
         const bool hy_rows = lhy(li) && !(main_hybrid && T > hybrid_t && T > kGemmT && use_mmq);
+        if (hy_rows) loan_home();   // the slots are read from here on
         const bool mmq_rows = !hy_rows && T > kGemmT && use_mmq;
         if (!(!mmq_rows && route_group(L, hy_rows ? hy[li].slot_of_d : nullptr, T, ext ? (int) g.n_expert + 1 : (int) g.n_expert)))
             K::native_router_topk(logits_r, ids, ewts, (int) g.n_expert, Kp, T, st);
@@ -3791,6 +3849,7 @@ struct Engine {
 
     /// A streamed forward over the state indices `seq`: the first two layers' experts start copying now.
     void stream_begin(const std::vector<int>& seq) {
+        loan_take();   // the staging loan (off: nothing)
         stream_seq = seq;
         stream_pos = 0;
         for (int i = 0; i < 2 && i < (int) seq.size(); ++i) stream_kick(i);
@@ -3810,13 +3869,18 @@ struct Engine {
         if (all || 2 * L.n_slots < ne) {
             CK(cudaMemcpyAsync(stage[b], L.hblobs, L.stride * (size_t) ne, cudaMemcpyHostToDevice, cst));
         } else {
+            // while the loan is out, a slot from loan_base on holds staging bytes: its expert comes from host memory
+            auto in_vram = [&](int ex) {
+                const int s = H.slot_of[(size_t) ex];
+                return s >= 0 && !(loan_out && s >= loan_base);
+            };
             for (int ea = 0; ea < ne;) {
-                const bool held = H.slot_of[(size_t) ea] >= 0;
+                const bool held = in_vram(ea);
                 int eb = ea + 1;
                 if (held)   // consecutive slots holding consecutive experts
-                    while (eb < ne && H.slot_of[(size_t) eb] == H.slot_of[(size_t) eb - 1] + 1) ++eb;
+                    while (eb < ne && in_vram(eb) && H.slot_of[(size_t) eb] == H.slot_of[(size_t) eb - 1] + 1) ++eb;
                 else
-                    while (eb < ne && H.slot_of[(size_t) eb] < 0) ++eb;
+                    while (eb < ne && !in_vram(eb)) ++eb;
                 const size_t n = (size_t) (eb - ea) * L.stride;
                 if (held)
                     CK(cudaMemcpyAsync(stage[b] + (size_t) ea * L.stride, L.blobs + (size_t) H.slot_of[(size_t) ea] * L.stride,
@@ -3998,6 +4062,7 @@ struct Engine {
     void rebalance(int max_swaps) {
         static const bool off = std::getenv("LAMINA_Q36_FIXED_SLOTS") != nullptr;   // the slots as placed (tests)
         if (!m->hybrid || off || warming) return;
+        loan_home();   // the slots it may replace hold their experts again
         ++rb_calls;
         if (rb_mode == 1) {
             rebalance_ranked(max_swaps);
@@ -5270,13 +5335,58 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
         const size_t left = budget2 > total_main ? budget2 - total_main : 0;
         S = (int) std::min<size_t>((size_t) ne, left / m.mtp.stride);
     }
+    // the staging loan (LAMINA_Q36_STAGE_LOAN=1).  The staging pair becomes C chunks of the VMM granularity; each
+    // layer's slots are a VMM range whose chunks past its first loan_base slots are staging chunks (each lent to one
+    // layer).  Auto slots: S as before on own chunks, plus the most slots every layer can add on the staging's chunks
+    // (at most ne - 1 a layer).  --expert-slots N: N in all, the fewest own (the most lent) that fit.
+    bool loan = false;
+    int loan_base = S;
+    size_t lG = 0, lSB = 0;
+    int64_t lC = 0;
+    auto lchunks = [&](size_t b) { return (int64_t) ((b + lG - 1) / lG); };
+    auto lneed = [&](int tot, int base) {
+        int64_t n = 0;
+        for (Layer* L : all) n += lchunks((size_t) tot * L->stride + kMmqTail) - lchunks((size_t) base * L->stride);
+        return n;
+    };
+    if (env_switch("LAMINA_Q36_STAGE_LOAN", false)) {
+        const char* why = !E.main_hybrid || mtp_only                     ? "the main layers are not hybrid"
+                          : staging == 0                                 ? "no staging pair (the hybrid prompt path on MMQ only)"
+                          : m.stage_dev.size() > 1 || E.nxt != nullptr   ? "one GPU only (no layer split)"
+                          : !lamina::core::vmm_available()               ? "no CUDA VMM on this GPU"
+                          : S <= 0                                       ? "no expert slots"
+                                                                         : nullptr;
+        int tot = S, base = S;
+        if (why == nullptr) {
+            lG = (size_t) lamina::core::vmm_granularity();
+            lSB = (max_layer + kMmqTail + lG - 1) / lG * lG;
+            lC = (int64_t) (2 * lSB / lG);
+            if (slots > 0) {
+                while (base > 0 && lneed(tot, base - 1) <= lC) --base;
+            } else {
+                while (tot + 1 < ne && lneed(tot + 1, base) <= lC) ++tot;
+            }
+            if (tot == base) why = "the staging pair holds no slot";
+        }
+        if (why != nullptr) {
+            std::fprintf(stderr, "lamina: LAMINA_Q36_STAGE_LOAN ignored: %s\n", why);
+        } else {
+            loan = true;
+            loan_base = base;
+            std::fprintf(stderr, "lamina: staging loan (LAMINA_Q36_STAGE_LOAN=1): %d slots per layer, %d on own VRAM and %d "
+                         "on the staging pair's chunks (%lld of %lld chunks of %zu KiB lent); a streamed prompt takes them, "
+                         "the first batch after it puts the same experts back\n", tot, base, tot - base,
+                         (long long) lneed(tot, base), (long long) lC, lG >> 10);
+            S = tot;
+        }
+    }
     {   // what the hybrid mode allocates next (the staging pair, the CPU part's outputs, the slots) against the VRAM the
         // sessions and the context left: said with the numbers instead of a cudaMalloc failure (8 slots on a 12 GB card)
         const size_t Tn = (size_t) E.tmax, Nn = (size_t) g.n_embd, Kn = (size_t) m.top_k;
         size_t need = staging + Tn * Kn * Nn * 4 + Tn * Kn * 4;
         for (Layer* L : all) {
             if (mtp_only && L != &m.mtp) need += L->stride * (size_t) ne + kMmqTail;
-            else need += (S > 0 ? (size_t) S * L->stride + kMmqTail : 0);
+            else need += (S > 0 ? (size_t) (loan ? loan_base : S) * L->stride + kMmqTail : 0);
         }
         if (need > fr) {
             err = "not enough VRAM left for the hybrid experts' buffers and slots (" + std::to_string((need >> 20)) +
@@ -5315,6 +5425,29 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
     const bool pinned = arena.pinned;
     size_t hi = 0;   // the next hybrid layer's block
     long long prof_hits = 0;   // slots filled from --expert-profile's ranking
+    // the staging pair's chunks, mapped as the two buffers (zeroed), lent to the layers' last slots below.  The
+    // ranges live as long as the process (never released: a chunk is mapped twice).
+    std::vector<lamina::core::VmmChunk> lpool;
+    int64_t lnext = 0;
+    if (loan) {
+        for (int64_t c = 0; c < lC; ++c) {
+            const lamina::core::VmmChunk h = lamina::core::vmm_chunk_new();
+            if (h == 0) {
+                err = "the staging loan: no VRAM for the staging pair's chunks";
+                return false;
+            }
+            lpool.push_back(h);
+        }
+        auto* R = new lamina::core::VmmRange;
+        int64_t k = 0;
+        if (!R->reserve((uint64_t) (2 * lSB)) || !R->map_range(0, lC, [&] { return lpool[(size_t) k++]; })) {
+            err = "the staging loan: mapping the staging pair failed";
+            return false;
+        }
+        E.stage[0] = R->base();
+        E.stage[1] = R->base() + lSB;
+        CK(cudaMemset(R->base(), 0, 2 * lSB));
+    }
     E.hy.resize(all.size());
     for (size_t li = 0; li < all.size(); ++li) {
         Layer& L = *all[li];
@@ -5350,8 +5483,19 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
                 }
             std::sort(pick.begin(), pick.end());
         }
+        if (S > 0 && loan) {   // own chunks for the first loan_base slots, the staging's for the rest
+            auto* R = new lamina::core::VmmRange;
+            const int64_t nl = lchunks(L.stride * (size_t) S + kMmqTail), own = lchunks(L.stride * (size_t) loan_base);
+            bool ok = R->reserve((uint64_t) nl * lG) && R->map_range(0, own, [] { return (lamina::core::VmmChunk) 0; });
+            ok = ok && lnext + (nl - own) <= lC && R->map_range(own, nl, [&] { return lpool[(size_t) lnext++]; });
+            if (!ok) {
+                err = "the staging loan: mapping layer slots failed";
+                return false;
+            }
+            L.blobs = R->base();
+        }
         if (S > 0) {
-            CK(dmalloc(&L.blobs, L.stride * (size_t) S + kMmqTail));
+            if (!loan) CK(dmalloc(&L.blobs, L.stride * (size_t) S + kMmqTail));
             CK(cudaMemset(L.blobs, 0, L.stride * (size_t) S + kMmqTail));
             if (pick.empty()) CK(cudaMemcpy(L.blobs, L.hblobs, L.stride * (size_t) S, cudaMemcpyHostToDevice));
             else
@@ -5391,12 +5535,24 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
     if (staging) {
         CK(stream_new(&E.cst, cudaStreamNonBlocking));
         for (int b = 0; b < 2; ++b) {
-            CK(dmalloc(&E.stage[b], max_layer + kMmqTail));
-            CK(cudaMemset(E.stage[b], 0, max_layer + kMmqTail));
+            if (!loan) {   // (the loan mapped them above)
+                CK(dmalloc(&E.stage[b], max_layer + kMmqTail));
+                CK(cudaMemset(E.stage[b], 0, max_layer + kMmqTail));
+            }
             CK(event_new(&E.ev_copy[b], cudaEventDisableTiming));
             CK(event_new(&E.ev_used[b], cudaEventDisableTiming));
             CK(cudaEventRecord(E.ev_used[b], E.st));
         }
+    }
+    if (loan) {
+        if (lnext != lneed(S, loan_base)) {
+            err = "the staging loan: lent chunks do not add up";
+            return false;
+        }
+        CK(event_new(&E.ev_loan, cudaEventDisableTiming));
+        E.loan_on = true;
+        E.loan_base = loan_base;
+        E.loan_tail_at = max_layer;
     }
     // the pool: one worker per core this process may run on (sched_getaffinity, one per physical core), except the last,
     // which the host thread takes (CorePlacement).  --cpu-threads above those cores is clamped to them on Qwen4
