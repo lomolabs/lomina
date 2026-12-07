@@ -2101,6 +2101,7 @@ struct Engine {
     std::vector<lamina::kernels::cpu::ExpertJobMulti> jobs;
     bool pool_fused = false;   // LAMINA_POOL_FUSED: a layer's CPU experts as one pool phase (run_fused_native)
     uint64_t pool_parts0 = 0, pool_stolen0 = 0;   // the pool's NUMA counts at the end of the warm-up
+    uint64_t pool_dup0[2] = {0, 0};               // parts read from each copy at the end of the warm-up
 #endif
     float *h_h = nullptr, *cpu_out = nullptr, *ecpu = nullptr;
     int32_t *h_ids = nullptr, *h_miss = nullptr, *d_miss = nullptr, *h_cnt = nullptr;
@@ -5007,6 +5008,8 @@ struct Engine {
             pool->ms_multi_gu = pool->ms_multi_q = pool->ms_multi_down = 0;
             pool_parts0 = pool->numa_parts();
             pool_stolen0 = pool->numa_stolen();
+            pool_dup0[0] = pool->dup_parts(0);
+            pool_dup0[1] = pool->dup_parts(1);
         }
 #endif
         reset();
@@ -5109,6 +5112,11 @@ void fill_arena(const std::vector<Layer*>& ls, const std::vector<uint8_t*>& base
 ///    half of experts prefers node 0 and the rest node 1, on whole 2 MiB pages (numa.hpp).  The node ranges go to the
 ///    pool (ExpertPool::set_numa), whose fused layer (LAMINA_POOL_FUSED=1) gives each thread its own node's experts
 ///    first.
+///  - LAMINA_ARENA_NUMA_DUP=1 (opt-in, two NUMA nodes): the same mapping twice as long; the first copy prefers
+///    node 0 and is the one page-locked (the GPU's copies and slots read it), the second, filled with the same bytes,
+///    prefers node 1 and is read only by the CPU pool: each pool thread reads its own node's copy
+///    (ExpertPool::set_numa_dup), so no expert row crosses the socket link and no thread steals.  It takes the arena's
+///    size again in host memory (not page-locked).  It replaces LAMINA_ARENA_NUMA_SPLIT where both are set.
 /// Only the place and paging of the bytes change: the same bytes at the same offsets within each layer.  Where the
 /// mapping, the advice, the binding or a page-lock fails, the arena falls back (said on stderr): no advice keeps 4 KiB
 /// pages, no binding keeps the process policy, no mapping or page-lock the cudaHostAlloc block.
@@ -5117,6 +5125,12 @@ struct HostArena {
     std::vector<lamina::kernels::cpu::BlobNodeRange> ranges;   // LAMINA_ARENA_NUMA_SPLIT: each layer half's node
     bool pinned = false, anon = false;
     long long sampled = 0, on_node = 0;   // the split's page sample: pages read, pages on their range's node
+    // LAMINA_ARENA_NUMA_DUP: the node-0 copy [dup_lo, dup_hi) and the node-1 copy's offset (0: no duplicate); every
+    // 2 MiB page of each copy checked: pages on node 0 / node 1 / elsewhere or unknown
+    const uint8_t* dup_lo = nullptr;
+    const uint8_t* dup_hi = nullptr;
+    std::ptrdiff_t dup_delta = 0;
+    long long dup_pages[2][3] = {{0, 0, 0}, {0, 0, 0}};
 };
 
 bool host_arena(const Model& m, const std::vector<Layer*>& ls, int64_t ne, size_t host, HostArena& A, std::string& err) {
@@ -5124,9 +5138,20 @@ bool host_arena(const Model& m, const std::vector<Layer*>& ls, int64_t ne, size_
     const auto t0 = Clock::now();
     const std::string thp = thp_mode();
     const bool huge = env_switch("LAMINA_ARENA_HUGEPAGES", m.q4x && (thp == "always" || thp == "madvise"));
-    const bool split = env_switch("LAMINA_ARENA_NUMA_SPLIT", false);
+    bool split = env_switch("LAMINA_ARENA_NUMA_SPLIT", false);
+    bool dup = env_switch("LAMINA_ARENA_NUMA_DUP", false);
+    if (dup && C::numa_nodes() != 2) {
+        std::fprintf(stderr, "lamina: LAMINA_ARENA_NUMA_DUP needs two NUMA nodes (%d here): one copy of the experts\n",
+                     C::numa_nodes());
+        dup = false;
+    }
+    if (dup && split) {
+        std::fprintf(stderr, "lamina: LAMINA_ARENA_NUMA_DUP replaces LAMINA_ARENA_NUMA_SPLIT: a copy of the experts on each "
+                     "node, no split\n");
+        split = false;
+    }
 #if !defined(_WIN32)
-    if (huge || split) {
+    if (huge || split || dup) {
         constexpr size_t kAlign = (size_t) 2 << 20;
         std::vector<size_t> at, size;
         size_t total = 0;
@@ -5135,7 +5160,15 @@ bool host_arena(const Model& m, const std::vector<Layer*>& ls, int64_t ne, size_
             size.push_back((L->stride * (size_t) ne + kMmqTail + kAlign - 1) / kAlign * kAlign);
             total += size.back();
         }
-        void* mp = mmap(nullptr, total + kAlign, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        const size_t span = dup ? 2 * total : total;   // LAMINA_ARENA_NUMA_DUP: the second copy right after the first
+        void* mp = mmap(nullptr, span + kAlign, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (mp == MAP_FAILED && dup) {
+            std::fprintf(stderr, "lamina: LAMINA_ARENA_NUMA_DUP: no anonymous mapping of %.1f GiB: one copy of the "
+                         "experts\n", (double) span / 1073741824.0);
+            dup = false;
+            mp = mmap(nullptr, total + kAlign, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        }
+        const size_t mapped = (dup ? 2 * total : total) + kAlign;
         if (mp == MAP_FAILED) {
             std::fprintf(stderr, "lamina: expert arena: no anonymous mapping of %.1f GiB: one cudaHostAlloc block instead\n",
                          (double) total / 1073741824.0);
@@ -5143,14 +5176,14 @@ bool host_arena(const Model& m, const std::vector<Layer*>& ls, int64_t ne, size_
             // not into a child: the server forks (popen, tools) after loading, and a fork copies page-locked anonymous
             // pages at once (here 20 GiB: lamina-server's start took 27 s longer); cudaHostAlloc's block is not inherited
             // either
-            if (madvise(mp, total + kAlign, MADV_DONTFORK) != 0)
+            if (madvise(mp, mapped, MADV_DONTFORK) != 0)
                 std::fprintf(stderr, "lamina: expert arena: MADV_DONTFORK refused: a fork of this process copies the arena\n");
             uint8_t* base = (uint8_t*) (((uintptr_t) mp + kAlign - 1) & ~(uintptr_t) (kAlign - 1));
             std::string pages = "4 KiB pages";
             if (huge) {
                 if (thp == "never")
                     std::fprintf(stderr, "lamina: expert arena: this host's transparent huge pages are off (never): 4 KiB pages\n");
-                else if (madvise(base, total, MADV_HUGEPAGE) != 0)
+                else if (madvise(base, mapped - kAlign, MADV_HUGEPAGE) != 0)
                     std::fprintf(stderr, "lamina: expert arena: the kernel refused huge pages (MADV_HUGEPAGE): 4 KiB pages\n");
                 else
                     pages = "2 MiB pages advised (THP " + (thp.empty() ? std::string("unknown") : thp) + ")";
@@ -5178,10 +5211,26 @@ bool host_arena(const Model& m, const std::vector<Layer*>& ls, int64_t ne, size_
                     }
                 }
             }
+            if (dup && !(C::numa_prefer(base, total, 0) && C::numa_prefer(base + total, total, 1))) {
+                // both copies keep the process policy: no gain, so no second copy either
+                std::fprintf(stderr, "lamina: the kernel refused the expert arena's NUMA binding: one copy of the experts "
+                             "(LAMINA_ARENA_NUMA_DUP off)\n");
+                dup = false;   // the second half stays mapped and untouched: no memory (unmapped with the rest)
+            }
             std::vector<uint8_t*> bases;
             for (size_t i = 0; i < ls.size(); ++i) bases.push_back(base + at[i]);
             fill_arena(ls, bases, ne);
-            const long long hp = anon_huge_bytes(base, base + total);   // before the page-lock splits the mappings
+            if (dup) {   // the same bytes again, first touched under node 1's binding
+                std::vector<uint8_t*> bases1;
+                for (size_t i = 0; i < ls.size(); ++i) bases1.push_back(base + total + at[i]);
+                fill_arena(ls, bases1, ne);
+                for (int c = 0; c < 2; ++c)
+                    for (size_t o = 0; o < total; o += kAlign) {
+                        const int nd = C::numa_node_of(base + (size_t) c * total + o);
+                        ++A.dup_pages[c][nd == 0 ? 0 : nd == 1 ? 1 : 2];
+                    }
+            }
+            const long long hp = anon_huge_bytes(base, base + (dup ? 2 * total : total));   // before the page-lock splits the mappings
             long long sampled = 0, on_node = 0;
             for (const C::BlobNodeRange& r : ranges)
                 for (const uint8_t* p : {r.lo, r.lo + (r.hi - r.lo) / 2, r.hi - 4096}) {
@@ -5200,29 +5249,44 @@ bool host_arena(const Model& m, const std::vector<Layer*>& ls, int64_t ne, size_
             if (ce != cudaSuccess) {
                 (void) cudaGetLastError();
                 for (void* p : locked) cudaHostUnregister(p);
-                munmap(mp, total + kAlign);
+                munmap(mp, mapped);
+                A.dup_pages[0][0] = A.dup_pages[0][1] = A.dup_pages[0][2] = 0;
+                A.dup_pages[1][0] = A.dup_pages[1][1] = A.dup_pages[1][2] = 0;
                 std::fprintf(stderr, "lamina: expert arena: page-locking layer %zu of %zu failed (%s): one cudaHostAlloc "
                              "block instead\n", locked.size() + 1, ls.size(), cudaGetErrorString(ce));
             } else {
-                own(&Owned::maps, std::make_pair(mp, total + kAlign));
+                own(&Owned::maps, std::make_pair(mp, mapped));
                 for (void* p : locked) own(&Owned::registered, p);
                 A.base = std::move(bases);
                 A.ranges = std::move(ranges);
                 A.pinned = A.anon = true;
                 A.sampled = sampled;
                 A.on_node = on_node;
+                if (dup) {
+                    A.dup_lo = base;
+                    A.dup_hi = base + total;
+                    A.dup_delta = (std::ptrdiff_t) total;
+                }
                 std::fprintf(stderr, "lamina: expert arena: %.2f GiB anonymous, %s, %s on 2 MiB pages before page-locking"
                              "%s; filled and page-locked in %.1f s\n", (double) total / 1073741824.0, pages.c_str(),
                              hp < 0 ? "unknown" : (std::to_string(hp >> 20) + " MiB").c_str(),
-                             A.ranges.empty() ? "" : ", each layer's halves on NUMA nodes 0 and 1",
+                             A.ranges.empty() ? (dup ? ", a second copy (not page-locked) for NUMA node 1" : "")
+                                              : ", each layer's halves on NUMA nodes 0 and 1",
                              ms_since(t0) / 1000.0);
+                if (dup)
+                    std::fprintf(stderr, "lamina: NUMA duplicate arena: 2 x %.2f GiB; copy 0: %lld of %lld 2 MiB pages on node "
+                                 "0 (%lld on node 1, %lld unknown); copy 1: %lld on node 1 (%lld on node 0, %lld unknown)\n",
+                                 (double) total / 1073741824.0, A.dup_pages[0][0], (long long) (total / kAlign),
+                                 A.dup_pages[0][1], A.dup_pages[0][2], A.dup_pages[1][1], A.dup_pages[1][0],
+                                 A.dup_pages[1][2]);
                 return true;
             }
         }
     }
 #else
-    if (huge || split)
-        std::fprintf(stderr, "lamina: LAMINA_ARENA_HUGEPAGES / LAMINA_ARENA_NUMA_SPLIT: Linux only; one cudaHostAlloc block\n");
+    if (huge || split || dup)
+        std::fprintf(stderr, "lamina: LAMINA_ARENA_HUGEPAGES / LAMINA_ARENA_NUMA_SPLIT / LAMINA_ARENA_NUMA_DUP: Linux only; "
+                     "one cudaHostAlloc block\n");
 #endif
     uint8_t* arena = nullptr;
     A.pinned = hmalloc((void**) &arena, host, cudaHostAllocDefault) == cudaSuccess;
@@ -5594,6 +5658,21 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
                      "%lld of %lld sampled arena pages on their node%s\n", per[0], per[1], host_node,
                      arena.on_node, arena.sampled,
                      E.pool_fused ? "" : "; the pool uses the split only with LAMINA_POOL_FUSED=1");
+    }
+    // LAMINA_ARENA_NUMA_DUP: each thread's node to the pool, which then reads every CPU expert from the copy on the
+    // reading thread's node (unpinned workers: node -1, the node-0 copy)
+    if (arena.dup_delta != 0) {
+        std::vector<int> nodes;
+        int per[3] = {0, 0, 0};
+        for (int i = 0; i < E.pool->workers(); ++i) {
+            nodes.push_back(C::cpu_numa_node(i < n_cores ? place.workers()[(size_t) i] : -1));
+            ++per[nodes.back() == 0 ? 0 : nodes.back() == 1 ? 1 : 2];
+        }
+        const int host_node = C::cpu_numa_node(place.host());
+        E.pool->set_numa_dup(arena.dup_lo, arena.dup_hi, arena.dup_delta, std::move(nodes), host_node);
+        std::fprintf(stderr, "lamina: NUMA duplicate arena: %d pool workers read the node-0 copy, %d the node-1 copy (%d "
+                     "on no node: the node-0 copy), the host thread node %d's\n", per[0], per[1], per[2],
+                     host_node == 1 ? 1 : 0);
     }
     CK(cudaDeviceSynchronize());
     if (mtp_only)
@@ -6913,6 +6992,11 @@ static int run_engine(int argc, char** argv) {
                 if (E.pool->numa_on())
                     std::fprintf(stderr, "; NUMA split: %llu parts, %llu (%.1f%%) from the other node's queue",
                                  (unsigned long long) parts, (unsigned long long) stolen, parts ? 100.0 * stolen / parts : 0.0);
+                if (E.pool->dup_on()) {
+                    const uint64_t c0 = E.pool->dup_parts(0) - E.pool_dup0[0], c1 = E.pool->dup_parts(1) - E.pool_dup0[1];
+                    std::fprintf(stderr, "; NUMA duplicate: %llu parts read the node-0 copy, %llu the node-1 copy",
+                                 (unsigned long long) c0, (unsigned long long) c1);
+                }
                 std::fprintf(stderr, "\n");
             }
 #endif

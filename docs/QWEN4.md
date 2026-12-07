@@ -724,3 +724,38 @@ starting profile from "Expert placement", RTX 3060 `--mtp 1`; a 6,878-token prom
   quote request 88.3 -> 92.2 (its stream count was not recorded).
 - The slot counts differ by context and tool: lamina-q36 at 262,144 cells (KL, tests), lamina-server (speed), and
   32K cells for the same-count checks, where more slots fit.
+
+## NUMA duplicate expert arena (`LAMINA_ARENA_NUMA_DUP=1`, opt-in)
+
+On a two-socket host the CPU pool's threads on one socket read part of the experts from the other socket's memory:
+half of them with the interleaved arena, and with the NUMA split (see "CPU pool") whatever a thread takes from the
+other node's queue once its own runs out. This change keeps a second copy of the arena, one on each node.
+
+- **What changes:** the arena's mapping is twice as long. The first copy prefers node 0 and is the page-locked one: the
+  GPU's copies and slot fills read it. The second copy, filled with the same bytes, prefers node 1, is not page-locked,
+  and only the CPU pool reads it. Each pool thread reads every CPU expert from its own node's copy (a thread that is not
+  pinned reads the node-0 copy), so no expert row crosses the socket link and no thread takes the other node's work.
+- **Same bits:** the same bytes at the same offsets, the same row parts, the same kernels and the same order within a
+  row. Only the address a part reads from changes.
+- **Memory:** the arena's size again in host memory, not page-locked. RTX 3060 at 262,144 cells: memory cgroup peak
+  52.5 GiB against 32.0 GiB without (+20.5 GiB, about one arena). The resident size reported for lamina-server grew
+  more (86.0 against 46.7 GiB); that count includes mapped and page-locked memory, so use the cgroup figure.
+- **Where it applies:** Linux, two NUMA nodes, the anonymous arena (see "CPU pool"). It replaces
+  `LAMINA_ARENA_NUMA_SPLIT=1` where both are set, and stderr says so. With a node count other than two, without a
+  mapping of twice the size, or when the kernel refuses the binding, the arena keeps one copy, and stderr says why.
+  Known gap: when both switches are set and the duplicate falls back, the NUMA split is not restored either.
+- **stderr:** at load, `NUMA duplicate arena: 2 x N GiB; copy 0: P of P 2 MiB pages on node 0 ...` (every 2 MiB page of
+  each copy checked), then how many pool workers read each copy; at the end, how many parts each copy served. In the
+  RTX 3060 run: all 10,505 pages of each copy on its node; 8 workers on node 0, 7 on node 1 and the host thread on
+  node 1; 4,483,185 parts from copy 0 and 4,453,677 from copy 1.
+- **Tests:** the build before batch lookup plus this change and the 16-bit indexer projections (without batch lookup
+  and the staging loan, so not in branch order), with the duplicate and `LAMINA_POOL_FUSED=1`, gives full logits
+  identical to the build before batch lookup on the RTX 3090 (fixed expert slots: a 6,878-token prompt and 256 forced
+  steps, and a 61-token prompt and 96). On the RTX 3060 the served quote's output is unchanged (same hash) with the
+  duplicate on.
+- **Speed** (RTX 3060 at 100 W, lamina-server, 2 slots, 262,144 cells, `--mtp 1 --batch-mtp`, `LAMINA_POOL_FUSED=1`
+  with `LAMINA_ARENA_NUMA_SPLIT=1` without the duplicate; mean of 3 reps, two pairs of runs, tok/s; without -> with):
+  - temperature 0, one stream: 65.5 / 65.3 -> 68.7 / 67.8 (+4%);
+  - temperature 0, 2 streams: 80.3 / 80.9 -> 86.7 / 85.1 (+7%);
+  - the 34K prompt: -0.6%.
+  - The RTX 3090 was not measured.

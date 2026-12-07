@@ -398,16 +398,38 @@ void ExpertPool::close_phase() {
         cpu_relax();
 }
 
-// LAMINA_BATCH_STATS (set_stats): the drain timed, the same drain either way
+namespace {
+// LAMINA_ARENA_NUMA_DUP (set_numa_dup): the draining thread's offset to its node's copy (0: the node-0 copy), and the
+// parts it read from each copy during this drain
+thread_local std::ptrdiff_t tl_dup_shift = 0;
+thread_local uint64_t tl_dup_n[2] = {0, 0};
+}  // namespace
+
+// a native part's expert blob: with the NUMA duplicate, the copy on the draining thread's node (the same bytes)
+const uint8_t* ExpertPool::part_blob(int e) const {
+    const uint8_t* b = mjobs_[e].blob;
+    if (dup_delta_ == 0 || b < dup_lo_ || b >= dup_hi_) return b;
+    ++tl_dup_n[tl_dup_shift != 0 ? 1 : 0];
+    return b + tl_dup_shift;
+}
+
+// LAMINA_BATCH_STATS (set_stats): the drain timed, the same drain either way.  LAMINA_ARENA_NUMA_DUP: the thread's copy
+// set before it drains, its counts added after.
 void ExpertPool::timed_drain(int id, ExpertScratch& scratch) {
+    if (dup_delta_ != 0) tl_dup_shift = dup_shift_[(size_t) (id < 0 || id >= n_ ? n_ : id)];
     if (!stats_) {
         drain(id, scratch);
-        return;
+    } else {
+        const auto t0 = std::chrono::steady_clock::now();
+        drain(id, scratch);
+        busy_ns_.fetch_add((uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
+                               std::chrono::steady_clock::now() - t0).count(), std::memory_order_relaxed);
     }
-    const auto t0 = std::chrono::steady_clock::now();
-    drain(id, scratch);
-    busy_ns_.fetch_add((uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
-                           std::chrono::steady_clock::now() - t0).count(), std::memory_order_relaxed);
+    for (int c = 0; c < 2; ++c)
+        if (tl_dup_n[c] != 0) {
+            dup_parts_[c].v.fetch_add(tl_dup_n[c], std::memory_order_relaxed);
+            tl_dup_n[c] = 0;
+        }
 }
 
 // a fused down part's wait for its expert's quantized h (timed with LAMINA_BATCH_STATS, only when it has to wait)
@@ -565,15 +587,16 @@ void ExpertPool::native_gu_part(int e, int r0, int r1) {
         float* up[MAXT];
         for (int t = 0; t < mjobs_[e].nt; ++t) { gp[t] = gbuf[t]; up[t] = ubuf[t]; }
         const int nbk = (int) (nfmt_->n_embd / 64);
-        q2_rows_any(mjobs_[e].blob, nfmt_->gu_row, nbk, mjobs_[e].act, mjobs_[e].nt, gp, r0, r1);
-        q2_rows_any(mjobs_[e].blob + nfmt_->up_off, nfmt_->gu_row, nbk, mjobs_[e].act, mjobs_[e].nt, up, r0, r1);
+        const uint8_t* blob = part_blob(e);
+        q2_rows_any(blob, nfmt_->gu_row, nbk, mjobs_[e].act, mjobs_[e].nt, gp, r0, r1);
+        q2_rows_any(blob + nfmt_->up_off, nfmt_->gu_row, nbk, mjobs_[e].act, mjobs_[e].nt, up, r0, r1);
         for (int t = 0; t < mjobs_[e].nt; ++t)
             for (int r = r0; r < r1; ++r)
                 sb.ff[t][r] = (gbuf[t][r] / (1.f + std::exp(-gbuf[t][r]))) * ubuf[t][r];
     } else {
         float* ff[MAXT];
         for (int t = 0; t < mjobs_[e].nt; ++t) ff[t] = sb.ff[t];
-        native_gu_rows(*nfmt_, mjobs_[e].blob, mjobs_[e].nact, mjobs_[e].nt, ff, r0, r1);
+        native_gu_rows(*nfmt_, part_blob(e), mjobs_[e].nact, mjobs_[e].nt, ff, r0, r1);
     }
 }
 
@@ -590,12 +613,12 @@ void ExpertPool::native_down_part(int e, int r0, int r1) {
         // Q2_0 down (most IQ layers): the AVX-512 kernel, ggml-cpu has only a scalar one on x86
         const ActQ* a2[MAXT];
         for (int t = 0; t < mjobs_[e].nt; ++t) a2[t] = &sb.a2[t];
-        q2_rows_any(mjobs_[e].blob + nfmt_->down_off, nfmt_->d_row, (int) (nfmt_->n_ff / 64), a2,
+        q2_rows_any(part_blob(e) + nfmt_->down_off, nfmt_->d_row, (int) (nfmt_->n_ff / 64), a2,
                     mjobs_[e].nt, mjobs_[e].out, r0, r1);
     } else {
         const void* hq[MAXT];
         for (int t = 0; t < mjobs_[e].nt; ++t) hq[t] = sb.hq[t];
-        native_down_rows(*nfmt_, mjobs_[e].blob, hq, mjobs_[e].nt, mjobs_[e].out, r0, r1);
+        native_down_rows(*nfmt_, part_blob(e), hq, mjobs_[e].nt, mjobs_[e].out, r0, r1);
     }
 }
 
@@ -647,6 +670,17 @@ void ExpertPool::set_numa(std::vector<BlobNodeRange> ranges, std::vector<int> wo
     numa_ranges_ = std::move(ranges);
     worker_node_ = std::move(worker_nodes);
     host_node_ = host_node;
+}
+
+void ExpertPool::set_numa_dup(const uint8_t* lo, const uint8_t* hi, std::ptrdiff_t delta, std::vector<int> worker_nodes,
+                              int host_node) {
+    dup_lo_ = lo;
+    dup_hi_ = hi;
+    dup_delta_ = lo != nullptr && hi > lo ? delta : 0;
+    dup_shift_.assign((size_t) n_ + 1, 0);
+    for (int i = 0; i < n_; ++i)
+        if (i < (int) worker_nodes.size() && worker_nodes[(size_t) i] == 1) dup_shift_[(size_t) i] = dup_delta_;
+    dup_shift_[(size_t) n_] = host_node == 1 ? dup_delta_ : 0;
 }
 
 void ExpertPool::fused_task(int off, int n, uint32_t i) {

@@ -212,6 +212,17 @@ public:
     /// the split's stealing absorbed).
     uint64_t numa_parts() const { return numa_parts_.load(std::memory_order_relaxed); }
     uint64_t numa_stolen() const { return numa_stolen_.load(std::memory_order_relaxed); }
+    /// LAMINA_ARENA_NUMA_DUP (numa.hpp): the arena twice, [lo, hi) the copy on node 0 and the same bytes again at
+    /// lo + delta on node 1.  A native part (gate/up or down rows, both layer paths) whose expert lies in [lo, hi) reads
+    /// it from the copy on its thread's node: a thread on node 1 adds delta, any other thread (node 0, or unpinned:
+    /// node -1) reads the node-0 copy.  The same bytes at the same offsets, the same parts, the same arithmetic: only
+    /// where the rows are read from changes.  `worker_nodes` per worker, `host_node` for the host thread.  Set once
+    /// before the first layer; delta 0 turns it off.
+    void set_numa_dup(const uint8_t* lo, const uint8_t* hi, std::ptrdiff_t delta, std::vector<int> worker_nodes,
+                      int host_node);
+    bool dup_on() const { return dup_delta_ != 0; }
+    /// Native parts read from each copy (0: node 0's, 1: node 1's) since the start, with the duplicate on.
+    uint64_t dup_parts(int copy) const { return dup_parts_[copy == 1 ? 1 : 0].v.load(std::memory_order_relaxed); }
     /// LAMINA_POOL_DOWN_SPLIT=K (2..4; opt-in, default 1: as before): the fused layer cuts each expert's down rows into
     /// K times as many parts as its gate/up rows, so the phase's last parts (down parts) are shorter and the threads
     /// finish closer together.  The same rows, the same kernel per row, the same h: only the ranges [r0, r1) that one
@@ -333,6 +344,15 @@ private:
     struct alignas(64) Head { std::atomic<uint32_t> v{0}; };
     Head fhead_[2];
     std::atomic<uint64_t> numa_parts_{0}, numa_stolen_{0};
+    // the NUMA duplicate (set_numa_dup): the node-0 copy's range, the node-1 copy's offset, each thread's shift (index
+    // n_ = the host thread), and the parts each copy served
+    const uint8_t* dup_lo_ = nullptr;
+    const uint8_t* dup_hi_ = nullptr;
+    std::ptrdiff_t dup_delta_ = 0;
+    std::vector<std::ptrdiff_t> dup_shift_;
+    struct alignas(64) Count { std::atomic<uint64_t> v{0}; };
+    Count dup_parts_[2];
+    const uint8_t* part_blob(int e) const;
     // LAMINA_BATCH_STATS (set_stats): written before any phase opens, read by the threads after they join one
     bool stats_ = false;
     std::atomic<uint64_t> busy_ns_{0}, spin_ns_{0};
