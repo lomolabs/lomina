@@ -38,7 +38,8 @@ Point the server config's `--native` at the first shard; the second shard is fou
 - For the full 262,144-cell context with f16 K/V, both cards fit with `--layer-split 12,28 --chunk 1024`.
 - One GPU: give only `--main-gpu`; the routed experts that do not fit in VRAM run on the CPU (`--cpu-threads N`) and
   the hottest ones move into VRAM as requests run.
-- One session per engine on this path: the batch slots (`parallel` > 1) are not ported to Qwen4. With `max_queue`,
+- Batch slots (`"parallel": N` or `--batch N`, 2 to 8) run on one GPU only: the requests decode together, one window
+  per token (see Pooled K/V cache and Batch MTP below). Without them one request runs at a time. With `max_queue`,
   waiting requests get the engine in arrival order; a client that leaves while waiting gives its place up.
 
 ## Accuracy
@@ -85,7 +86,8 @@ workstation, a 32K context. Temperature 0, two short prompts, up to 512 output t
   at 32K).
 - On both GPUs, llama.cpp with all layers on GPU reads prompts faster from 4K up: 3,983 against 2,906 tok/s at 32K.
 - Set up for the full 262,144-cell context (both GPUs, no drafts), Lomina decodes 99.8 tok/s, about even with llama.cpp.
-- Sampled decode is about even: the drafts run at temperature 0 only.
+- Sampled decode is about even in this table: the drafts ran at temperature 0 only. `--mtp-sampled` (see "Batch MTP")
+  drafts for sampled requests too.
 - The RTX 3060 alone reached 84 C in our case under long runs; two of its runs stopped at that limit.
 
 ## Pooled K/V cache
@@ -117,3 +119,61 @@ reserves less than slots x context (the rest of VRAM goes to routed experts).
   slots and the request being read) ends as at the end of its context (`length`, with a `K/V pool is full` line on
   stderr); its pages become idle and the next slot that needs one may evict it. A request alone ends the same way; a
   speculative step without room for its drafts falls back to a plain step.
+
+## Batch MTP
+
+With batch slots and `--mtp 1`, the slots' decode windows can verify MTP proposals too. A slot that drafts adds one
+proposal row (the token after its next one) to the window. When the window accepts the proposal, that slot moves two
+tokens in one window.
+
+- **Switch:** `--batch-mtp` (in a server config's `args`) or `LAMINA_BATCH_MTP=1` in the engine's environment, together
+  with `--batch N` (2 to 8) and `--mtp 1` or more (the windows draft depth 1). Off by default: without it the batch
+  windows run as before, byte for byte.
+  `--draft-vocab N` limits the draft head as it does for one session. stderr says
+  `batch windows verify MTP proposals` at start when it is on.
+- **Who drafts:** greedy slots, and sampled slots with `--mtp-sampled`. Other slots decode one row a window. A window
+  holds at most 8 rows: one per slot, then proposals while room is left, in turn (up to 4 slots: every slot, every
+  window).
+- **A window:** one verify window over every slot's rows (main model, all rows' logits), the commit (the GDN and PLE
+  state take each slot's kept rows), then the MTP block over each slot's new rows for its next proposal: the same
+  graph_mtp a single session runs (the 4 hyper-connection streams into `eh_proj`, the block in batch rows, its
+  hyper-connection head, the draft head), seeded by the window's hyper-connection residual of the cell before.
+- **Exact, greedy:** a proposal is kept only when it equals the pick of the slot's first row, the token a window
+  without proposals decodes. Each row runs the same kernels on the same inputs as in a window without proposals, so a
+  slot's greedy text is its text with `--batch N` alone. This holds as long as a decode kernel gives a row the same
+  bits whatever the window's row count. On the GPU, served tokens were identical per greedy slot; with
+  `--rows-items` one row of one session differed at 1.9e-6 (same argmax): tensor-core results depend on the row
+  count. `LAMINA_Q36_IL=exact` keeps the interleaved products at native MMVQ's bits; with it every row was identical.
+- **Exact, rejected rows:** a rejected proposal's K / V and QSA key cells lie past the slot's position. The next window
+  writes that cell before anything reads it, and pools again the QSA block it ends. The GDN state, the PLE conv history
+  and the PLE token history take the kept rows only. The residual a slot keeps for its next first proposal is its last
+  kept row's. The MTP block's own caches only get kept tokens. With experts on the CPU, the routing counts that move
+  experts into VRAM count kept rows only.
+- **Sampled (`--mtp-sampled`):** each slot decides on its two rows with `spec_decide`, as one session's speculative
+  step does: the proposal d is kept with probability p(d), else a token is drawn without d. Every token has the
+  distribution it has without proposals, but the draws differ, so a seed gives another text.
+- **Counters:** at a slot's end, stderr has `lamina batch: slot S: T tokens in M ms (R tok/s), MTP proposals accepted
+  A of P (finish)`, and at the engine's end the total over every slot. `--rows-items` with `--batch-mtp` verifies the
+  proposals against the forced tokens and prints the counts per session.
+- **Qwen3.6:** its `--batch-mtp` (older than this section) runs as before, byte for byte, with one change: a slot
+  drafts only when the proposal's cell is inside the context (`pos + 2 <= ctx`). Before, a slot at the context's last
+  cell could write its proposal one cell past the context. That is the only Qwen3.6 change; everything else in this
+  section is Qwen4's.
+- **Limits:**
+  - MTP depth 1 in the windows. `--mtp N` above 1 still drafts N when a request decodes alone; `--spec-min-p` does
+    not apply in the windows.
+  - One GPU (the batch slots). With experts on the CPU the expert placement moves with the traffic, so outputs of
+    two runs only compare with the placement fixed: `LAMINA_Q36_FIXED_SLOTS=1 --expert-slots S`.
+  - A proposal row takes its K / V page from the free list only: it never evicts an idle session's conversation. No
+    free page, no proposal in that window.
+  - The MTP block's K / V of cells a slot decoded without a proposal (a window without room, a slot that does not
+    draft) stays unwritten. Later proposals of that slot can be worse; the text is the same.
+  - `LAMINA_BATCH_MTP=1` in the environment turns it on for every Qwen4 engine started there (Qwen3.6 engines
+    already read it).
+  - Found while writing this, older than it and not fixed (both models): a slot whose row has no finite logit in a
+    window without proposals (`window_plain`, greedy or sampled) prints `BT <slot> -1` and feeds -1 as its next token.
+    A window with proposals ends such a slot as `nonfinite` instead.
+  - Measured on the GPU: exactness (above) and speed on the RTX 3090 (2 streams, 262,144 cells, temperature 0: 145
+    to 175 tok/s total). Proposal acceptance and the CUDA graphs of the new windows were not measured on their own. The
+    graphs only run where no main layer has experts on the CPU, and the MTP rows' graph only with the whole MTP block
+    in VRAM (on one RTX 3090 part of its experts stay on the CPU, so its rows run without a graph).

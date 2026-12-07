@@ -1941,12 +1941,14 @@ struct Engine {
     }
     /// (stage 0) Session s's cells [0, cells) on pages of the pool: the pages it lacks from the free list, then from idle
     /// sessions (may_evict; least recently used first), whose conversations go.  false (nothing changed): the context
-    /// or the pool has no room for them.
-    bool reserve(int s, int64_t cells, const std::vector<int>& keep = {}) {
+    /// or the pool has no room for them.  `evicting` false: from the free list only (a batch window's MTP proposal row:
+    /// a draft never costs another session its cached conversation).
+    bool reserve(int s, int64_t cells, const std::vector<int>& keep = {}, bool evicting = true) {
         Sess& x = sess[(size_t) s];
         const int want = pages_of(cells), have = (int) x.pages.size();
         if (want <= have) return true;
         if (want > max_pages || want - have > pool_room(s, keep) - have) return false;
+        if (!evicting && (int) free_pages.size() < want - have) return false;
         while ((int) free_pages.size() < want - have) {   // evict, least recently used first
             int v = -1;
             for (int i = 0; i < n_sess; ++i)
@@ -3915,7 +3917,8 @@ struct Engine {
             for (int g = 0; g < G; ++g) sess[(size_t) gr[g].slot].pos += gr[g].n;
         pos = sess[(size_t) cur].pos;
         rows_G_last = G;
-        if (m->hybrid) {
+        // (Qwen4: a verify window's routing is counted at commit_rows, its kept rows only; Qwen3.6 counts every row here)
+        if (m->hybrid && (!verify || !m->q4x)) {
             count_rows(T);
             if (++win_count % kRebalanceEvery == 0) rebalance(8);
         }
@@ -3957,11 +3960,22 @@ struct Engine {
         CK(cudaStreamSynchronize(st));
         for (int i = 0; i < G; ++i) sess[(size_t) gr[i].slot].pos += keep[i];
         pos = sess[(size_t) cur].pos;
+        if (m->hybrid && m->q4x) {   // Qwen4: the window's routing, its kept rows only (a rejected proposal never moves the slots)
+            const int Kp = (int) m->top_k;
+            for (size_t li = 0; li < row_ids.size() && li < hy.size(); ++li) {
+                if (row_ids[li].empty()) continue;
+                for (int i = 0, r0 = 0; i < G; r0 += gr[i].n, ++i)
+                    for (int e = r0 * Kp; e < (r0 + keep[i]) * Kp; ++e) hy[li].score[(size_t) row_ids[li][(size_t) e]] += 1.0;
+            }
+            if (++win_count % kRebalanceEvery == 0) rebalance(8);
+        }
     }
 
     /// The MTP block over rows of several sessions: row r reads token tok at cell `cell` of session `slot` and the seed
-    /// hidden at `seed` (device, n_embd floats); its draft - the block's greedy pick after that row - ends up in
-    /// mtp_pick[r], and the block's K / V cells are written.
+    /// hidden at `seed` (device, res_width() floats: Qwen4's hyper-connection residual, else n_embd); its draft - the
+    /// block's greedy pick after that row - ends up in mtp_pick[r], and the block's K / V cells (Qwen4: and its QSA key
+    /// caches) are written.  Qwen4 runs forward_mtp's graph_mtp per row: k_mtp_in per stream, eh_proj, the block, its
+    /// hyper-connection head and the draft head (--draft-vocab), each row as a one-session draft computes it.
     struct MtpRow { int slot; int32_t tok; int64_t cell; const float* seed; };
     int32_t mtp_pick[kVerify] = {};
     float* logits_mr = nullptr;
@@ -3969,6 +3983,7 @@ struct Engine {
     void mtp_rows(const MtpRow* rows, int T) {
         const auto& g = m->g;
         const int N = (int) g.n_embd;
+        const size_t RW = (size_t) m->res_width();
         if (!logits_mr) {
             logits_mr = dalloc((size_t) kVerify * g.n_vocab);
             pick_mr = dalloc_t<int32_t>(kVerify);
@@ -3987,7 +4002,7 @@ struct Engine {
             hrow[16 + r] = rows[r].slot;
             hrow[24 + r] = sess[(size_t) rows[r].slot].rdelta;
             pmax = std::max<int64_t>(pmax, rows[r].cell);
-            CK(cudaMemcpyAsync(mtp_seed() + (size_t) r * N, rows[r].seed, (size_t) N * 4, cudaMemcpyDeviceToDevice, st));
+            CK(cudaMemcpyAsync(mtp_seed() + (size_t) r * RW, rows[r].seed, RW * 4, cudaMemcpyDeviceToDevice, st));
         }
         CK(cudaMemcpyAsync(tok_m, hrow, (size_t) T * 4, cudaMemcpyHostToDevice, st));
         CK(cudaMemcpyAsync(d_rcell, hrow + 8, (size_t) T * 4, cudaMemcpyHostToDevice, st));
@@ -4001,6 +4016,29 @@ struct Engine {
         // a hybrid MTP layer's host part (the CPU pool's experts) is no graph's: run as it is
         const bool graphed = use_graph && mtp_graph;
         auto body = [&] {
+            if (m->q4x) {
+                // forward_mtp's rows (graph_mtp): per stream eh_proj([enorm(e) | hnorm(h_s)]), the eh_proj product in
+                // pieces of two rows (kHc of them each: a decode batch of at most kGemmT, as a one-session draft's), the
+                // block in batch rows, its hyper-connection head over every row, the draft head
+                const size_t cat_row = (size_t) 2 * N * q4x::kHc;
+                K::iq_embed_rows(m->embd_type, m->embd_mtp, m->embd_row, m->embd_rows, tok_m, T, N, y, st);
+                q4x::k_mtp_in<<<dim3(T, q4x::kHc), 256, 0, st>>>(y, mtp_seed(), m->mtp_enorm, m->mtp_hnorm, mtp_cat, N, m->eps);
+                for (int r0 = 0; r0 < T; r0 += kGemmT / q4x::kHc) {
+                    const int nr = std::min(kGemmT / q4x::kHc, T - r0);
+                    mm(m->eh_proj, mtp_cat + (size_t) r0 * cat_row, x + (size_t) r0 * RW, nr * q4x::kHc);
+                }
+                layer(m->mtp, m->layers.size(), T, pmax, pos0_m, graphed, false, nullptr, nullptr);
+                hc_pre(x, m->mtp_hc_head_norm, m->mtp_hc_head_down, m->mtp_hc_head_up, T, hhead_m);
+                // the draft head: head_draft's product over the rows (the first draft_n rows of the output matrix, or all)
+                const int nv = draft_n > 0 && draft_n < g.n_vocab ? draft_n : (int) g.n_vocab;
+                Mat sub = m->head;
+                sub.n_out = nv;
+                quant(hhead_m, N, T, q8);
+                mmq(sub, q8, logits_mr, T);
+                k_argmax<<<dim3(kArgBlocks, T), kThreads, 0, st>>>(logits_mr, nv, pick_mr, amv, ami, false);
+                k_argmax<<<dim3(1, T), kThreads, 0, st>>>(logits_mr, kArgBlocks, pick_mr, amv, ami, true);
+                return;
+            }
             K::iq_embed_rows(m->embd_type, m->embd, m->embd_row, m->embd_rows, tok_m, T, N, y, st);
             k_rms_ld<<<T, kThreads, 0, st>>>(y, N, m->mtp_enorm, mtp_cat, 2 * N, N, m->eps);                 // [e | ...]
             k_rms_ld<<<T, kThreads, 0, st>>>(mtp_seed(), N, m->mtp_hnorm, mtp_cat + N, 2 * N, N, m->eps);   // [... | h]
@@ -4019,10 +4057,34 @@ struct Engine {
         CK(cudaStreamSynchronize(st));
         for (int r = 0; r < T; ++r) mtp_pick[r] = hrow[32 + r];
     }
+    /// mtp_rows over any number of rows: calls of at most kVerify rows, a session's rows in one call (consecutive in
+    /// `rows`); picks[r] = row r's draft.
+    void mtp_rows_all(const std::vector<MtpRow>& rows, std::vector<int32_t>& picks) {
+        picks.assign(rows.size(), 0);
+        for (size_t at = 0; at < rows.size();) {
+            size_t take = std::min<size_t>(rows.size() - at, kVerify);
+            while (take > 1 && at + take < rows.size() && rows[at + take].slot == rows[at + take - 1].slot) --take;
+            mtp_rows(rows.data() + at, (int) take);
+            for (size_t r = 0; r < take; ++r) picks[at + r] = mtp_pick[r];
+            at += take;
+        }
+    }
+    /// Session `slot`'s hidden state after its last kept row: row `r` of the last window's hmain (Qwen4: the whole
+    /// hyper-connection residual), the seed of its next first MTP proposal.
+    void keep_hlast(int slot, int r) {
+        const size_t RW = (size_t) m->res_width();
+        CK(cudaMemcpyAsync(sess[(size_t) slot].hlast, hmain + (size_t) r * RW, RW * 4, cudaMemcpyDeviceToDevice, st));
+    }
     /// Row r's logits of the last step_rows, on the host.
     void host_logits_row(int r, std::vector<float>& out) {
         out.resize((size_t) m->g.n_vocab);
         CK(cudaMemcpyAsync(out.data(), logits + (size_t) r * m->g.n_vocab, out.size() * 4, cudaMemcpyDeviceToHost, st));
+        CK(cudaStreamSynchronize(st));
+    }
+    /// Rows r0 .. r0 + n - 1 of the last window's logits, on the host (a sampled slot's verify rows: spec_decide).
+    void host_logits_rows(int r0, int n, std::vector<float>& out) {
+        out.resize((size_t) n * m->g.n_vocab);
+        CK(cudaMemcpyAsync(out.data(), logits + (size_t) r0 * m->g.n_vocab, out.size() * 4, cudaMemcpyDeviceToHost, st));
         CK(cudaStreamSynchronize(st));
     }
 
@@ -4695,45 +4757,75 @@ struct Serve {
         }
     }
 
-    /// One decode window with MTP proposals (--batch-mtp): every active slot's next token, and for up to kVerify - S of the
-    /// slots (the greedy ones, in turn) also the proposal its MTP block made: the window verifies both at once.  A slot whose
-    /// proposal the main model confirms moves two tokens in the window.  The proposals for the next window come right after
-    /// it, from the hidden states the window just produced (the first one of a slot from the state its prompt left).
+    /// --batch-mtp: whether a slot drafts in the batch windows - a greedy one, and on Qwen4 a sampled one with --mtp-sampled
+    /// (its verify rows decide with spec_decide, as a request alone's speculative steps do); any other decodes a row a
+    /// window.  (Qwen3.6: greedy slots only, as before Qwen4's batch MTP.)
+    bool drafting(const Slot& sl) const { return !sl.smp.needs_logits() || (E.m->q4x && E.mtp_sampled); }
+    long long mtp_offered = 0, mtp_accepted = 0;   // --batch-mtp: every slot's proposals so far (the summary at the end)
+    /// Slot b's answer ends here (`fin`): BDONE, and with Qwen4's --batch-mtp its tokens and proposals on stderr.
+    void slot_end(int b, const char* fin) {
+        Slot& sl = slots[(size_t) b];
+        const double ms = ms_since(sl.t0);
+        serve_print("BDONE %d %lld %s %.1f\n", b, (long long) sl.produced, fin, ms);
+        if (E.bmtp && E.m->q4x)
+            std::fprintf(stderr, "lamina batch: slot %d: %lld tokens in %.0f ms (%.1f tok/s), MTP proposals accepted %lld of "
+                         "%lld (%s)\n", b, (long long) sl.produced, ms, ms > 0 ? 1000.0 * (double) sl.produced / ms : 0.0,
+                         sl.accepted, sl.offered, fin);
+        sl.active = false;
+        E.sess[(size_t) b].active = false;
+        --n_active;
+    }
+
+    /// One decode window with MTP proposals (--batch-mtp, MTP depth 1): every active slot's next token, and for up to
+    /// kVerify - S of the slots that draft (drafting(); in turn) also the proposal its MTP block made: the window verifies
+    /// both at once.  A slot whose proposal the window accepts moves two tokens: a greedy slot when the proposal is the
+    /// pick of its first row, a sampled one (--mtp-sampled) when spec_decide keeps it.  Every row is the row a window
+    /// without proposals computes for that session and cell, and a rejected proposal's row leaves nothing behind: its K / V
+    /// and QSA key cells lie past the session's position (the next window's row there overwrites them, and re-pools the
+    /// QSA block they end, before anything reads them), and the recurrent and PLE state take the kept rows only
+    /// (commit_rows).  So a greedy slot's text is its text without proposals.  The proposals for the next window come right
+    /// after it, from the hidden states the window produced (a slot's first one from the state its prompt or its last
+    /// window left: hlast; Qwen4's the whole hyper-connection residual).
     int mtp_turn = 0;
+    std::vector<float> spec_lg;   // a sampled slot's two verify rows (host)
     void window_mtp() {
         poll_control();
-        const int N = (int) E.m->g.n_embd;
+        const size_t RW = (size_t) E.m->res_width();   // a hidden row (Qwen4: the hyper-connection residual)
         std::vector<int> act;
         for (int b = 0; b < E.n_sess; ++b)
             if (slots[(size_t) b].active) act.push_back(b);
         const int S = (int) act.size();
         if (S == 0) return;
-        // who verifies a proposal this window: the greedy slots in turn, as many as fit beside one row per slot
+        // who verifies a proposal this window: the slots that draft, in turn, as many as fit beside one row per slot.  A
+        // proposal's row writes the cell after the next one: within the context (both models), on a page of the pool -
+        // Qwen4's from the free list only (a proposal never evicts an idle session's cached conversation)
         const int room = Engine::kVerify - S;
         std::vector<char> cand((size_t) S, 0);
         int nc = 0;
         for (int k = 0; k < S && nc < room; ++k) {
             const int i = (mtp_turn + k) % S;
-            const int b = act[(size_t) i];   // (a proposal's row writes the cell after the next: on a page of the pool)
-            if (!slots[(size_t) b].smp.needs_logits() && E.reserve(b, E.sess_pos(b) + 2)) { cand[(size_t) i] = 1; ++nc; }
+            const int b = act[(size_t) i];
+            const int64_t p = E.sess_pos(b);
+            if (drafting(slots[(size_t) b]) && p + 2 <= E.ctx && E.reserve(b, p + 2, {}, !E.m->q4x)) { cand[(size_t) i] = 1; ++nc; }
         }
         ++mtp_turn;
         // a candidate without a proposal gets its first one from the state its last row left
         std::vector<Engine::MtpRow> first;
         std::vector<int> first_of;
         for (int i = 0; i < S; ++i) {
-            Slot& sl = slots[(size_t) act[(size_t) i]];
+            const int b = act[(size_t) i];
+            Slot& sl = slots[(size_t) b];
             if (cand[(size_t) i] && !sl.draft_ready) {
-                Engine::Sess& ss = E.sess[(size_t) act[(size_t) i]];
-                first.push_back({act[(size_t) i], sl.x, ss.pos, ss.hlast});
+                first.push_back({b, sl.x, E.sess_pos(b), E.sess[(size_t) b].hlast});
                 first_of.push_back(i);
             }
         }
         if (!first.empty()) {
-            E.mtp_rows(first.data(), (int) first.size());
+            std::vector<int32_t> pk;
+            E.mtp_rows_all(first, pk);
             for (size_t k = 0; k < first.size(); ++k) {
                 Slot& sl = slots[(size_t) act[(size_t) first_of[k]]];
-                sl.draft = E.mtp_pick[k];
+                sl.draft = pk[k];
                 sl.draft_ready = true;
             }
         }
@@ -4747,38 +4839,55 @@ struct Serve {
             T += gr[(size_t) i].n;
         }
         E.run_rows(gr.data(), S, true);
-        // the picks: emit, decide how many rows each slot keeps
+        // each slot's tokens of the window, and how many of its rows it keeps
         std::vector<int> keep((size_t) S, 1);
         std::vector<int32_t> last((size_t) S, 0);
         std::vector<char> alive((size_t) S, 0);
+        const size_t V = (size_t) E.m->g.n_vocab;
         for (int i = 0; i < S; ++i) {
             const int b = act[(size_t) i];
             Slot& sl = slots[(size_t) b];
             Engine::Sess& ss = E.sess[(size_t) b];
             const int n = gr[(size_t) i].n, r0 = row0[(size_t) i];
-            int y0 = E.rows_pick[r0];
+            const int64_t p = E.sess_pos(b);   // the cell of the slot's next token x (the window did not move it)
+            int32_t pk[2] = {0, 0};            // the window's tokens: pk[0] after x, pk[1] after the proposal (a == 1)
+            int a = 0;                         // 1: the proposal is accepted
             if (sl.smp.needs_logits()) {
-                E.host_logits_row(r0, lg);
-                y0 = sample(lg, sl.smp, sl.hist, sl.rng);
+                if (n == 2) {   // --mtp-sampled: the proposal kept with probability p(d), else a draw without it
+                    E.host_logits_rows(r0, 2, spec_lg);
+                    a = spec_decide(spec_lg.data(), 2, V, {sl.draft}, pk, sl.smp, sl.hist, sl.rng);
+                } else {
+                    E.host_logits_row(r0, lg);
+                    pk[0] = sample(lg, sl.smp, sl.hist, sl.rng);
+                }
+            } else {   // greedy: the proposal stands when it is the pick of x's row (the token a window without it decodes)
+                pk[0] = E.rows_pick[r0];
+                if (n == 2 && pk[0] == sl.draft) {
+                    a = 1;
+                    pk[1] = E.rows_pick[r0 + 1];
+                }
             }
-            bool two = n == 2 && y0 == sl.draft && !is_eos(y0) && !sl.stop && sl.produced + 2 <= sl.max_new &&
-                       ss.pos + 3 <= E.ctx;   // (ss.pos: the position of the slot's next token: the window did not move it)
-            if (n == 2) { ++sl.offered; if (two) ++sl.accepted; }
+            // the proposal's row is kept when the proposal is accepted and the answer goes on past it
+            const bool two = a == 1 && !is_eos(sl.draft) && !sl.stop && sl.produced + 2 <= sl.max_new && p + 3 <= E.ctx;
+            if (n == 2) {   // (accepted: Qwen4 counts the proposals verified, Qwen3.6 those kept, as before)
+                const int got = E.m->q4x ? a : two ? 1 : 0;
+                ++sl.offered;
+                ++mtp_offered;
+                sl.accepted += got;
+                mtp_accepted += got;
+            }
             const int rows_kept = two ? 2 : 1;
             keep[(size_t) i] = rows_kept;
             const int32_t fed[2] = {sl.x, sl.draft};
             bool done = false;
-            int y = y0;
+            int y = pk[0];
             for (int j = 0; j < rows_kept; ++j) {
-                if (j == 1) y = E.rows_pick[r0 + 1];
+                y = pk[j];
                 if (y < 0) {   // no finite logit: the slot ends, and its state is not continued
                     ss.live.clear();
                     ss.imgs.clear();
-                    serve_print("BDONE %d %lld nonfinite %.1f\n", b, (long long) sl.produced, ms_since(sl.t0));
+                    slot_end(b, "nonfinite");
                     std::fprintf(stderr, "lamina batch: slot %d: non-finite logits: the request ends\n", b);
-                    sl.active = false;
-                    ss.active = false;
-                    --n_active;
                     done = true;
                     break;
                 }
@@ -4787,15 +4896,12 @@ struct Serve {
                 ++sl.produced;
                 sl.hist.push_back(y);
                 const char* fin = is_eos(y) ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new ? "length"
-                                  : ss.pos + j + 2 > E.ctx ? "length" : nullptr;
+                                  : p + j + 2 > E.ctx ? "length" : nullptr;
                 if (fin) {
-                    serve_print("BDONE %d %lld %s %.1f\n", b, (long long) sl.produced, fin, ms_since(sl.t0));
-                    if (sl.offered > 0)
+                    slot_end(b, fin);
+                    if (!E.m->q4x && sl.offered > 0)   // (Qwen3.6: its line as before)
                         std::fprintf(stderr, "lamina batch: slot %d: %lld of %lld MTP proposals accepted\n", b, sl.accepted,
                                      sl.offered);
-                    sl.active = false;
-                    ss.active = false;
-                    --n_active;
                     done = true;
                     break;
                 }
@@ -4805,42 +4911,36 @@ struct Serve {
             if (!done) sl.x = y;
         }
         E.commit_rows(gr.data(), keep.data(), S);
-        // the hidden state after each slot's last kept row (the seed of a later first proposal), and the next proposals
+        // the hidden state after each slot's last kept row (the seed of a later first proposal), and the next proposals:
+        // the MTP block over the slot's kept rows past x (the accepted proposal's, then the new token's), each seeded by
+        // the window's hidden state of the cell before it
         std::vector<Engine::MtpRow> nx;
         std::vector<int> nx_of, nx_last;
         for (int i = 0; i < S; ++i) {
             const int b = act[(size_t) i];
-            Engine::Sess& ss = E.sess[(size_t) b];
             const int r0 = row0[(size_t) i];
-            CK(cudaMemcpyAsync(ss.hlast, E.hmain + (size_t) (r0 + keep[(size_t) i] - 1) * N, (size_t) N * 4,
-                               cudaMemcpyDeviceToDevice, E.st));
+            E.keep_hlast(b, r0 + keep[(size_t) i] - 1);
             Slot& sl = slots[(size_t) b];
             sl.draft_ready = false;
             if (!alive[(size_t) i] || !cand[(size_t) i]) continue;
-            const int64_t p_new = ss.pos;   // commit_rows moved it: the cell of the token the next window feeds
+            const int64_t p_new = E.sess_pos(b);   // commit_rows moved it: the cell of the token the next window feeds
             if (!E.reserve(b, p_new + 1)) continue;   // (the proposal's rows write up to p_new: no page, no proposal)
             if (keep[(size_t) i] == 2) {
-                nx.push_back({b, sl.draft, p_new - 1, E.hmain + (size_t) r0 * N});
-                nx.push_back({b, last[(size_t) i], p_new, E.hmain + (size_t) (r0 + 1) * N});
-                nx_last.push_back((int) nx.size() - 1);
+                nx.push_back({b, sl.draft, p_new - 1, E.hmain + (size_t) r0 * RW});
+                nx.push_back({b, last[(size_t) i], p_new, E.hmain + (size_t) (r0 + 1) * RW});
             } else {
-                nx.push_back({b, last[(size_t) i], p_new, E.hmain + (size_t) r0 * N});
-                nx_last.push_back((int) nx.size() - 1);
+                nx.push_back({b, last[(size_t) i], p_new, E.hmain + (size_t) r0 * RW});
             }
+            nx_last.push_back((int) nx.size() - 1);
             nx_of.push_back(i);
         }
         if (!nx.empty()) {
-            // (more rows than the window holds: the proposals come in two calls)
-            for (size_t at = 0, k = 0; at < nx.size();) {
-                size_t take = std::min<size_t>(nx.size() - at, Engine::kVerify);
-                while (take > 0 && at + take < nx.size() && nx[at + take].slot == nx[at + take - 1].slot) --take;   // a slot's rows together
-                E.mtp_rows(nx.data() + at, (int) take);
-                for (; k < nx_last.size() && (size_t) nx_last[k] < at + take; ++k) {
-                    Slot& sl = slots[(size_t) act[(size_t) nx_of[k]]];
-                    sl.draft = E.mtp_pick[(size_t) nx_last[k] - at];
-                    sl.draft_ready = true;
-                }
-                at += take;
+            std::vector<int32_t> pk;
+            E.mtp_rows_all(nx, pk);   // (more rows than a window holds: in several calls, a slot's rows together)
+            for (size_t k = 0; k < nx_last.size(); ++k) {
+                Slot& sl = slots[(size_t) act[(size_t) nx_of[k]]];
+                sl.draft = pk[(size_t) nx_last[k]];
+                sl.draft_ready = true;
             }
         }
     }
@@ -4855,10 +4955,7 @@ struct Serve {
             std::fprintf(stderr, "lamina batch: slot %d: the K/V pool is full (%d cells: no free page, no idle session to "
                          "evict): the answer ends at %lld tokens (%lld cells)\n", b, E.pool_cells, (long long) sl.produced,
                          (long long) E.sess_pos(b));
-            serve_print("BDONE %d %lld length %.1f\n", b, (long long) sl.produced, ms_since(sl.t0));
-            sl.active = false;
-            E.sess[(size_t) b].active = false;
-            --n_active;
+            slot_end(b, "length");
         }
     }
 
@@ -4867,11 +4964,11 @@ struct Serve {
         poll_control();
         pool_slots();
         if (n_active == 0) return;
-        if (E.bmtp && E.mtp_d > 0) {   // proposals need a row to spare and a slot that decodes greedily
-            int act = 0, greedy = 0;
+        if (E.bmtp && E.mtp_d > 0) {   // proposals need a row to spare and a slot that drafts
+            int act = 0, dr = 0;
             for (const Slot& sl : slots)
-                if (sl.active) { ++act; greedy += !sl.smp.needs_logits(); }
-            if (greedy > 0 && Engine::kVerify - act > 0) { window_mtp(); return; }
+                if (sl.active) { ++act; dr += drafting(sl) ? 1 : 0; }
+            if (dr > 0 && Engine::kVerify - act > 0) { window_mtp(); return; }
         }
         window_plain();
     }
@@ -4883,13 +4980,11 @@ struct Serve {
             if (slots[(size_t) b].active) rows.push_back({b, slots[(size_t) b].x});
         if (rows.empty()) return;
         E.step_rows(rows.data(), (int) rows.size());
-        const size_t Nb = (size_t) E.m->g.n_embd * 4;
         for (size_t r = 0; r < rows.size(); ++r) {
             const int b = rows[r].slot;
             Slot& sl = slots[(size_t) b];
             Engine::Sess& ss = E.sess[(size_t) b];
-            if (E.bmtp)   // (the hidden state a later first proposal starts from)
-                CK(cudaMemcpyAsync(ss.hlast, E.hmain + r * (size_t) E.m->g.n_embd, Nb, cudaMemcpyDeviceToDevice, E.st));
+            if (E.bmtp) E.keep_hlast(b, (int) r);   // (the hidden state a later first proposal starts from)
             sl.draft_ready = false;
             ss.live.push_back(sl.x);
             int y;
@@ -4904,14 +4999,8 @@ struct Serve {
             sl.hist.push_back(y);
             const char* fin = is_eos(y) ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new ? "length"
                               : ss.pos + 1 > E.ctx ? "length" : nullptr;
-            if (fin) {
-                serve_print("BDONE %d %lld %s %.1f\n", b, (long long) sl.produced, fin, ms_since(sl.t0));
-                sl.active = false;
-                ss.active = false;
-                --n_active;
-            } else {
-                sl.x = y;
-            }
+            if (fin) slot_end(b, fin);
+            else sl.x = y;
         }
     }
 
@@ -5270,6 +5359,9 @@ struct Serve {
                     lines.pop_front();
                     have = true;
                 } else if (n_active == 0) {
+                    if (E.bmtp && E.m->q4x)
+                        std::fprintf(stderr, "lamina batch: MTP proposals of every slot: %lld of %lld accepted (%.0f%%)\n",
+                                     mtp_accepted, mtp_offered, mtp_offered ? 100.0 * mtp_accepted / mtp_offered : 0.0);
                     return 0;
                 }
             }
@@ -5435,14 +5527,10 @@ static int run_engine(int argc, char** argv) {
         std::fprintf(stderr, "lamina: %s\n", e.what());
         return 1;
     }
-    if (m.q4x) {   // Qwen4 on this path: one session, no MTP drafts (its MTP block's hyper-connection head is not ported)
-        // batch slots (--batch N, one GPU): the sessions' QSA key caches and PLE histories through batch rows; the MTP
-        // block's batch windows (--batch-mtp) are not ported for Qwen4 (its hyper-connection head runs one session): a slot
-        // drafts with --mtp while it decodes alone
-        if (batch > 1 && batch_mtp) {
-            std::fprintf(stderr, "lamina: Qwen4-35B-A3B: --batch-mtp is not ported (one-session drafts only): ignored\n");
-            batch_mtp = false;
-        }
+    if (m.q4x) {   // Qwen4 on this path
+        // batch slots (--batch N, one GPU): the sessions' QSA key caches and PLE histories through batch rows.  Their
+        // batch windows verify MTP proposals (depth 1) only with --batch-mtp or LAMINA_BATCH_MTP=1 (opt-in; Serve::
+        // window_mtp, Engine::mtp_rows' graph_mtp rows); without it a slot drafts with --mtp only while it decodes alone.
         // MTP drafts from the file's own block (graph_mtp), with --mtp N
         // dense attention is Qwen4's QSA while every visible block is selected: top_k / block blocks plus the incomplete
         // tail, i.e. top_k + block - 1 cells; past that the QSA indexer selects (m.qsa, set by load()).  The selection keeps
@@ -5570,8 +5658,12 @@ static int run_engine(int argc, char** argv) {
         S->draft_min_p = spec_min_p;
         S->mtp_sampled = mtp_sampled;
     }
-    E.bmtp = (batch_mtp || (std::getenv("LAMINA_BATCH_MTP") != nullptr && std::string(std::getenv("LAMINA_BATCH_MTP")) != "0")) && E.n_sess > 1 && E.mtp_d > 0 && !m.q4x;
+    // --batch-mtp / LAMINA_BATCH_MTP=1 (opt-in, Qwen4 too): batch windows verify MTP proposals (depth 1)
+    E.bmtp = (batch_mtp || (std::getenv("LAMINA_BATCH_MTP") != nullptr && std::string(std::getenv("LAMINA_BATCH_MTP")) != "0")) && E.n_sess > 1 && E.mtp_d > 0;
     if (batch_mtp && !E.bmtp) std::fprintf(stderr, "lamina: --batch-mtp needs --batch N (2 or more) and --mtp N: ignored\n");
+    if (E.bmtp && m.q4x)
+        std::fprintf(stderr, "lamina: batch windows verify MTP proposals (--batch-mtp: one a slot a window, greedy slots%s)\n",
+                     mtp_sampled ? " and sampled ones (--mtp-sampled)" : "");
     if (warm) E.warmup();
     if (serve_mode) return serve(E);
     if (bench_pp > 0 || bench_tg > 0) {
@@ -5607,7 +5699,8 @@ static int run_engine(int argc, char** argv) {
         // --rows-items FILE (with --batch K): the batch slots' check.  Each line: a prompt ids file, the forced ids
         // (commas), a dump file.  Each session reads its prompt alone, then all decode their forced tokens TOGETHER in
         // batch rows (step_rows; a session leaves when its tokens end); each session's logits go to its dump file, one row
-        // per step as --force --dump-full-logits writes them, so each is KL-gated against its own reference.
+        // per step as --force --dump-full-logits writes them, so each is KL-gated against its own reference.  Qwen4 with
+        // --batch-mtp (and --mtp 1): the windows verify MTP proposals against the forced tokens (below), the same rows.
         struct Item { std::vector<int32_t> prompt, forced; FILE* f = nullptr; };
         std::vector<Item> items;
         std::ifstream in(rows_items);
@@ -5642,7 +5735,120 @@ static int run_engine(int argc, char** argv) {
         const double rp_ms = ms_since(r0);
         const auto r1 = Clock::now();
         long long steps = 0, rowsn = 0;
-        for (size_t i = 0;; ++i) {   // the forced tokens together, a window a step
+        const bool rows_bmtp = E.bmtp && m.q4x;   // (Qwen3.6: plain windows, as before)
+        if (rows_bmtp) {
+            // --batch-mtp: the forced tokens together in verify windows with MTP proposals (Serve::window_mtp's steps).  A
+            // session's proposal is verified against its next forced token and kept when equal (teacher-forced, as a greedy
+            // slot keeps it when it is the window's pick); the rows a session keeps go to its dump in order: the same rows,
+            // cells and tokens as without --batch-mtp, so the two runs' dumps compare byte for byte
+            const size_t RW = (size_t) m.res_width();
+            std::vector<size_t> at((size_t) K, 0);   // a session's next forced token (the one its next window feeds)
+            std::vector<int32_t> draft((size_t) K, 0);
+            std::vector<char> ready((size_t) K, 0);
+            std::vector<long long> offered((size_t) K, 0), accepted((size_t) K, 0);
+            // a proposal needs a forced token after the one fed, to be verified against
+            auto two_ok = [&](int k) { return at[(size_t) k] + 1 < items[(size_t) k].forced.size(); };
+            int turn = 0;
+            auto fed = [&](int k, size_t i) { return items[(size_t) k].forced[i]; };
+            auto dump = [&](int k, int row) {
+                E.host_logits_row(row, rl);
+                std::fwrite(rl.data(), 4, rl.size(), items[(size_t) k].f);
+            };
+            for (;;) {
+                std::vector<int> who;
+                for (int k = 0; k < K; ++k)
+                    if (at[(size_t) k] < items[(size_t) k].forced.size()) who.push_back(k);
+                if (who.empty()) break;
+                const int S = (int) who.size();
+                // who verifies a proposal this window: as Serve::window_mtp, in turn, as many as fit beside one row per
+                // session (a window holds kVerify rows)
+                std::vector<char> cand((size_t) S, 0);
+                for (int j = 0, nc = 0; j < S && nc < Engine::kVerify - S; ++j) {
+                    const int i = (turn + j) % S;
+                    if (two_ok(who[(size_t) i])) { cand[(size_t) i] = 1; ++nc; }
+                }
+                ++turn;
+                // first proposals (after a prompt): the MTP block over the session's next token at its cell, seeded by hlast
+                std::vector<Engine::MtpRow> first;
+                std::vector<int> first_of;
+                for (int i = 0; i < S; ++i) {
+                    const int k = who[(size_t) i];
+                    if (cand[(size_t) i] && !ready[(size_t) k]) {
+                        first.push_back({k, fed(k, at[(size_t) k]), E.sess_pos(k), E.sess[(size_t) k].hlast});
+                        first_of.push_back(k);
+                    }
+                }
+                if (!first.empty()) {
+                    std::vector<int32_t> pk;
+                    E.mtp_rows_all(first, pk);
+                    for (size_t r = 0; r < first.size(); ++r) {
+                        draft[(size_t) first_of[r]] = pk[r];
+                        ready[(size_t) first_of[r]] = 1;
+                    }
+                }
+                std::vector<Engine::Group> gr((size_t) S);
+                std::vector<int> row0((size_t) S), keep((size_t) S, 1);
+                int T = 0;
+                for (int i = 0; i < S; ++i) {
+                    const int k = who[(size_t) i];
+                    const bool two = cand[(size_t) i] != 0;
+                    gr[(size_t) i] = {k, two ? 2 : 1, {fed(k, at[(size_t) k]), two ? draft[(size_t) k] : 0}};
+                    row0[(size_t) i] = T;
+                    T += gr[(size_t) i].n;
+                }
+                E.run_rows(gr.data(), S, true);
+                for (int i = 0; i < S; ++i) {
+                    const int k = who[(size_t) i];
+                    dump(k, row0[(size_t) i]);
+                    if (gr[(size_t) i].n < 2) continue;
+                    ++offered[(size_t) k];
+                    if (draft[(size_t) k] != fed(k, at[(size_t) k] + 1)) continue;
+                    ++accepted[(size_t) k];
+                    keep[(size_t) i] = 2;
+                    dump(k, row0[(size_t) i] + 1);
+                }
+                E.commit_rows(gr.data(), keep.data(), S);
+                // the next proposals: the MTP block over the kept rows past the fed token, as Serve::window_mtp
+                std::vector<Engine::MtpRow> nx;
+                std::vector<int> nx_k, nx_last;
+                for (int i = 0; i < S; ++i) {
+                    const int k = who[(size_t) i], r = row0[(size_t) i];
+                    E.keep_hlast(k, r + keep[(size_t) i] - 1);
+                    at[(size_t) k] += (size_t) keep[(size_t) i];
+                    ready[(size_t) k] = 0;
+                    if (!cand[(size_t) i] || !two_ok(k)) continue;
+                    const int64_t p_new = E.sess_pos(k);
+                    if (keep[(size_t) i] == 2) {
+                        nx.push_back({k, fed(k, at[(size_t) k] - 1), p_new - 1, E.hmain + (size_t) r * RW});
+                        nx.push_back({k, fed(k, at[(size_t) k]), p_new, E.hmain + (size_t) (r + 1) * RW});
+                    } else {
+                        nx.push_back({k, fed(k, at[(size_t) k]), p_new, E.hmain + (size_t) r * RW});
+                    }
+                    nx_last.push_back((int) nx.size() - 1);
+                    nx_k.push_back(k);
+                }
+                if (!nx.empty()) {
+                    std::vector<int32_t> pk;
+                    E.mtp_rows_all(nx, pk);
+                    for (size_t j = 0; j < nx_k.size(); ++j) {
+                        draft[(size_t) nx_k[j]] = pk[(size_t) nx_last[j]];
+                        ready[(size_t) nx_k[j]] = 1;
+                    }
+                }
+                ++steps;
+                rowsn += T;
+            }
+            long long ta = 0, to = 0;
+            for (int k = 0; k < K; ++k) {
+                std::fprintf(stderr, "lamina: rows check: session %d: %zu forced tokens, MTP proposals accepted %lld of %lld\n",
+                             k, items[(size_t) k].forced.size(), accepted[(size_t) k], offered[(size_t) k]);
+                ta += accepted[(size_t) k];
+                to += offered[(size_t) k];
+            }
+            std::fprintf(stderr, "lamina: rows check: --batch-mtp, MTP proposals accepted %lld of %lld (%.0f%%)\n", ta, to,
+                         to ? 100.0 * ta / to : 0.0);
+        }
+        for (size_t i = 0; !rows_bmtp; ++i) {   // the forced tokens together, a window a step
             Engine::Row rows[8];
             int idx[8], n = 0;
             for (int k = 0; k < K; ++k)
