@@ -224,3 +224,86 @@ dot, one token at a time: the engine's AVX-512 expert kernel needs VNNI and VBMI
   - Only Q4_K, Q5_K and Q6_K rows (this model's). UD-Q6_K_XL's Q8_0 and Q5_1 rows keep their paths.
   - CPUs with VNNI (Cascade Lake, Ice Lake and newer, Zen 4 and 5) take the same kernel for these rows; not measured
     there.
+
+## CPU pool: thread count, huge-page arena, NUMA split
+
+With one GPU, the experts that are not in VRAM live in host memory (the arena): the CPU pool computes a decode step's
+missed experts from there, and a prompt chunk's experts are copied from there to the GPU. This part changes where the
+pool's threads run and how the arena's memory is laid out. No sum changes: every CPU expert row is one kernel call over
+the whole row, whichever thread takes it, and the arena holds the same bytes at the same offsets within each layer.
+
+- **Thread count (on by default for Qwen4):** the pool runs one worker per core the process may run on
+  (`sched_getaffinity`, one per physical core), except the last core, which the host thread takes. Before, `--cpu-threads 16`
+  on 16 allowed cores started 16 workers on the 15 cores left beside the host thread, so the 16th worker had no core and
+  floated unpinned: 17 threads on 16 cores. Now `--cpu-threads` above the cores left is clamped to them, and stderr says
+  so. `--cpu-threads 16` on cores 0-7 and 20-27 gives 15 workers on 0-7 and 20-26 and the host thread on 27: 16 threads on
+  16 cores.
+  - `LAMINA_Q36_POOL_CLAMP=0`: the asked count, as before. `=1` clamps on Qwen3.6 too (off there by default).
+- **Huge-page arena (on by default for Qwen4 where the host has transparent huge pages):** the arena is one anonymous
+  mapping instead of one `cudaHostAlloc` block. Each layer starts on a 2 MiB boundary. The mapping is advised to 2 MiB
+  pages (`MADV_HUGEPAGE`), filled, then page-locked layer by layer (`cudaHostRegister`). The CPU pool's streams then cross
+  fewer page boundaries, and the GPU's copies read physically contiguous 2 MiB pages. Child processes do not inherit
+  the mapping (`MADV_DONTFORK`): otherwise the kernel copies page-locked anonymous memory at every fork, and
+  lamina-server's start took 27 s longer.
+  - "Where the host has them": `/sys/kernel/mm/transparent_hugepage/enabled` is `always` or `madvise`. With `never`, the
+    default stays the `cudaHostAlloc` block. Reserved huge pages (`HugePages_Total`) are not used.
+  - `LAMINA_ARENA_HUGEPAGES=0`: the `cudaHostAlloc` block, as before. `=1` on Qwen3.6 too.
+  - stderr: `expert arena: N GiB anonymous, 2 MiB pages advised (THP madvise), M MiB on 2 MiB pages before
+    page-locking`. The page-lock splits the kernel's 2 MiB mappings, so the count is taken before it.
+- **NUMA split (opt-in, two-socket hosts):** `LAMINA_ARENA_NUMA_SPLIT=1` uses the same anonymous arena. Before the first
+  touch, each layer's first half of experts prefers node 0 and the rest node 1, on whole 2 MiB pages (`mbind`,
+  `MPOL_PREFERRED`), overriding the process's interleave policy for these pages only. The pool is told each layer
+  half's node and each thread's node.
+  - It pays only with the fused pool layer (`LAMINA_POOL_FUSED=1`): there each thread takes its own node's experts
+    first, then the other node's. Without it the pages are split but the pool claims as before (stderr says so).
+  - stderr: `NUMA split: 8 pool workers on node 0, 7 on node 1, the host thread on node 1; 246 of 246 sampled arena
+    pages on their node`, and at the end how many parts threads took from the other node's queue.
+- **Fused pool layer (opt-in):** `LAMINA_POOL_FUSED=1` runs a layer's CPU experts as one pool phase: every expert's
+  gate/up row parts, then every expert's down row parts. The thread that finishes an expert's last gate/up part quantizes
+  its activation, and that expert's down parts wait for it. There is no barrier and no serial quantization on the host
+  between the halves. Same rows, same kernel, same quantization: the same bytes. Above 96 experts in a layer it runs the
+  two phases.
+- **Loading:** the arena is filled by up to 16 threads (the cores the process may run on; `LAMINA_LOAD_THREADS=N` sets
+  the count), with or without the switches above. Same bytes in any order. Placing the experts took 26-28 s before
+  (the `cudaHostAlloc` block, one thread), 15-17 s with the block and the threads, and 2-4 s with the huge-page arena.
+  lamina-server on the RTX 3060 at 262K answers `/health` 15.5 s after its start (43 s before).
+- **Phase times:** at the end, stderr has `CPU pool phases: gate/up X ms, h quantization Y ms, down Z ms` (the fused
+  layer counts all of it as gate/up).
+- **Memory:** both arenas count against the process's memory cgroup. A `lamina-q36` process at 262K on the RTX 3090
+  peaked at 33.5 GiB with the `cudaHostAlloc` block and 33.7 GiB with the anonymous arena (the arena is about 20.5 GiB
+  of it). The anonymous arena rounds each layer up to 2 MiB.
+- **Fallbacks:** each step says on stderr when it falls back. If the kernel refuses the advice, the arena keeps 4 KiB
+  pages. If it refuses the binding, the arena keeps the process policy. If there is no mapping or a page-lock fails, the
+  arena is the `cudaHostAlloc` block. Windows: the `cudaHostAlloc` block.
+- **Exact:** full logits byte-compared against the build before this part (`LAMINA_Q36_FIXED_SLOTS=1 --expert-slots S`,
+  262,144 cells, q8_0 K/V), on the RTX 3090 and the RTX 3060: the 6,878-token prompt and 256 forced steps with the
+  defaults and with each switch on and off; a 61-token prompt (the pool's multi-token groups, and on the RTX 3060 the
+  fused layer's two-phase fallback); four sessions in batch rows. Greedy serve tokens with MTP drafts at chunk 2048 and
+  4096 (chunk 4096 at 262K does not fit the RTX 3060's VRAM in the build before this part, and this part does not change
+  VRAM use). All identical.
+- **Speed** (one stream, 262,144 cells, q8_0 K/V, `--cpu-threads 16` on cores 0-7 and 20-27; median of 3; tok/s; the
+  34K prompt read in tok/s):
+
+  | Card | Build | Decode, temperature 0 | Decode, sampled | 34K prompt |
+  | --- | --- | ---: | ---: | ---: |
+  | RTX 3060, 100 W, `--mtp 1` | before | 46.7 | 43.6 | 779 |
+  | | thread count only (`LAMINA_ARENA_HUGEPAGES=0`) | 63.7 | 57.8 | 779 |
+  | | defaults (thread count, huge pages) | 61.1 | 55.7 | 1,001 |
+  | | defaults, `LAMINA_POOL_FUSED=1` | 62.9 | 57.2 | 1,001 |
+  | | defaults, `LAMINA_POOL_FUSED=1 LAMINA_ARENA_NUMA_SPLIT=1` | 65.9 | 59.7 | 999 |
+  | RTX 3090, 280 W, `--mtp 2`, chunk 4096 | before | 116.3 | 113.8 | 2,018 |
+  | | thread count only | 126.9 | 123.4 | 2,017 |
+  | | defaults | 131.1 | 123.3 | 2,500 |
+  | | defaults, fused | 129.1 | 123.9 | 2,491 |
+  | | defaults, fused, NUMA split | 131.4 | 124.3 | 2,495 |
+
+  - The thread count halves the pool's time (RTX 3060 52.0 to 28.9 s over the run, RTX 3090 12.9 to 7.0 s). Likely
+    cause: the unpinned 16th worker made every pool phase wait for it.
+  - Huge pages speed the prompt read (its experts are copied to the GPU) by 24-28%. The pool took 8% (RTX 3060) and 12%
+    (RTX 3090) longer with them; RTX 3060 decode fell 4%, RTX 3090 decode did not. A possible cause, not measured: each
+    2 MiB page lies on one node, so a layer's few CPU experts can load one socket more than the other.
+  - The fused layer with the NUMA split was the fastest RTX 3060 arm (+8% decode over the defaults) and within noise of
+    the defaults on the RTX 3090. Each arm is one server start. Threads took 13.7% (RTX 3060) and 28.8% (RTX 3090) of the
+    split's parts from the other node's queue. The RTX 3090 likely steals more because it starts with experts 0-132 of
+    each layer in VRAM, all from node 0's half.
+  - The base build run again at the end: within 1-5% of its first run.

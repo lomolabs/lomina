@@ -70,6 +70,10 @@
 #include <type_traits>
 #include <vector>
 
+#if !defined(_WIN32)
+#include <sys/mman.h>
+#endif
+
 using lamina::program::serve_print;   // the --serve protocol's replies (serve_io.hpp)
 
 namespace {
@@ -102,6 +106,10 @@ struct Owned {
     std::vector<cudaEvent_t> events;
     std::vector<cudaGraphExec_t> graphs;
     std::vector<cublasHandle_t> blas;
+    // the anonymous expert arena (LAMINA_ARENA_HUGEPAGES / LAMINA_ARENA_NUMA_SPLIT): its page-locked layers, unregistered
+    // before the mapping goes
+    std::vector<void*> registered;
+    std::vector<std::pair<void*, size_t>> maps;
     ~Owned() {
         cudaDeviceSynchronize();
         for (cudaGraphExec_t g : graphs) cudaGraphExecDestroy(g);
@@ -111,6 +119,10 @@ struct Owned {
         for (void* d : dev) cudaFree(d);
         for (void* h : pinned) cudaFreeHost(h);
         for (void* h : heap) std::free(h);
+        for (void* r : registered) cudaHostUnregister(r);
+#if !defined(_WIN32)
+        for (const auto& mp : maps) munmap(mp.first, mp.second);
+#endif
         (void) cudaGetLastError();
     }
 };
@@ -2027,6 +2039,8 @@ struct Engine {
     std::unique_ptr<lamina::kernels::cpu::ExpertPool> pool;
     std::unique_ptr<lamina::kernels::cpu::HostPin> host_pin;   // the host loop on the core the pool's workers leave
     std::vector<lamina::kernels::cpu::ExpertJobMulti> jobs;
+    bool pool_fused = false;   // LAMINA_POOL_FUSED: a layer's CPU experts as one pool phase (run_fused_native)
+    uint64_t pool_parts0 = 0, pool_stolen0 = 0;   // the pool's NUMA counts at the end of the warm-up
 #endif
     float *h_h = nullptr, *cpu_out = nullptr, *ecpu = nullptr;
     int32_t *h_ids = nullptr, *h_miss = nullptr, *d_miss = nullptr, *h_cnt = nullptr;
@@ -3627,7 +3641,11 @@ struct Engine {
         hy_cpu += n_miss;
         hy_gpu += n_ent - n_miss;
         if (n_miss == 0) return;
-        pool->run_split_multi_native(H.fmt, jobs.data(), (int) jobs.size());
+        // LAMINA_POOL_FUSED=1: one phase (gate/up parts, then down parts, no barrier or host quantization between them;
+        // above kMaxSplitMulti experts it runs the two phases).  The same rows with the same kernel and the same h: the
+        // same bytes either way, only the row ranges a claim covers and their order differ.
+        if (pool_fused) pool->run_fused_native(H.fmt, jobs.data(), (int) jobs.size());
+        else pool->run_split_multi_native(H.fmt, jobs.data(), (int) jobs.size());
         hy_cpu_ms += ms_since(t0);
         CK(cudaMemcpyAsync(ecpu, cpu_out, (size_t) n_ent * N * 4, cudaMemcpyHostToDevice, st));
         CK(cudaMemcpyAsync(d_miss, h_miss, (size_t) n_ent * 4, cudaMemcpyHostToDevice, st));
@@ -4286,6 +4304,13 @@ struct Engine {
         for (Hy& H : hy) std::fill(H.score.begin(), H.score.end(), 0.0);
         hy_cpu = hy_gpu = hy_swaps = 0;
         hy_cpu_ms = 0;
+#if defined(LAMINA_Q36_CPU_POOL)
+        if (pool) {   // the pool's phase times and NUMA counts from here on (the end-of-run report)
+            pool->ms_multi_gu = pool->ms_multi_q = pool->ms_multi_down = 0;
+            pool_parts0 = pool->numa_parts();
+            pool_stolen0 = pool->numa_stolen();
+        }
+#endif
         reset();
         std::fprintf(stderr, "lamina: warmed up in %.1f s (one prompt chunk, a decode step%s)\n",
                      ms_since(t0) / 1000.0, mtp_d > 0 ? ", a speculative step" : "");
@@ -4308,6 +4333,218 @@ struct Engine {
         on();
     }
 };
+
+// ------------------------------------------------------------------------------------------------ the experts' host arena
+#if defined(LAMINA_Q36_CPU_POOL)
+/// An on/off environment switch: unset (or empty) gives `def`, "0" off, any other number on.
+bool env_switch(const char* name, bool def) {
+    const char* v = std::getenv(name);
+    if (v == nullptr || v[0] == '\0') return def;
+    return std::atoi(v) != 0;
+}
+
+/// The host's transparent huge page mode ("always", "madvise" or "never"), empty where unknown (not Linux).
+std::string thp_mode() {
+    std::ifstream f("/sys/kernel/mm/transparent_hugepage/enabled");
+    std::string s;
+    if (!(f && std::getline(f, s))) return "";
+    const size_t a = s.find('['), b = s.find(']');
+    return a != std::string::npos && b != std::string::npos && b > a ? s.substr(a + 1, b - a - 1) : "";
+}
+
+/// The bytes of [lo, hi) that the kernel maps with 2 MiB pages (AnonHugePages of /proc/self/smaps), -1 where unknown.
+long long anon_huge_bytes(const uint8_t* lo, const uint8_t* hi) {
+    std::ifstream f("/proc/self/smaps");
+    if (!f) return -1;
+    std::string line;
+    bool in = false;
+    long long kb = 0;
+    while (std::getline(f, line)) {
+        unsigned long long a = 0, b = 0;
+        if (std::sscanf(line.c_str(), "%llx-%llx ", &a, &b) == 2 && line.find(' ') > line.find('-')) {   // a mapping's header
+            in = a < (unsigned long long) (uintptr_t) hi && b > (unsigned long long) (uintptr_t) lo;
+            continue;
+        }
+        if (in && line.compare(0, 14, "AnonHugePages:") == 0) kb += std::atoll(line.c_str() + 14);
+    }
+    return kb * 1024;
+}
+
+/// The hybrid layers' experts into their host blocks `base` (each: the experts `stride` apart, kMmqTail zero bytes
+/// after the last): every byte zeroed, then each expert's blob, as one loop did before; split by expert ranges over
+/// `threads` threads (LAMINA_LOAD_THREADS, default the cores this process may run on, at most 16).  The same bytes in
+/// any order; the first touch of the anonymous arena's pages happens here, after their NUMA binding.
+void fill_arena(const std::vector<Layer*>& ls, const std::vector<uint8_t*>& base, int64_t ne) {
+    int threads = (int) std::min<size_t>(16, lamina::kernels::cpu::physical_cores().size());
+    if (const char* v = std::getenv("LAMINA_LOAD_THREADS"); v != nullptr && std::atoi(v) > 0) threads = std::atoi(v);
+    constexpr int64_t kPer = 16;   // experts a task
+    struct Task {
+        size_t l;
+        int64_t e0, e1;
+    };
+    std::vector<Task> tasks;
+    for (size_t l = 0; l < ls.size(); ++l)
+        for (int64_t e = 0; e < ne; e += kPer) tasks.push_back({l, e, std::min(ne, e + kPer)});
+    std::atomic<size_t> next{0};
+    auto work = [&] {
+        for (size_t i; (i = next.fetch_add(1, std::memory_order_relaxed)) < tasks.size();) {
+            const Task& t = tasks[i];
+            const Layer& L = *ls[t.l];
+            uint8_t* b = base[t.l];
+            std::memset(b + (size_t) t.e0 * L.stride, 0, (size_t) (t.e1 - t.e0) * L.stride + (t.e1 == ne ? kMmqTail : 0));
+            for (int64_t e = t.e0; e < t.e1; ++e) expert_blob(L, e, b + (size_t) e * L.stride);
+        }
+    };
+    std::vector<std::thread> pool;
+    for (int i = 1; i < threads; ++i) pool.emplace_back(work);
+    work();
+    for (std::thread& t : pool) t.join();
+}
+
+/// Where the hybrid layers' experts live in host memory.
+///  - Default: one cudaHostAlloc block (4 KiB pages, placed by the process's NUMA policy), as before.
+///  - LAMINA_ARENA_HUGEPAGES (default on for Qwen4 where the host has transparent huge pages, `madvise` or `always`;
+///    =0 off, =1 on for Qwen3.6 too): one anonymous mapping, each layer on a 2 MiB boundary, advised to 2 MiB pages
+///    (MADV_HUGEPAGE), filled, then page-locked layer by layer (cudaHostRegister).  The GPU's copies of a prompt's
+///    experts read physically contiguous 2 MiB pages, and the CPU pool's streams cross fewer page boundaries.
+///  - LAMINA_ARENA_NUMA_SPLIT=1 (opt-in, two NUMA nodes): the same mapping; before the first touch each layer's first
+///    half of experts prefers node 0 and the rest node 1, on whole 2 MiB pages (numa.hpp).  The node ranges go to the
+///    pool (ExpertPool::set_numa), whose fused layer (LAMINA_POOL_FUSED=1) gives each thread its own node's experts
+///    first.
+/// Only the place and paging of the bytes change: the same bytes at the same offsets within each layer.  Where the
+/// mapping, the advice, the binding or a page-lock fails, the arena falls back (said on stderr): no advice keeps 4 KiB
+/// pages, no binding keeps the process policy, no mapping or page-lock the cudaHostAlloc block.
+struct HostArena {
+    std::vector<uint8_t*> base;   // each hybrid layer's block
+    std::vector<lamina::kernels::cpu::BlobNodeRange> ranges;   // LAMINA_ARENA_NUMA_SPLIT: each layer half's node
+    bool pinned = false, anon = false;
+    long long sampled = 0, on_node = 0;   // the split's page sample: pages read, pages on their range's node
+};
+
+bool host_arena(const Model& m, const std::vector<Layer*>& ls, int64_t ne, size_t host, HostArena& A, std::string& err) {
+    namespace C = lamina::kernels::cpu;
+    const auto t0 = Clock::now();
+    const std::string thp = thp_mode();
+    const bool huge = env_switch("LAMINA_ARENA_HUGEPAGES", m.q4x && (thp == "always" || thp == "madvise"));
+    const bool split = env_switch("LAMINA_ARENA_NUMA_SPLIT", false);
+#if !defined(_WIN32)
+    if (huge || split) {
+        constexpr size_t kAlign = (size_t) 2 << 20;
+        std::vector<size_t> at, size;
+        size_t total = 0;
+        for (const Layer* L : ls) {
+            at.push_back(total);
+            size.push_back((L->stride * (size_t) ne + kMmqTail + kAlign - 1) / kAlign * kAlign);
+            total += size.back();
+        }
+        void* mp = mmap(nullptr, total + kAlign, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (mp == MAP_FAILED) {
+            std::fprintf(stderr, "lamina: expert arena: no anonymous mapping of %.1f GiB: one cudaHostAlloc block instead\n",
+                         (double) total / 1073741824.0);
+        } else {
+            // not into a child: the server forks (popen, tools) after loading, and a fork copies page-locked anonymous
+            // pages at once (here 20 GiB: lamina-server's start took 27 s longer); cudaHostAlloc's block is not inherited
+            // either
+            if (madvise(mp, total + kAlign, MADV_DONTFORK) != 0)
+                std::fprintf(stderr, "lamina: expert arena: MADV_DONTFORK refused: a fork of this process copies the arena\n");
+            uint8_t* base = (uint8_t*) (((uintptr_t) mp + kAlign - 1) & ~(uintptr_t) (kAlign - 1));
+            std::string pages = "4 KiB pages";
+            if (huge) {
+                if (thp == "never")
+                    std::fprintf(stderr, "lamina: expert arena: this host's transparent huge pages are off (never): 4 KiB pages\n");
+                else if (madvise(base, total, MADV_HUGEPAGE) != 0)
+                    std::fprintf(stderr, "lamina: expert arena: the kernel refused huge pages (MADV_HUGEPAGE): 4 KiB pages\n");
+                else
+                    pages = "2 MiB pages advised (THP " + (thp.empty() ? std::string("unknown") : thp) + ")";
+            }
+            std::vector<C::BlobNodeRange> ranges;
+            if (split) {
+                if (C::numa_nodes() != 2) {
+                    std::fprintf(stderr, "lamina: LAMINA_ARENA_NUMA_SPLIT needs two NUMA nodes (%d here): the arena keeps "
+                                 "the process policy\n", C::numa_nodes());
+                } else {
+                    bool ok = true;
+                    for (size_t i = 0; i < ls.size() && ok; ++i) {
+                        uint8_t* lo = base + at[i];
+                        const size_t half = (size_t) (ne / 2) * ls[i]->stride;
+                        const size_t cut = std::min(size[i], (half + kAlign - 1) / kAlign * kAlign);
+                        ok = (cut == 0 || C::numa_prefer(lo, cut, 0)) &&
+                             (cut == size[i] || C::numa_prefer(lo + cut, size[i] - cut, 1));
+                        if (cut > 0) ranges.push_back({lo, lo + cut, 0});
+                        if (cut < size[i]) ranges.push_back({lo + cut, lo + size[i], 1});
+                    }
+                    if (!ok) {
+                        ranges.clear();
+                        std::fprintf(stderr, "lamina: the kernel refused the expert arena's NUMA binding: it keeps the "
+                                     "process policy\n");
+                    }
+                }
+            }
+            std::vector<uint8_t*> bases;
+            for (size_t i = 0; i < ls.size(); ++i) bases.push_back(base + at[i]);
+            fill_arena(ls, bases, ne);
+            const long long hp = anon_huge_bytes(base, base + total);   // before the page-lock splits the mappings
+            long long sampled = 0, on_node = 0;
+            for (const C::BlobNodeRange& r : ranges)
+                for (const uint8_t* p : {r.lo, r.lo + (r.hi - r.lo) / 2, r.hi - 4096}) {
+                    ++sampled;
+                    on_node += C::numa_node_of(p) == r.node;
+                }
+            // page-lock each layer (the copies of a prompt's experts and the slots' need it); on a refusal, back to the
+            // cudaHostAlloc block
+            std::vector<void*> locked;
+            cudaError_t ce = cudaSuccess;
+            for (size_t i = 0; i < ls.size(); ++i) {
+                ce = cudaHostRegister(bases[i], ls[i]->stride * (size_t) ne + kMmqTail, cudaHostRegisterPortable);
+                if (ce != cudaSuccess) break;
+                locked.push_back(bases[i]);
+            }
+            if (ce != cudaSuccess) {
+                (void) cudaGetLastError();
+                for (void* p : locked) cudaHostUnregister(p);
+                munmap(mp, total + kAlign);
+                std::fprintf(stderr, "lamina: expert arena: page-locking layer %zu of %zu failed (%s): one cudaHostAlloc "
+                             "block instead\n", locked.size() + 1, ls.size(), cudaGetErrorString(ce));
+            } else {
+                own(&Owned::maps, std::make_pair(mp, total + kAlign));
+                for (void* p : locked) own(&Owned::registered, p);
+                A.base = std::move(bases);
+                A.ranges = std::move(ranges);
+                A.pinned = A.anon = true;
+                A.sampled = sampled;
+                A.on_node = on_node;
+                std::fprintf(stderr, "lamina: expert arena: %.2f GiB anonymous, %s, %s on 2 MiB pages before page-locking"
+                             "%s; filled and page-locked in %.1f s\n", (double) total / 1073741824.0, pages.c_str(),
+                             hp < 0 ? "unknown" : (std::to_string(hp >> 20) + " MiB").c_str(),
+                             A.ranges.empty() ? "" : ", each layer's halves on NUMA nodes 0 and 1",
+                             ms_since(t0) / 1000.0);
+                return true;
+            }
+        }
+    }
+#else
+    if (huge || split)
+        std::fprintf(stderr, "lamina: LAMINA_ARENA_HUGEPAGES / LAMINA_ARENA_NUMA_SPLIT: Linux only; one cudaHostAlloc block\n");
+#endif
+    uint8_t* arena = nullptr;
+    A.pinned = hmalloc((void**) &arena, host, cudaHostAllocDefault) == cudaSuccess;
+    if (!A.pinned) {
+        (void) cudaGetLastError();
+        arena = (uint8_t*) heap_new(host);
+        if (!arena) {
+            err = "no host memory for the experts (" + std::to_string(host >> 20) + " MiB)";
+            return false;
+        }
+    }
+    size_t off = 0;
+    for (const Layer* L : ls) {
+        A.base.push_back(arena + off);
+        off += L->stride * (size_t) ne + kMmqTail;
+    }
+    fill_arena(ls, A.base, ne);
+    return true;
+}
+#endif
 
 // ------------------------------------------------------------------------------------------------ expert placement
 /// The routed experts after the engine's buffers: all in VRAM when they fit in `vram_gib` (< 0: the free VRAM less a
@@ -4432,17 +4669,13 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
             lamina::program::serve_warn(serve, ram.say(what, "close other programs, or fit every expert in VRAM (more "
                                                              "GPUs through --second-gpu, a shorter --max-context)"));
     }
-    uint8_t* arena = nullptr;
-    bool pinned = hmalloc((void**) &arena, host, cudaHostAllocDefault) == cudaSuccess;
-    if (!pinned) {
-        (void) cudaGetLastError();
-        arena = (uint8_t*) heap_new(host);
-        if (!arena) {
-            err = "no host memory for the experts (" + std::to_string(host >> 20) + " MiB)";
-            return false;
-        }
-    }
-    size_t off = 0;
+    std::vector<Layer*> hyl;   // the layers whose experts live in host memory, in order
+    for (Layer* L : all)
+        if (!mtp_only || L == &m.mtp) hyl.push_back(L);
+    HostArena arena;
+    if (!host_arena(m, hyl, ne, host, arena, err)) return false;
+    const bool pinned = arena.pinned;
+    size_t hi = 0;   // the next hybrid layer's block
     E.hy.resize(all.size());
     for (size_t li = 0; li < all.size(); ++li) {
         Layer& L = *all[li];
@@ -4457,10 +4690,7 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
             L.n_slots = (int) ne;
             continue;
         }
-        L.hblobs = arena + off;
-        off += L.stride * (size_t) ne + kMmqTail;
-        std::memset(L.hblobs, 0, L.stride * (size_t) ne + kMmqTail);
-        for (int64_t e = 0; e < ne; ++e) expert_blob(L, e, L.hblobs + (size_t) e * L.stride);
+        L.hblobs = arena.base[hi++];   // filled by host_arena
         L.n_slots = S;
         if (S > 0) {
             CK(dmalloc(&L.blobs, L.stride * (size_t) S + kMmqTail));
@@ -4503,8 +4733,47 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
             CK(cudaEventRecord(E.ev_used[b], E.st));
         }
     }
-    E.pool = std::make_unique<C::ExpertPool>(threads);
-    E.host_pin = std::make_unique<C::HostPin>(C::CorePlacement(false).host());
+    // the pool: one worker per core this process may run on (sched_getaffinity, one per physical core), except the last,
+    // which the host thread takes (CorePlacement).  --cpu-threads above those cores is clamped to them on Qwen4
+    // (before, worker 16 of `--cpu-threads 16` on 16 cores had no core and floated unpinned: 17 threads on 16 cores);
+    // LAMINA_Q36_POOL_CLAMP=0 keeps the asked count, =1 clamps on Qwen3.6 too.  Any worker count gives the same bytes:
+    // a CPU expert row is one kernel call over the whole row whichever thread takes it.
+    const C::CorePlacement place(false);
+    const int n_cores = (int) place.workers().size();
+    int n_workers = threads > 0 ? threads : n_cores;
+    if (n_cores > 0 && n_workers > n_cores && env_switch("LAMINA_Q36_POOL_CLAMP", m.q4x)) {
+        std::fprintf(stderr, "lamina: CPU pool: --cpu-threads %d is more than the %d cores left beside the host thread's: %d "
+                     "workers (LAMINA_Q36_POOL_CLAMP=0 keeps %d, %d of them unpinned)\n", n_workers, n_cores, n_cores,
+                     n_workers, n_workers - n_cores);
+        n_workers = n_cores;
+    }
+    E.pool = std::make_unique<C::ExpertPool>(n_workers, /*pin=*/true, /*host_works=*/true, place.workers());
+    E.host_pin = std::make_unique<C::HostPin>(place.host());
+    E.pool_fused = env_switch("LAMINA_POOL_FUSED", false);
+    {
+        std::string list;
+        for (int i = 0; i < E.pool->workers(); ++i)
+            list += (i ? "," : "") + (i < n_cores ? std::to_string(place.workers()[(size_t) i]) : std::string("-"));
+        std::fprintf(stderr, "lamina: CPU pool: %d workers on cores %s (- unpinned), the host thread on core %d; %s\n",
+                     E.pool->workers(), list.c_str(), place.host(),
+                     E.pool_fused ? "one fused phase a layer (LAMINA_POOL_FUSED=1)" : "two phases a layer");
+    }
+    // LAMINA_ARENA_NUMA_SPLIT: the arena's node ranges and each thread's node to the pool, whose fused layer then drains
+    // each thread's own node's experts first; the pages' actual nodes were sampled after the fill
+    if (!arena.ranges.empty()) {
+        std::vector<int> nodes;
+        int per[2] = {0, 0};
+        for (int i = 0; i < E.pool->workers(); ++i) {
+            nodes.push_back(C::cpu_numa_node(i < n_cores ? place.workers()[(size_t) i] : -1));
+            if (nodes.back() == 0 || nodes.back() == 1) ++per[nodes.back()];
+        }
+        const int host_node = C::cpu_numa_node(place.host());
+        E.pool->set_numa(arena.ranges, std::move(nodes), host_node);
+        std::fprintf(stderr, "lamina: NUMA split: %d pool workers on node 0, %d on node 1, the host thread on node %d; "
+                     "%lld of %lld sampled arena pages on their node%s\n", per[0], per[1], host_node,
+                     arena.on_node, arena.sampled,
+                     E.pool_fused ? "" : "; the pool uses the split only with LAMINA_POOL_FUSED=1");
+    }
     CK(cudaDeviceSynchronize());
     if (mtp_only)
         std::fprintf(stderr, "lamina: every main layer's routed experts in VRAM (%.2f GiB); the MTP block's: %d of "
@@ -5665,6 +5934,18 @@ static int run_engine(int argc, char** argv) {
             std::fprintf(stderr, "lamina: hybrid experts: %lld of %lld batch entries on the GPU (%.1f%%), %lld on the "
                          "CPU pool in %.0f ms, %lld slot replacements\n", E.hy_gpu, n, n ? 100.0 * E.hy_gpu / n : 0.0,
                          E.hy_cpu, E.hy_cpu_ms, E.hy_swaps);
+#if defined(LAMINA_Q36_CPU_POOL)
+            if (E.pool) {   // where the pool's time went (the fused layer counts all of it as gate/up)
+                const uint64_t parts = E.pool->numa_parts() - E.pool_parts0, stolen = E.pool->numa_stolen() - E.pool_stolen0;
+                std::fprintf(stderr, "lamina: CPU pool phases: gate/up %.0f ms, h quantization %.0f ms, down %.0f ms%s",
+                             E.pool->ms_multi_gu, E.pool->ms_multi_q, E.pool->ms_multi_down,
+                             E.pool_fused ? " (fused: one phase, all in gate/up)" : "");
+                if (E.pool->numa_on())
+                    std::fprintf(stderr, "; NUMA split: %llu parts, %llu (%.1f%%) from the other node's queue",
+                                 (unsigned long long) parts, (unsigned long long) stolen, parts ? 100.0 * stolen / parts : 0.0);
+                std::fprintf(stderr, "\n");
+            }
+#endif
         }
     } report{E};
     E.reset();
