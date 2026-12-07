@@ -666,6 +666,10 @@ __global__ void k_merge_cpu(float* parts, const float* cpu, const int32_t* miss,
 /// <|image_pad|> cells).  grid (T), block 256.
 /// *p = v (a position for the stream's next kernels, without the pinned staging a later chunk would reuse)
 __global__ void k_set_i32(int32_t* p, int32_t v) { *p = v; }
+/// p[i] = v0 + i * step for i < n (a prompt group's chunk positions), one block
+__global__ void k_set_seq(int32_t* p, int32_t v0, int32_t step, int n) {
+    for (int i = threadIdx.x; i < n; i += blockDim.x) p[i] = v0 + i * step;
+}
 __global__ void k_put_rows(float* x, const float* img, const int32_t* map, int n) {
     const int r = blockIdx.x;
     const int m = map[r];
@@ -2051,6 +2055,21 @@ struct Engine {
     cudaEvent_t ev_copy[2] = {}, ev_used[2] = {};
     std::vector<int> stream_seq;   // the state indices a streamed forward visits, in order
     int stream_pos = 0;
+    // layer-major prompt groups (--prompt-group N / LAMINA_Q36_PROMPT_GROUP=N tokens, opt-in; Qwen4, one GPU, the
+    // hybrid prompt path on MMQ).  A group is group_n consecutive prompt chunks of tmax tokens: each layer runs over all
+    // of them before the next layer, so its experts are streamed once a group instead of once a chunk; every (layer,
+    // chunk) step has the T, positions and inputs of the chunk path, so the bits are the chunk path's (group_step).
+    // sup_x: the residual rows of the group's chunks past the first (the first one's are x); sup_tok / sup_pos: the
+    // group's tokens and each chunk's first position on the device.
+    int group_tokens = 0;          // asked (0: off)
+    int group_n = 0;               // chunks a group (0: off), set once the prompt path is known (group_alloc)
+    bool group_said = false;       // group_alloc ran (said whether it groups)
+    bool group_yield = false;      // set by the server while other slots decode: chunks one at a time, their windows between
+    float* sup_x = nullptr;
+    int32_t *sup_tok = nullptr, *sup_pos = nullptr;
+    bool group_on = false;         // layer(): a group's step (no cross-layer hc fusion: the group's next chunk comes first)
+    bool stream_hold = false;      // layer(): the stream stays on this layer after its products (more chunks read it)
+    bool mtp_in_seq = false;       // forward_mtp: the group's stream holds the MTP block's layer (no stream of its own)
     long long hy_cpu = 0, hy_gpu = 0, hy_swaps = 0;   // entries computed on the CPU / GPU, slot replacements
     double hy_cpu_ms = 0;
     // decode / verify rows: their routing is counted once the rows are kept (commit), so a verify window's rejected
@@ -3273,7 +3292,7 @@ struct Engine {
             dn.expert_bytes = L.stride; dn.n = ne; dn.xq = mq_hq; dn.bounds = rbounds; dn.ids = ident;
             dn.ids_rows = ident_rows; dn.total_rows = n_ent; dn.max_rows = maxr; dn.dst = eparts; dn.ld_dst = N;
             mctx->run(dn, st);
-            if (lhy(li)) stream_done();
+            if (lhy(li) && !stream_hold) stream_done();   // (a prompt group: after the layer's last chunk)
             prow = rinv;
         } else {
             group_entries(L, nullptr, T);
@@ -3307,8 +3326,9 @@ struct Engine {
             moe_end(T, prow, sy, ext ? logits_r + g.n_expert : sgate, nullptr, nullptr, ext ? (int) g.n_expert + 1 : 1);
             x = xs;
             if (li <= 1 && T > 1) q4x_dump_l0(("l" + std::to_string(li) + ".ffn_out").c_str(), y, (size_t) T * N);
-            // the next layer of this stage (no PLE module on it): its mixer's norm in the same launch
-            const Layer* nx = fuse_hc && li + 1 < l1 && li + 1 < m->layers.size() && !m->layers[li + 1].ple
+            // the next layer of this stage (no PLE module on it): its mixer's norm in the same launch (not in a prompt
+            // group: the group's next chunk runs this layer before that one, so its own k_hc_norm makes it: the same bits)
+            const Layer* nx = fuse_hc && !group_on && li + 1 < l1 && li + 1 < m->layers.size() && !m->layers[li + 1].ple
                                   ? &m->layers[li + 1] : nullptr;
             if (nx) {
                 q4x::k_hc_comb_norm<<<dim3(T, q4x::kHc), 512, 0, st>>>(x, y, hinj, nx->hc_attn_norm, hcn, N, m->eps,
@@ -3473,7 +3493,8 @@ struct Engine {
     void forward_mtp(int T, int64_t p0, const float* seeds, bool draft, bool graph_mode) {
         const auto& g = m->g;
         const int N = (int) g.n_embd;
-        if (main_hybrid && lhy(m->layers.size()) && T > hybrid_t && use_mmq) stream_begin({(int) m->layers.size()});
+        if (main_hybrid && lhy(m->layers.size()) && T > hybrid_t && use_mmq && !mtp_in_seq)
+            stream_begin({(int) m->layers.size()});
         if (m->q4x) {   // graph_mtp: per stream eh_proj([enorm(e) | hnorm(h_s)]), the block, its hyper-connection head
             const size_t RW = (size_t) m->res_width();
             K::iq_embed_rows(m->embd_type, m->embd_mtp, m->embd_row, m->embd_rows, tok_m, T, N, y, st);
@@ -3853,7 +3874,27 @@ struct Engine {
             sync_all();
             return i;
         }
-        for (int64_t i = 0; i < n; i += tmax) {
+        // with --prompt-group, groups of the chunks that stream (group_step); a short last chunk (<= hybrid_t
+        // rows), and every chunk while other slots decode (group_yield: their windows go on between chunks), as before
+        const bool grouped = group_n > 1 && n > tmax && !img_active;
+        int64_t n_groups_ = 0, n_alone = 0;
+        std::string sizes;
+        for (int64_t i = 0; i < n;) {
+            const int gs = grouped && !group_yield ? group_size(n - i) : 0;
+            if (gs > 1) {
+                const int64_t done = group_step(toks, i, n, gs);
+                ++n_groups_;
+                sizes += (sizes.empty() ? "" : ",") + std::to_string(gs);
+                i += done;
+                if (!on_chunk(i)) {
+                    group_said_prompt(n, i, n_groups_, n_alone, sizes);
+                    if (m->hybrid) rebalance(hybrid_swaps_after_prompt);
+                    state_digest(i);
+                    return i;
+                }
+                continue;
+            }
+            if (grouped) ++n_alone;
             const int T = (int) std::min<int64_t>(tmax, n - i);
             sync_all();
             CK(cudaMemcpyAsync(tok, toks + i, (size_t) T * 4, cudaMemcpyHostToDevice, st));
@@ -3876,12 +3917,182 @@ struct Engine {
             sync_all();
             pictures_off();
             if (!on_chunk(i + T)) {
+                if (grouped) group_said_prompt(n, i + T, n_groups_, n_alone, sizes);
                 if (m->hybrid) rebalance(hybrid_swaps_after_prompt);
+                state_digest(i + T);
                 return i + T;
             }
+            i += T;
         }
+        if (grouped) group_said_prompt(n, n, n_groups_, n_alone, sizes);
         if (m->hybrid) rebalance(hybrid_swaps_after_prompt);
+        state_digest(n);
         return n;
+    }
+
+    // ---- layer-major prompt groups
+    /// The prompt groups' buffers, once place_experts knows the prompt path (before the slots take what is left): the
+    /// residual rows of a group's chunks past the first, its tokens and positions.  False (said once) when it does not group.
+    bool group_alloc() {
+        group_n = 0;
+        if (group_tokens <= 0) return false;
+        group_said = true;
+        const int G = group_tokens / tmax;
+        const char* why = !m->q4x                              ? "Qwen4 only"
+                          : split || nxt != nullptr || l0 != 0 ? "one GPU only (no layer split)"
+                          : !main_hybrid || !use_mmq           ? "the hybrid prompt path on MMQ only"
+                          : G < 2                              ? "a group is at least two prompt chunks (--chunk)"
+                          : hybrid_t >= tmax || hybrid_t < kGemmT
+                              ? "--hybrid-rows between 8 and the prompt chunk only"
+                              : nullptr;
+        if (why != nullptr) {
+            std::fprintf(stderr, "lamina: --prompt-group %d ignored: %s\n", group_tokens, why);
+            return false;
+        }
+        group_n = G;
+        const size_t RW = (size_t) m->res_width(), bytes = (size_t) (G - 1) * tmax * RW * 4 + (size_t) (G * tmax + G) * 4;
+        sup_x = dalloc((size_t) (G - 1) * tmax * RW);
+        sup_tok = dalloc_t<int32_t>((size_t) G * tmax);
+        sup_pos = dalloc_t<int32_t>((size_t) G);
+        std::fprintf(stderr, "lamina: prompt groups: %d chunks of %d tokens (%d) a group, layer by layer, each layer's "
+                     "experts streamed once a group (--prompt-group %d); %.0f MiB of VRAM\n", G, tmax, G * tmax,
+                     group_tokens, (double) bytes / 1048576.0);
+        return true;
+    }
+    /// The chunks of the next group for `rem` tokens left: the chunks that stream (tmax rows, and a last shorter one
+    /// past hybrid_t) in balanced groups of at most group_n, the larger first (17 chunks at 4: 4, 4, 3, 3, 3); 0 or 1:
+    /// none (the chunk path).
+    int group_size(int64_t rem) const {
+        const int64_t part = rem % tmax, n_str = rem / tmax + (part > hybrid_t ? 1 : 0);
+        if (n_str < 2) return 0;
+        const int64_t n_grp = (n_str + group_n - 1) / group_n;
+        return (int) ((n_str + n_grp - 1) / n_grp);
+    }
+    /// One prompt group: `gs` chunks that all stream, from toks[i] (n: the prompt's length).  The embeddings of every
+    /// chunk; then each layer over the chunks in order (its experts' stream taken once: stream_hold), each chunk's
+    /// residual in its own rows (x, then sup_x), at its own positions (sup_pos); then hmain and the logits as the chunk
+    /// path leaves them (the group's last chunk), and the MTP block over the chunks in order (its stream in the group's
+    /// sequence, seeds from the group's rows).  Every step sees what it sees in the chunk path: the same T, p0 and input
+    /// rows, the K / V, QSA keys, GDN and PLE state of the chunks before it at that layer; the cross-layer hc fusion is
+    /// replaced by the layer's own norm (the same bits, LAMINA_Q4X_FUSE_HC=0's).  Returns the tokens it read.
+    int64_t group_step(const int32_t* toks, int64_t i, int64_t n, int gs) {
+        const auto& g = m->g;
+        const int N = (int) g.n_embd;
+        const size_t RW = (size_t) m->res_width();
+        const int64_t gn = std::min<int64_t>((int64_t) gs * tmax, n - i);
+        std::vector<int> Ts((size_t) gs);
+        for (int s = 0; s < gs; ++s) Ts[(size_t) s] = (int) std::min<int64_t>(tmax, gn - (int64_t) s * tmax);
+        float* const x0 = x;
+        int32_t* const tok0 = tok;
+        auto rows = [&](int s) { return s == 0 ? x0 : sup_x + (size_t) (s - 1) * tmax * RW; };
+        auto chunk_tok = [&](int s) { return sup_tok + (size_t) s * tmax; };
+        const bool mtp = m->has_mtp && mtp_d > 0;
+        sync_all();   // (the chunk path's start: everything before is done)
+        CK(cudaMemcpyAsync(sup_tok, toks + i, (size_t) gn * 4, cudaMemcpyHostToDevice, st));
+        k_set_seq<<<1, 32, 0, st>>>(sup_pos, (int32_t) pos, tmax, gs);
+        std::vector<int> seq;   // every hybrid layer once, then the MTP block's: its copy overlaps the last layers
+        for (size_t l = l0; l < l1; ++l)
+            if (lhy(l)) seq.push_back((int) l);
+        mtp_in_seq = mtp && lhy(m->layers.size());
+        if (mtp_in_seq) seq.push_back((int) m->layers.size());
+        stream_begin(seq);
+        group_on = true;
+        for (int s = 0; s < gs; ++s) {   // each chunk's wide residual starts as kHc copies of its embeddings
+            K::iq_embed_rows(m->embd_type, m->embd, m->embd_row, m->embd_rows, chunk_tok(s), Ts[(size_t) s], N, y, st);
+            q4x::k_hc_init<<<Ts[(size_t) s], kThreads, 0, st>>>(rows(s), y, N);
+        }
+        xq_ready = false;
+        hcn_ready = false;
+        for (size_t l = l0; l < l1; ++l) {
+            const bool last = l + 1 == m->layers.size();
+            const float* wn = last ? m->out_norm : l + 1 < l1 ? m->layers[l + 1].attn_norm : nullptr;
+            for (int s = 0; s < gs; ++s) {
+                x = rows(s);
+                tok = chunk_tok(s);   // (the PLE layer reads the chunk's tokens)
+                stream_hold = s + 1 < gs;
+                layer(m->layers[l], l, Ts[(size_t) s], pos + (int64_t) s * tmax, sup_pos + s, false, false, wn,
+                      last ? hmain : h);
+            }
+        }
+        stream_hold = false;
+        group_on = false;
+        x = x0;
+        tok = tok0;
+        // hmain: the last chunk's rows; the prompt's last row's logits (forward's head)
+        const int Tl = Ts[(size_t) gs - 1];
+        const float* xl = rows(gs - 1);
+        CK(cudaMemcpyAsync(hmain, xl, (size_t) Tl * RW * 4, cudaMemcpyDeviceToDevice, st));
+        if (i + gn == n) {
+            hc_pre(xl + (size_t) (Tl - 1) * RW, m->hc_head_norm, m->hc_head_down, m->hc_head_up, 1,
+                   hhead + (size_t) (Tl - 1) * N);
+            head_rows(hhead + (size_t) (Tl - 1) * N, 1, logits, pick);
+        }
+        if (mtp) {   // the MTP block over each chunk (process's seeds: h_{q-1}, hlast then the chunk's rows 0 .. T - 2)
+            for (int s = 0; s < gs; ++s) {
+                const int T = Ts[(size_t) s];
+                const float* xs = rows(s);
+                const int64_t p = pos + (int64_t) s * tmax;
+                CK(cudaMemcpyAsync(mseed, hlast, RW * 4, cudaMemcpyDeviceToDevice, st));
+                CK(cudaMemcpyAsync(mseed + RW, xs, (size_t) (T - 1) * RW * 4, cudaMemcpyDeviceToDevice, st));
+                // hlast before the block writes x (the first chunk's rows)
+                CK(cudaMemcpyAsync(hlast, xs + (size_t) (T - 1) * RW, RW * 4, cudaMemcpyDeviceToDevice, st));
+                CK(cudaMemcpyAsync(tok_m, chunk_tok(s), (size_t) T * 4, cudaMemcpyDeviceToDevice, st));
+                k_set_i32<<<1, 1, 0, st>>>(pos0_m, (int32_t) p);
+                stream_hold = mtp_in_seq && s + 1 < gs;
+                forward_mtp(T, p, mseed, false, false);
+            }
+            stream_hold = false;
+        } else {
+            CK(cudaMemcpyAsync(hlast, xl + (size_t) (Tl - 1) * RW, RW * 4, cudaMemcpyDeviceToDevice, st));
+        }
+        mtp_in_seq = false;
+        advance(gn);
+        sync_all();
+        return gn;
+    }
+    /// One line a grouped prompt (the tests check that it grouped): its groups' chunk counts and the chunks read alone.
+    void group_said_prompt(int64_t n, int64_t done, int64_t groups, int64_t alone, const std::string& sizes) const {
+        if (warming) return;
+        std::fprintf(stderr, "lamina: prompt groups: %lld of %lld tokens in %lld group(s) of %s chunks, %lld chunk(s) "
+                     "alone%s\n", (long long) done, (long long) n, (long long) groups, sizes.empty() ? "-" : sizes.c_str(),
+                     (long long) alone, group_yield ? " (other slots decoding)" : "");
+    }
+    /// LAMINA_Q36_STATE_DIGEST=1 (tests): after a prompt read, 64-bit digests of the state it leaves on the GPU: the main
+    /// layers' K / V and QSA key pools, their GDN state, the PLE state and hlast; the MTP block's K / V and QSA keys
+    /// apart.  Two runs whose digests match left the same bytes (pools whole: a fresh process lays them out alike).
+    void state_digest(int64_t n) {
+        static const bool on = std::getenv("LAMINA_Q36_STATE_DIGEST") != nullptr;
+        if (!on || warming || n <= 1 || split) return;
+        sync_all();
+        std::vector<uint64_t> buf;
+        auto add = [&](uint64_t& h, const void* p, size_t bytes) {
+            if (p == nullptr || bytes == 0) return;
+            buf.assign((bytes + 7) / 8, 0);
+            CK(cudaMemcpy(buf.data(), p, bytes, cudaMemcpyDeviceToHost));
+            for (const uint64_t w : buf) h = (h ^ w) * 0x100000001b3ull;
+        };
+        const auto& g = m->g;
+        const size_t P = (size_t) pool_cells, kvb = (size_t) g.n_head_kv * P * m->kv_row();
+        const size_t pooled = (size_t) pool_pages * (size_t) (m->qsa ? kPage / m->idx_blk : 0);
+        const size_t nl = m->layers.size();
+        uint64_t kv = 0xcbf29ce484222325ull, rec = kv, mtp = kv;
+        for (size_t li = 0; li < kc.size(); ++li) {
+            uint64_t& h = li < nl ? kv : mtp;
+            add(h, kc[li], kvb);
+            add(h, vc[li], kvb);
+            if (li < ikr.size()) add(h, ikr[li], P * q4x::kIdxDim * 2);
+            if (li < ikp.size()) add(h, ikp[li], pooled * q4x::kIdxDim * 2);
+        }
+        for (size_t li = 0; li < conv.size(); ++li) {
+            add(rec, conv[li], (size_t) g.ssm_conv_channels * (g.ssm_d_conv - 1) * 4);
+            add(rec, S[li], (size_t) g.ssm_v_heads * g.ssm_state_size * g.ssm_state_size * 4);
+        }
+        if (ple_hist) add(rec, ple_hist, (size_t) q4x::kPleHist * q4x::kHc * g.n_embd * 4);
+        if (ple_tok) add(rec, ple_tok, 2 * sizeof(int32_t));
+        add(rec, hlast, (size_t) m->res_width() * 4);
+        std::fprintf(stderr, "lamina: state digest after %lld tokens (pos %lld): K/V+QSA %016llx, GDN+PLE+hlast %016llx, MTP "
+                     "K/V+QSA %016llx\n", (long long) n, (long long) pos, (unsigned long long) kv, (unsigned long long) rec,
+                     (unsigned long long) mtp);
     }
 
     // ---- batch rows: one decode window for the next token of several sessions
@@ -4623,6 +4834,11 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
     E.mtp_graph = false;                      // the MTP block's layer is hybrid either way
     E.hybrid_t = std::max(1, std::min(hybrid_t, E.use_mmq ? E.tmax : E.tmax));
     if (!E.use_mmq) E.hybrid_t = E.tmax;   // no streamed prompt path: every batch on slots + the pool
+    // the prompt groups' buffers (--prompt-group), before the slots take what is left
+    if (E.group_tokens > 0 && E.group_alloc()) {
+        CK(cudaMemGetInfo(&fr, &tot));
+        budget2 = vram_gib >= 0 ? budget : (fr > reserve ? fr - reserve : 0);
+    }
     const size_t staging = E.use_mmq && E.main_hybrid ? 2 * (max_layer + kMmqTail) : 0;
     size_t slot_bytes = budget2 > staging ? budget2 - staging : 0;
     if (slot_bytes + staging + ((size_t) 256 << 20) > fr) slot_bytes = fr > staging + ((size_t) 512 << 20) ? fr - staging - ((size_t) 512 << 20) : 0;
@@ -5457,6 +5673,7 @@ struct Serve {
         const auto t0 = Clock::now();
         const int64_t fresh = (int64_t) (ids.size() - reuse);
         bool cancelled = false;
+        E.group_yield = n_active > 0;   // while other slots decode, prompt chunks one at a time (their windows between)
         const int64_t got = E.process(ids.data() + reuse, fresh, [&](int64_t done) -> bool {
             serve_print("PP %lld %lld %.0f %.1f\n", (long long) done, (long long) fresh, ms_since(t0),
                         (double) done / std::max(1e-9, ms_since(t0) / 1000.0));
@@ -5467,9 +5684,11 @@ struct Serve {
             } else {
                 poll_control();
             }
+            E.group_yield = n_active > 0;
             if (stop.load() && done < fresh) { cancelled = true; return false; }
             return true;
         });
+        E.group_yield = false;
         ss.live.insert(ss.live.end(), ids.begin() + (long) reuse, ids.begin() + (long) reuse + (long) got);
         ss.imgs.clear();
         bool cut = false;
@@ -5684,7 +5903,7 @@ static int run_engine(int argc, char** argv) {
     int ctx = 32768, chunk = 0, n_gen = 64, bench_pp = 0, bench_tg = 0, mtp_d = 0, cpu_threads = 0, hybrid_rows = 128;
     double expert_vram = -1.0;
     bool warm = true;
-    int expert_slots = 0, batch = 0, draft_vocab = -1;
+    int expert_slots = 0, batch = 0, draft_vocab = -1, prompt_group = -1;
     int64_t kv_pool = 0;   // --kv-pool-cells: the pooled K / V cache's cells (0: every session at the full context)
     float spec_min_p = 0.f;
     bool mtp_sampled = false;
@@ -5756,6 +5975,7 @@ static int run_engine(int argc, char** argv) {
         else if (a == "--stage-gpus") stage_gpus = int_list(next());     // CUDA ordinals: the family switch's --second-gpu
         else if (a == "--layer-split") layer_split = int_list(next());   // a layer count per GPU (default: fill the first)
         else if (a == "--hybrid-rows") hybrid_rows = std::atoi(next().c_str());
+        else if (a == "--prompt-group") prompt_group = std::atoi(next().c_str());   // layer-major prompt groups (tokens)
         else if (a.rfind("--control-vector", 0) == 0 || a.rfind("--cvec-", 0) == 0) {   // not a skip: it steers
             std::fprintf(stderr, "lamina: %s: control vectors run on Qwen3.8-Flash-Next's engine only\n", a.c_str());
             return 2;
@@ -5769,7 +5989,7 @@ static int run_engine(int argc, char** argv) {
         } else {
             std::fprintf(stderr,
                          "usage: lamina-q36 --model GGUF [--max-context 32768] [--chunk 512] [--no-graph] "
-                         "[--batch N] [--kv-pool-cells N]\n"
+                         "[--batch N] [--kv-pool-cells N] [--prompt-group N]\n"
                          "       (--serve | --tokens IDS [--n 64] [--force IDS] [--dump-full-logits F] | --bench-pp N "
                          "--bench-tg N)\n");
             return 2;
@@ -5903,8 +6123,14 @@ static int run_engine(int argc, char** argv) {
             std::fprintf(stderr, "lamina: chunk rule: free %.2f GiB, main experts %.2f GiB, chunk %d\n",
                          fr / 1073741824.0, experts / 1073741824.0, chunk);
     }
+    // layer-major prompt groups of N tokens (opt-in; --prompt-group N, else LAMINA_Q36_PROMPT_GROUP=N; 0: off)
+    if (prompt_group < 0) {
+        const char* pgv = std::getenv("LAMINA_Q36_PROMPT_GROUP");
+        prompt_group = pgv != nullptr ? std::max(0, std::atoi(pgv)) : 0;
+    }
     for (auto& S : stages) {
         S->kv_pool_want = kv_pool;
+        S->group_tokens = prompt_group;
         S->init(m, ctx, chunk, batch, vision);
         if (!place_experts(m, *S, expert_vram, cpu_threads, hybrid_rows, expert_slots, serve_mode, err)) {
             std::fprintf(stderr, "lamina: %s\n", err.c_str());
@@ -5916,6 +6142,9 @@ static int run_engine(int argc, char** argv) {
             return 1;
         }
     }
+    if (prompt_group > 0 && !E.group_said)
+        std::fprintf(stderr, "lamina: --prompt-group %d ignored: every routed expert in VRAM (no streamed prompt path)\n",
+                     prompt_group);
     // every tensor is in VRAM or the pinned arena: the file's mapping goes (its pages stay in the OS's file cache, out
     // of the process's working set)
     m.mtp.src_g = m.mtp.src_u = m.mtp.src_d = nullptr;

@@ -307,3 +307,43 @@ the whole row, whichever thread takes it, and the arena holds the same bytes at 
     split's parts from the other node's queue. The RTX 3090 likely steals more because it starts with experts 0-132 of
     each layer in VRAM, all from node 0's half.
   - The base build run again at the end: within 1-5% of its first run.
+
+## Prompt groups (layer-major prompt reading, opt-in)
+
+With one GPU and experts in host memory, a prompt chunk (2,048 tokens by default) streams every layer's experts that are
+not in VRAM to the GPU, once per chunk. At 262,144 cells the RTX 3090 holds about 153 of 256 experts per layer at chunk
+2048, so a chunk copies about 8.7 GB over PCIe; the RTX 3060 holds 7 and copies whole layers, about 22 GB a chunk.
+A larger chunk copies less per token, but its buffers take about 0.9 MB of VRAM per token and so take expert slots
+(chunk 4096: 133 slots on the RTX 3090; it does not load on the RTX 3060 at 262K).
+
+`--prompt-group N` (or `LAMINA_Q36_PROMPT_GROUP=N`; tokens, default 0 = off) reads the prompt in groups of N / chunk
+consecutive chunks, layer by layer: each layer runs over all of the group's chunks before the next layer, so its experts
+are copied once per group instead of once per chunk, and the copy of a layer overlaps the group's work on the layers
+before it. Every step is the chunk path's step: the same chunk size, positions and inputs, the K/V, QSA key, GDN and PLE
+state of the chunks before it at that layer, and the same kernels. The only change is that the hyper-connection combine
+at the end of a layer no longer writes the next layer's norm in the same launch (the group's next chunk runs the layer
+first); the next layer runs its own norm, `LAMINA_Q4X_FUSE_HC=0`'s kernels, which give the same bits.
+
+- Applies to Qwen4 on one GPU with experts in host memory (the streamed prompt path on MMQ). Elsewhere stderr says it is
+  ignored and why. The chunk is the sub-chunk: `--chunk 2048 --prompt-group 8192` = groups of 4 chunks.
+- Groups take the chunks that stream (2,048 tokens, and a last shorter one above `--hybrid-rows`), balanced, the larger
+  first (17 chunks at 4: 4, 4, 3, 3, 3). A last chunk of `--hybrid-rows` tokens or fewer runs as before.
+- Batch slots: while other slots decode, a prompt is read chunk by chunk as before, so their decode windows still run
+  between chunks; groups resume once no other slot decodes.
+- Cancel and the progress lines (`PP`) come at group boundaries.
+- VRAM: the group's residual rows past its first chunk, (N / chunk - 1) x 64 MiB at chunk 2048, plus the ids. Expert
+  slots get what is left.
+- stderr: `prompt groups: 4 chunks of 2048 tokens (8192) a group, ...; 192 MiB of VRAM` at load, and one line per grouped
+  prompt: `prompt groups: 35791 of 35791 tokens in 5 group(s) of 4,4,4,3,3 chunks, 0 chunk(s) alone`.
+- `LAMINA_Q36_STATE_DIGEST=1` (tests): after each prompt read, 64-bit digests of the K/V and QSA key pools, the GDN and
+  PLE state, hlast and the MTP block's K/V and QSA keys, so two runs' states compare byte for byte.
+
+- Measured (262,144 cells, q8_0 K/V, one stream, 34K-token prompt, median of 3; caps
+  not recorded): RTX 3090, chunk 2048: 1,897
+  tok/s without groups, 2,655 with 4K groups, 2,897 with 8K, 2,919 with 16K (chunk 4096 without groups: 2,495 with 133
+  slots); 154 slots without groups, 152 at 8K, 148 at 16K; decode at temperature 0 131 -> 135.5. RTX 3060: 998 ->
+  1,064 (4K) and 1,075 (8K), decode unchanged within noise; it holds 4 slots at 8K and none at 16K, so 16K does not fit it.
+- Exactness (against the build before groups, chunk 2048, fixed slots): full logits over 6,878 + 256 and 35,791 + 32
+  tokens, serve tokens with `--mtp 1` and 2 (same drafts accepted and offered), tails of 5 and 100 tokens past the
+  groups, 2 sessions in batch rows with `--batch-mtp`, and a cancelled then resumed read: identical on the RTX 3090 for
+  4K, 8K and 16K groups and on the RTX 3060 for 4K and 8K; the state digests equal the read without groups.
