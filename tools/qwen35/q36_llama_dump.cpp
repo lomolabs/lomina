@@ -140,6 +140,13 @@ int main(int argc, char** argv) {
     const char* ub = std::getenv("LAMINA_DUMP_UBATCH");
     cp.n_ubatch = std::min(nctx, ub ? std::atoi(ub) : 2048);
     cp.op_offload = ngl > 0;   // --ngl 0 is the CPU backend: no prompt matmuls offloaded to a GPU either
+    // LAMINA_DUMP_KV=q8_0: llama.cpp's K / V cache in q8_0 (llama-server --cache-type-k/v q8_0, as the tuned arms run),
+    // to measure what the 8-bit cache costs against the f16 reference (a quantized V needs flash attention: on)
+    if (const char* kvt = std::getenv("LAMINA_DUMP_KV"); kvt != nullptr && std::string(kvt) == "q8_0") {
+        cp.type_k = GGML_TYPE_Q8_0;
+        cp.type_v = GGML_TYPE_Q8_0;
+        cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    }
     cp.cb_eval = on_tensor;
     cp.cb_eval_user_data = &cap;
     llama_context* ctx = llama_init_from_model(mdl, cp);
