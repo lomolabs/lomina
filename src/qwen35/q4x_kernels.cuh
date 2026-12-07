@@ -177,13 +177,18 @@ __constant__ int8_t c_iq4nl[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 
 /// missing token or an EOS cuts the window (it and everything older read as EOS); the token's own EOS does not.
 /// Head h hashes the (2 + h / per_gram)-gram: mixed = c0 * m0 ^ c1 * m1 [^ c2 * m2]; row = mixed % voc[h] + off[h].
 /// tab: the IQ4_NL table in host memory the device reads in place (mapped, pinned).
-__global__ void k_ple_gather(const int32_t* tok, const int32_t* hist, const uint8_t* tab, PleHash p, float* emb) {
+/// Batch rows (rj != nullptr): row t is token rj[t] of its slot's group (the group's rows consecutive), so the tokens
+/// before it are the group's rows before it, then its session's history htab[rslot[t]].
+__global__ void k_ple_gather(const int32_t* tok, const int32_t* hist, const uint8_t* tab, PleHash p, float* emb,
+                             const int32_t* rj = nullptr, int32_t* const* htab = nullptr, const int32_t* rslot = nullptr) {
     const int t = blockIdx.x, h = blockIdx.y;
+    const int j = rj ? rj[t] : t;                    // the row's index in its token run
+    const int32_t* hs = rj ? htab[rslot[t]] : hist;  // the run's history
     int64_t c[3];
     c[0] = tok[t];
     bool cut = false;
     for (int s = 1; s < p.ngram; ++s) {
-        int32_t u = t - s >= 0 ? tok[t - s] : hist[2 + (t - s)];
+        int32_t u = j - s >= 0 ? tok[t - s] : hs[2 + (j - s)];
         u = cut ? -1 : u;
         cut = cut || u < 0 || u == p.eos;
         c[s] = cut ? p.eos : u;
@@ -213,6 +218,23 @@ __global__ void k_ple_hist(const int32_t* tok, int T, int32_t* hist) {
     } else {
         hist[0] = hist[1];
         hist[1] = tok[0];
+    }
+}
+
+/// Batch rows: each group's session history after its first gcnt[g] rows (k_ple_hist per group).  grid G, 32 threads.
+__global__ void k_ple_hist_rows(const int32_t* tok, int32_t* const* htab, const int32_t* gslot, const int32_t* grow0,
+                                const int32_t* gcnt) {
+    if (threadIdx.x != 0) return;
+    const int g = blockIdx.x, n = gcnt[g];
+    const int32_t* tk = tok + grow0[g];
+    int32_t* hist = htab[gslot[g]];
+    if (n <= 0) return;
+    if (n >= 2) {
+        hist[0] = tk[n - 2];
+        hist[1] = tk[n - 1];
+    } else {
+        hist[0] = hist[1];
+        hist[1] = tk[0];
     }
 }
 
@@ -280,6 +302,47 @@ __global__ void k_ple_conv(float* x, const float* pg, const float* pn, const flo
     for (int j = 0; j < kPleHist; ++j) hist[(size_t) j * C + c] = nh[j];
 }
 
+/// Batch rows: k_ple_conv per group (grid (ceil(C / 256), G), 256 threads): group g's rows grow0[g] .. + gcnt[g] - 1 in
+/// sequence on its session's history htab[gslot[g]], written back unless `verify` (commit_rows keeps the kept rows).
+__global__ void k_ple_conv_rows(float* x, const float* pg, const float* pn, const float* w, float* const* htab, int C,
+                                const int32_t* gslot, const int32_t* grow0, const int32_t* gcnt, bool verify) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x, g = blockIdx.y;
+    if (c >= C) return;
+    float* hist = htab[gslot[g]];
+    const int r0 = grow0[g], T = gcnt[g];
+    float hreg[kPleHist];
+    for (int j = 0; j < kPleHist; ++j) hreg[j] = hist[(size_t) j * C + c];
+    const float w0 = w[(size_t) c * 4 + 0], w1 = w[(size_t) c * 4 + 1], w2 = w[(size_t) c * 4 + 2], w3 = w[(size_t) c * 4 + 3];
+    auto v = [&](int u) -> float { return u >= 0 ? pn[(size_t) (r0 + u) * C + c] : hreg[kPleHist + u]; };
+    for (int t = 0; t < T; ++t) {
+        float acc = w0 * v(t - 9);
+        acc += w1 * v(t - 6);
+        acc += w2 * v(t - 3);
+        acc += w3 * v(t);
+        const size_t i = (size_t) (r0 + t) * C + c;
+        x[i] = x[i] + (pg[i] + silu_(acc));
+    }
+    if (verify) return;
+    float nh[kPleHist];
+    for (int j = 0; j < kPleHist; ++j) nh[j] = v(T - kPleHist + j);
+    for (int j = 0; j < kPleHist; ++j) hist[(size_t) j * C + c] = nh[j];
+}
+/// After a batch verify window: each group's history becomes the last kPleHist rows of [its history (untouched by the
+/// window) | its first gcnt[g] (kept) normalized rows].  grid (ceil(C / 256), G), 256 threads.
+__global__ void k_ple_commit_rows(float* const* htab, const float* pn, int C, const int32_t* gslot, const int32_t* grow0,
+                                  const int32_t* gcnt) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x, g = blockIdx.y;
+    if (c >= C) return;
+    float* hist = htab[gslot[g]];
+    const int r0 = grow0[g], n_keep = gcnt[g];
+    float nh[kPleHist];
+    for (int j = 0; j < kPleHist; ++j) {
+        const int u = n_keep - kPleHist + j;
+        nh[j] = u >= 0 ? pn[(size_t) (r0 + u) * C + c] : hist[(size_t) (kPleHist + u) * C + c];
+    }
+    for (int j = 0; j < kPleHist; ++j) hist[(size_t) j * C + c] = nh[j];
+}
+
 /// MTP input rows (llama.cpp graph_mtp): cat[t][s] = [rms(e[t]) * enorm | rms(h[t][s]) * hnorm[s]], grid (T, kHc),
 /// 256 threads; h is the main model's (or the block's own) hyper-connection residual [T][kHc][N].
 __global__ void k_mtp_in(const float* e, const float* h, const float* enorm, const float* hnorm, float* cat, int N,
@@ -344,14 +407,20 @@ __device__ __forceinline__ float rope_pair(float a, float b, int i, int n_rot, i
     (void) half;
 }
 
-/// raw[(P0 + t)][..] = (half) k[t][..]: grid T, 128 threads.
-__global__ void k_idx_store(const float* k, __half* raw, const int32_t* pos0) {
+/// raw[(P0 + t)][..] = (half) k[t][..]: grid T, 128 threads.  Batch rows (rcell): row t's cell rcell[t] of its
+/// session's raw keys rtab[rslot[t]].
+__global__ void k_idx_store(const float* k, __half* raw, const int32_t* pos0, const int32_t* rcell = nullptr,
+                            __half* const* rtab = nullptr, const int32_t* rslot = nullptr) {
     const int t = blockIdx.x;
-    raw[((size_t) *pos0 + t) * kIdxDim + threadIdx.x] = __float2half(k[(size_t) t * kIdxDim + threadIdx.x]);
+    const size_t cell = rcell ? (size_t) rcell[t] : (size_t) *pos0 + t;
+    __half* r = rcell ? rtab[rslot[t]] : raw;
+    r[cell * kIdxDim + threadIdx.x] = __float2half(k[(size_t) t * kIdxDim + threadIdx.x]);
 }
 
 /// The blocks this step completes: block b = P0 / kBlk + blockIdx.x when kBlk b + kBlk - 1 <= P0 + T - 1.
 /// grid (T + kBlk - 1) / kBlk + 1, 128 threads.
+__device__ __forceinline__ void idx_pool_block(const __half* raw, __half* pooled, const float* knorm, int b, int kBlk,
+                                               int n_rot, float base, float eps, float* v, float* sh);
 __global__ void k_idx_pool(const __half* raw, __half* pooled, const float* knorm, const int32_t* pos0, int T, int kBlk,
                            int n_rot, float base, float eps) {
     __shared__ float v[kIdxDim];
@@ -359,6 +428,20 @@ __global__ void k_idx_pool(const __half* raw, __half* pooled, const float* knorm
     const int P0 = *pos0, Pl = P0 + T - 1;
     const int b = P0 / kBlk + (int) blockIdx.x;
     if (b * kBlk + kBlk - 1 > Pl) return;
+    idx_pool_block(raw, pooled, knorm, b, kBlk, n_rot, base, eps, v, sh);
+}
+/// Batch rows: row t completes a block when its cell is the block's last; that block of its session (rtab / ptab by
+/// rslot) is pooled as k_idx_pool pools it.  grid T, 128 threads.
+__global__ void k_idx_pool_rows(__half* const* rtab, __half* const* ptab, const float* knorm, const int32_t* rcell,
+                                const int32_t* rslot, int kBlk, int n_rot, float base, float eps) {
+    __shared__ float v[kIdxDim];
+    __shared__ float sh[32];
+    const int t = blockIdx.x, cell = rcell[t];
+    if ((cell + 1) % kBlk != 0) return;
+    idx_pool_block(rtab[rslot[t]], ptab[rslot[t]], knorm, cell / kBlk, kBlk, n_rot, base, eps, v, sh);
+}
+__device__ __forceinline__ void idx_pool_block(const __half* raw, __half* pooled, const float* knorm, int b, int kBlk,
+                                               int n_rot, float base, float eps, float* v, float* sh) {
     const int i = threadIdx.x;
     float acc = __half2float(raw[((size_t) b * kBlk) * kIdxDim + i]);
     for (int j = 1; j < kBlk; ++j) acc += __half2float(raw[((size_t) b * kBlk + j) * kIdxDim + i]);
@@ -379,7 +462,7 @@ __global__ void k_idx_pool(const __half* raw, __half* pooled, const float* knorm
 
 /// qn [T][H][128] = rope(rms(q[t][h]) * qnorm) at P0 + t: grid (T, H), 128 threads.
 __global__ void k_idx_q(const float* q, const float* qnorm, float* qn, const int32_t* pos0, int n_rot, float base,
-                        float eps) {
+                        float eps, const int32_t* rcell = nullptr) {
     __shared__ float v[kIdxDim];
     __shared__ float sh[32];
     const int t = blockIdx.x, h = blockIdx.y, H = gridDim.y, i = threadIdx.x;
@@ -392,25 +475,29 @@ __global__ void k_idx_q(const float* q, const float* qnorm, float* qn, const int
     v[i] = (x * rsqrtf(ss / (float) kIdxDim + eps)) * qnorm[i];
     __syncthreads();
     float o = v[i];
-    const int half = n_rot / 2, pos = *pos0 + t;
+    const int half = n_rot / 2, pos = rcell ? rcell[t] : *pos0 + t;
     if (i < n_rot) o = i < half ? rope_pair(v[i], v[i + half], i, n_rot, pos, base, true)
                                 : rope_pair(v[i - half], v[i], i - half, n_rot, pos, base, false);
     qn[((size_t) t * H + h) * kIdxDim + i] = o;
 }
 
-/// The block scores of a decode step or window (LAMINA_Q4X_SEL_MB): sc[t * max_pools + b] for every block b < nv of row t,
-/// 64 blocks per CUDA block (grid (ceil(max_pools / 64), T), 256 threads), each block's score computed exactly as
-/// k_idx_select computes it (a warp per block, lane j over dims j, j + 32, ..; the xor tree; heads in order): the same
-/// bits, spread over the GPU instead of one SM.  Rows with nv <= n_top need no scores (they select every cell).
+/// The block scores of a decode step or window (LAMINA_Q4X_SEL_MB), or of a prompt chunk's rows t0 .. t0 + gridDim.y - 1
+/// (LAMINA_Q4X_SEL_PG): sc[(t - t0) * max_pools + b] for every block b < nv of row t, 64 blocks per CUDA block (grid
+/// (ceil(max_pools / 64), rows), 256 threads), each block's score computed exactly as k_idx_select computes it (a warp
+/// per block, lane j over dims j, j + 32, ..; the xor tree; heads in order): the same bits, spread over the GPU instead of
+/// one SM a row.  Rows with nv <= n_top need no scores (they select every cell).
 __global__ void __launch_bounds__(256) k_idx_score(const float* qn, const __half* pooled, float* sc_g, int max_pools,
-                                                   const int32_t* pos0, int H, int kBlk, int n_top, float wscale) {
+                                                   const int32_t* pos0, int H, int kBlk, int n_top, float wscale,
+                                                   int t0 = 0, const int32_t* rcell = nullptr,
+                                                   __half* const* ptab = nullptr, const int32_t* rslot = nullptr) {
     __shared__ float qs[4 * kIdxDim];
-    const int t = blockIdx.y, P = *pos0 + t, nv = (P + 1) / kBlk;
+    const int lt = blockIdx.y, t = t0 + lt, P = rcell ? rcell[t] : *pos0 + t, nv = (P + 1) / kBlk;
+    if (rcell) pooled = ptab[rslot[t]];   // batch rows: the row's session
     const int base = blockIdx.x * 64;
     if (nv <= n_top || base >= nv) return;
     for (int i = threadIdx.x; i < H * kIdxDim; i += blockDim.x) qs[i] = qn[(size_t) t * H * kIdxDim + i];
     __syncthreads();
-    float* sc = sc_g + (size_t) t * max_pools;
+    float* sc = sc_g + (size_t) lt * max_pools;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     for (int b = base + warp; b < min(nv, base + 64); b += 8) {
         const __half* kp = pooled + (size_t) b * kIdxDim;
@@ -430,7 +517,8 @@ __global__ void __launch_bounds__(256) k_idx_score(const float* qn, const __half
 __global__ void __launch_bounds__(512) k_idx_select(const float* qn, const __half* pooled, uint32_t* mask, int words,
                                                     const int32_t* pos0, int H, int kBlk, int n_top, float wscale,
                                                     int t0 = 0, float* sc_g = nullptr, int max_pools = 0,
-                                                    bool prescored = false) {
+                                                    bool prescored = false, const int32_t* rcell = nullptr,
+                                                    __half* const* ptab = nullptr, const int32_t* rslot = nullptr) {
     // the row's block scores: dynamic shared memory, or past its size (long contexts) a global scratch row
     extern __shared__ float sc_sh[];
     float* sc = sc_g ? sc_g + (size_t) blockIdx.x * max_pools : sc_sh;
@@ -439,7 +527,8 @@ __global__ void __launch_bounds__(512) k_idx_select(const float* qn, const __hal
     __shared__ int eq_off[512];
     __shared__ float qs[4 * kIdxDim];
     const int t = t0 + (int) blockIdx.x, tid = threadIdx.x, nt = blockDim.x;
-    const int P = *pos0 + t, nv = (P + 1) / kBlk;
+    const int P = rcell ? rcell[t] : *pos0 + t, nv = (P + 1) / kBlk;
+    if (rcell) pooled = ptab[rslot[t]];   // batch rows: the row's session
     uint32_t* row = mask + (size_t) t * words;
     for (int w = tid; w < words; w += nt) row[w] = 0u;
     __syncthreads();

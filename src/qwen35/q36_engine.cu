@@ -55,12 +55,15 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <fstream>
 #include <functional>
 #include <iostream>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <random>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <tuple>
@@ -542,7 +545,7 @@ constexpr AttnDec kAttnDec[2][8] = {
     {k_attn_dec<1, true>, k_attn_dec<2, true>, k_attn_dec<3, true>, k_attn_dec<4, true>, k_attn_dec<5, true>,
      k_attn_dec<6, true>, k_attn_dec<7, true>, k_attn_dec<8, true>}};
 using FaPrompt = void (*)(const float*, const __half*, const __half*, const float*, float*, int, int, int, int, float,
-                         const uint32_t*, int);
+                         const uint32_t*, int, bool);
 // [q8_0 K / V][query heads a KV head - 1]
 constexpr FaPrompt kFaPrompt[2][8] = {
     {q36a::k_fa_prompt<1, false>, q36a::k_fa_prompt<2, false>, q36a::k_fa_prompt<3, false>, q36a::k_fa_prompt<4, false>,
@@ -1813,7 +1816,14 @@ struct Engine {
     }
     /// a picture's rows replace embeddings: the main model's on the first stage, the MTP block's on the last
     bool takes_rows() const { return l0 == 0 || (lst == this && m->has_mtp); }
-    int mtp_d = 0;   // MTP drafts per speculative step (0: none; greedy requests only)
+    int mtp_d = 0;   // MTP drafts per speculative step (0: none; greedy requests only, unless mtp_sampled)
+    // --mtp-sampled: sampled requests draft too (opt-in).  A draft d is the draft head's greedy pick, so the verify row
+    // keeps it with probability p(d) under the request's own sampling distribution, and on a rejection draws from that
+    // distribution without d: each token is then distributed exactly as without drafts (a draft that is a point mass),
+    // but the random draws differ, so a seed gives another text than without drafts.
+    bool mtp_sampled = false;
+    std::vector<float> spec_rows;   // a verify window's logits on the host (mtp_sampled)
+    using SpecDecide = std::function<int(const float* rows, int T, const std::vector<int32_t>& drafts, int32_t* picks)>;
 
     // ---- sessions: the conversation states.  One for a single-request engine; --batch N keeps N, each with its own
     // recurrent state and KV cache, so N requests run at once: their rows share one decode window (forward_rows).  The
@@ -1839,6 +1849,10 @@ struct Engine {
     float **d_conv_tab = nullptr, **d_S_tab = nullptr;
     __half **d_kc_tab = nullptr, **d_vc_tab = nullptr;
     int32_t *d_rcell = nullptr, *d_rslot = nullptr, *d_rdelta = nullptr;   // [kVerify] the rows' cell / session / rotary offset
+    int32_t* d_rj = nullptr;                                                // [kVerify] Qwen4: a row's index in its group's run
+    __half **d_ikr_tab = nullptr, **d_ikp_tab = nullptr;                    // Qwen4 QSA: per state index the sessions' raw / pooled keys
+    int32_t** d_pletok_tab = nullptr;                                       // Qwen4 PLE: the sessions' token histories
+    float** d_plehist_tab = nullptr;                                        // ... and conv histories
     // the GDN layers run a slot's rows in sequence: per group (a slot) its session, its first row and its row count
     int32_t *d_gslot = nullptr, *d_grow0 = nullptr, *d_gcnt = nullptr;
     int rows_G = 0;                                                        // groups of the rows being run
@@ -2034,9 +2048,9 @@ struct Engine {
                 if (pools * sizeof(float) <= (size_t) 88 * 1024)
                     CK(cudaFuncSetAttribute(q4x::k_idx_select, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                             (int) (pools * sizeof(float))));
-                else
-                    sel_scratch = dalloc((size_t) kSelRows * pools);
-                if (sel_mb) sc_dec = dalloc((size_t) kGemmT * pools);   // LAMINA_Q4X_SEL_MB: the decode rows' scores
+                if (pools * sizeof(float) > (size_t) 88 * 1024 || (sel_pg && T > kGemmT))
+                    sel_scratch = dalloc((size_t) kSelRows * pools);   // long contexts, or the prompt rows' grid scores
+                if (sel_mb || n_sess > 1) sc_dec = dalloc((size_t) kGemmT * pools);   // (batch rows score on the grid too)   // LAMINA_Q4X_SEL_MB: the decode rows' scores
             }
             if (m->ple_layer >= 0 && (size_t) m->ple_layer >= l0 && (size_t) m->ple_layer < l1) {
                 pemb = dalloc(T * N); pkey = dalloc(T * HD_); pval = dalloc(T * N);
@@ -2148,7 +2162,7 @@ struct Engine {
             CK(cudaFuncSetAttribute(kAttnDec[m->kv_q8][r - 1], cudaFuncAttributeMaxDynamicSharedMemorySize,
                                     (int) attn_dec_smem((int) (g.n_head / g.n_head_kv), r)));
         CK(cudaFuncSetAttribute(kFaPrompt[m->kv_q8][g.n_head / g.n_head_kv - 1], cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                (int) sizeof(q36a::FaSmem)));
+                                (int) fa_smem()));
         att_rows = (int) (g.n_head * std::min<int64_t>((int64_t) T, kGemmT));   // the decode branch's rows
         pacc = dalloc((size_t) att_rows * n_chunk * g.head_dim);
         pm = dalloc((size_t) att_rows * n_chunk);
@@ -2214,6 +2228,27 @@ struct Engine {
             upload((void**) &d_S_tab, hs.data(), hs.size() * sizeof(float*));
             upload((void**) &d_kc_tab, hk.data(), hk.size() * sizeof(__half*));
             upload((void**) &d_vc_tab, hv.data(), hv.size() * sizeof(__half*));
+            if (m->q4x) {   // Qwen4's per-session state for batch rows: the QSA key caches, the PLE histories
+                const size_t ni = sess[0].ikr.size();
+                std::vector<__half*> hr(ni * (size_t) n_sess), hp(hr);
+                std::vector<int32_t*> ht((size_t) n_sess);
+                std::vector<float*> hh((size_t) n_sess);
+                for (int s_ = 0; s_ < n_sess; ++s_) {
+                    for (size_t li = 0; li < ni; ++li) {
+                        hr[li * n_sess + s_] = sess[(size_t) s_].ikr[li];
+                        hp[li * n_sess + s_] = sess[(size_t) s_].ikp[li];
+                    }
+                    ht[(size_t) s_] = sess[(size_t) s_].ple_tok;
+                    hh[(size_t) s_] = sess[(size_t) s_].ple_hist;
+                }
+                if (ni) {
+                    upload((void**) &d_ikr_tab, hr.data(), hr.size() * sizeof(__half*));
+                    upload((void**) &d_ikp_tab, hp.data(), hp.size() * sizeof(__half*));
+                }
+                upload((void**) &d_pletok_tab, ht.data(), ht.size() * sizeof(int32_t*));
+                upload((void**) &d_plehist_tab, hh.data(), hh.size() * sizeof(float*));
+                d_rj = dalloc_t<int32_t>(kVerify);
+            }
             d_rcell = dalloc_t<int32_t>(kVerify);
             d_rslot = dalloc_t<int32_t>(kVerify);
             d_rdelta = dalloc_t<int32_t>(kVerify);
@@ -2437,6 +2472,14 @@ struct Engine {
     const bool fuse_q = env_on("LAMINA_Q4X_FUSE_Q");
     void *hcn_q = nullptr, *hlo_q = nullptr;   // the q8_1 images of hcn and hlo (fuse_q), kGemmT rows
     const bool sel_mb = env_on("LAMINA_Q4X_SEL_MB");
+    // fa_skip: a prompt chunk's QSA attention walks only the tiles its tokens select (q36_attn.cuh k_fa_prompt; the same
+    // bits: a tile no row sees changes nothing).  LAMINA_Q4X_FA_SKIP=0: every causal tile, masked.
+    const bool fa_skip = env_on("LAMINA_Q4X_FA_SKIP");
+    // sel_pg (opt-in, LAMINA_Q4X_SEL_PG=1): a prompt chunk's QSA block scores on the grid too (k_idx_score in kSelRows-row
+    // groups, then the prescored select; the same bits on both GPUs at 128K).  Off by default: no measurable gain (128K
+    // prompt 1% faster on both GPUs, 1-2% slower on one GPU), the prompt's cost is elsewhere.
+    const bool sel_pg = [] { const char* v = std::getenv("LAMINA_Q4X_SEL_PG"); return v != nullptr && std::string(v) == "1"; }();
+    size_t fa_smem() const { return sizeof(q36a::FaSmem) + (m->qsa && fa_skip ? q36a::fa_skip_bytes((int) ctx) : 0); }
     float* sc_dec = nullptr;
     void* vq = nullptr;
     void verify_q8(const char* what, const float* hsrc, int T, const std::string& tag) {
@@ -2728,6 +2771,24 @@ struct Engine {
         const int N = (int) m->g.n_embd, D = q4x::kIdxDim, Hh = m->idx_heads;
         f32big(L.idx_k, h, ik, N, D, T);
         f32big(L.idx_q, h, iq, N, Hh * D, T);
+        if (rows_mode) {   // batch rows (decode or verify windows of several sessions): each row on its session's keys
+            __half* const* rt = d_ikr_tab + li * n_sess;
+            __half* const* pt = d_ikp_tab + li * n_sess;
+            const int max_pools = ctx / m->idx_blk + 1;
+            q4x::k_idx_store<<<T, D, 0, st>>>(ik, nullptr, dpos, d_rcell, rt, d_rslot);
+            q4x::k_idx_pool_rows<<<T, D, 0, st>>>(rt, pt, L.idx_kn, d_rcell, d_rslot, m->idx_blk, m->n_rot, m->rope_base,
+                                                   m->eps);
+            q4x::k_idx_q<<<dim3(T, Hh), D, 0, st>>>(iq, L.idx_qn, iqn, dpos, m->n_rot, m->rope_base, m->eps, d_rcell);
+            if (sc_dec == nullptr) sc_dec = dalloc((size_t) kGemmT * max_pools);
+            q4x::k_idx_score<<<dim3((unsigned) ((max_pools + 63) / 64), (unsigned) T), 256, 0, st>>>(
+                iqn, nullptr, sc_dec, max_pools, dpos, Hh, m->idx_blk, m->idx_ntop, 1.0f / sqrtf((float) D), 0, d_rcell, pt,
+                d_rslot);
+            q4x::k_idx_select<<<T, 512, 0, st>>>(iqn, nullptr, selm, sel_words, dpos, Hh, m->idx_blk, m->idx_ntop,
+                                                1.0f / sqrtf((float) D), 0, sc_dec, max_pools, true, d_rcell, pt, d_rslot);
+            rs.sel = selm;
+            rs.sel_words = sel_words;
+            return;
+        }
         q4x::k_idx_store<<<T, D, 0, st>>>(ik, ikr[li], dpos);
         q4x::k_idx_pool<<<(T + m->idx_blk - 1) / m->idx_blk + 1, D, 0, st>>>(ikr[li], ikp[li], L.idx_kn, dpos, T,
                                                                              m->idx_blk, m->n_rot, m->rope_base, m->eps);
@@ -2738,6 +2799,14 @@ struct Engine {
                 iqn, ikp[li], sc_dec, max_pools, dpos, Hh, m->idx_blk, m->idx_ntop, 1.0f / sqrtf((float) D));
             q4x::k_idx_select<<<T, 512, 0, st>>>(iqn, ikp[li], selm, sel_words, dpos, Hh, m->idx_blk, m->idx_ntop,
                                                 1.0f / sqrtf((float) D), 0, sc_dec, max_pools, true);
+        } else if (sel_pg && sel_scratch != nullptr && T > kGemmT) {   // a prompt chunk: kSelRows rows' scores on the grid
+            for (int t0 = 0; t0 < T; t0 += kSelRows) {
+                const int nr = std::min(kSelRows, T - t0);
+                q4x::k_idx_score<<<dim3((unsigned) ((max_pools + 63) / 64), (unsigned) nr), 256, 0, st>>>(
+                    iqn, ikp[li], sel_scratch, max_pools, dpos, Hh, m->idx_blk, m->idx_ntop, 1.0f / sqrtf((float) D), t0);
+                q4x::k_idx_select<<<nr, 512, 0, st>>>(iqn, ikp[li], selm, sel_words, dpos, Hh, m->idx_blk, m->idx_ntop,
+                                                     1.0f / sqrtf((float) D), t0, sel_scratch, max_pools, true);
+            }
         } else if (sel_scratch == nullptr) {   // the scores in shared memory
             q4x::k_idx_select<<<T, 512, (size_t) max_pools * sizeof(float), st>>>(iqn, ikp[li], selm, sel_words, dpos, Hh,
                                                                                m->idx_blk, m->idx_ntop, 1.0f / sqrtf((float) D));
@@ -2793,6 +2862,18 @@ struct Engine {
     /// the gate, the dilated conv; x += gated + silu(conv).  The session's token history and conv history move on.
     void ple_apply(const Layer& L, int T, bool verify = false) {
         const int N = (int) m->g.n_embd, HW = q4x::kHc * N;
+        if (rows_mode) {   // batch rows: each group on its session's histories (a verify window leaves them to commit_rows)
+            q4x::k_ple_gather<<<dim3(T, m->ple_hash.n_heads), 32, 0, st>>>(tok, nullptr, m->ple_tab, m->ple_hash, pemb, d_rj,
+                                                                            d_pletok_tab, d_rslot);
+            if (!verify) q4x::k_ple_hist_rows<<<rows_G, 32, 0, st>>>(tok, d_pletok_tab, d_gslot, d_grow0, d_gcnt);
+            f32big(L.ple_key, pemb, pkey, N, HW, T);
+            f32big(L.ple_value, pemb, pval, N, N, T);
+            q4x::k_ple_gate<<<dim3(T, q4x::kHc), 256, 0, st>>>(pkey, pval, x, L.ple_nk, L.ple_nq, L.ple_nc, pgat, pnrm, N,
+                                                                m->eps);
+            q4x::k_ple_conv_rows<<<dim3((HW + 255) / 256, rows_G), 256, 0, st>>>(x, pgat, pnrm, L.ple_conv, d_plehist_tab, HW,
+                                                                               d_gslot, d_grow0, d_gcnt, verify);
+            return;
+        }
         if (verify && ple_hist_bak) {   // a verify window: the state before it, for commit()
             CK(cudaMemcpyAsync(ple_hist_bak, ple_hist, (size_t) q4x::kPleHist * HW * 4, cudaMemcpyDeviceToDevice, st));
             CK(cudaMemcpyAsync(ple_tok_bak, ple_tok, 2 * sizeof(int32_t), cudaMemcpyDeviceToDevice, st));
@@ -2890,12 +2971,13 @@ struct Engine {
             k_attn_prep<<<dim3(H + HKV, T), kThreads, 0, st>>>(qg, kx, vx, L.q_norm, L.k_norm, q, gate, rows_mode ? nullptr : kc[li],
                                                               rows_mode ? nullptr : vc[li], H, HKV, HD, m->n_rot, dpos, ctx,
                                                               m->rope_base, m->eps, d_delta, mtab_now, rs, m->kv_q8);
-            if (m->qsa && !rows_mode && !ikr.empty() && ikr[li] != nullptr) qsa_select(L, li, T, dpos, rs);
+            if (m->qsa && !ikr.empty() && ikr[li] != nullptr && (!rows_mode || d_ikr_tab != nullptr)) qsa_select(L, li, T, dpos, rs);
             if (T > kGemmT) {
                 // a prompt chunk: flash attention on the tensor cores (q36_attn.cuh), the output gated
                 const int G = H / HKV, tt = q36a::kRows / G;
-                kFaPrompt[m->kv_q8][G - 1]<<<dim3((T + tt - 1) / tt, HKV), 256, sizeof(q36a::FaSmem), st>>>(
-                    q, kc[li], vc[li], gate, att, T, H, ctx, (int) p0, 1.0f / sqrtf((float) HD), rs.sel, rs.sel_words);
+                kFaPrompt[m->kv_q8][G - 1]<<<dim3((T + tt - 1) / tt, HKV), 256, fa_smem(), st>>>(
+                    q, kc[li], vc[li], gate, att, T, H, ctx, (int) p0, 1.0f / sqrtf((float) HD), rs.sel, rs.sel_words,
+                    fa_skip && rs.sel != nullptr);
             } else {
                 // flash-decoding over 256-cell chunks (k_attn_dec); the chunk grid covers every cell a row can see
                 // (graph mode: the whole context, past-the-end chunks return at once)
@@ -3635,6 +3717,7 @@ struct Engine {
                 hrow[8 + T] = (int32_t) (ss.pos + j);
                 hrow[16 + T] = gr[g].slot;
                 hrow[24 + T] = ss.rdelta;
+                hrow[64 + T] = j;
                 ++T;
             }
             pmax = std::max<int64_t>(pmax, ss.pos + gr[g].n - 1);
@@ -3643,6 +3726,7 @@ struct Engine {
         CK(cudaMemcpyAsync(d_rcell, hrow + 8, (size_t) T * 4, cudaMemcpyHostToDevice, st));
         CK(cudaMemcpyAsync(d_rslot, hrow + 16, (size_t) T * 4, cudaMemcpyHostToDevice, st));
         CK(cudaMemcpyAsync(d_rdelta, hrow + 24, (size_t) T * 4, cudaMemcpyHostToDevice, st));
+        if (d_rj) CK(cudaMemcpyAsync(d_rj, hrow + 64, (size_t) T * 4, cudaMemcpyHostToDevice, st));
         CK(cudaMemcpyAsync(d_gslot, hrow + 40, (size_t) G * 4, cudaMemcpyHostToDevice, st));
         CK(cudaMemcpyAsync(d_grow0, hrow + 48, (size_t) G * 4, cudaMemcpyHostToDevice, st));
         CK(cudaMemcpyAsync(d_gcnt, hrow + 56, (size_t) G * 4, cudaMemcpyHostToDevice, st));
@@ -3683,6 +3767,12 @@ struct Engine {
         rows_mode = true;
         rows_G = G;
         run_graph_key(2000 + G, [&] {
+            if (m->q4x && d_plehist_tab != nullptr && ple_hist != nullptr) {   // the PLE histories take the kept rows
+                const int HW = q4x::kHc * (int) g.n_embd;
+                q4x::k_ple_commit_rows<<<dim3((HW + 255) / 256, G), 256, 0, st>>>(d_plehist_tab, pnrm, HW, d_gslot, d_grow0,
+                                                                                d_gcnt);
+                q4x::k_ple_hist_rows<<<G, 32, 0, st>>>(tok, d_pletok_tab, d_gslot, d_grow0, d_gcnt);
+            }
             for (size_t l = 0; l < m->layers.size(); ++l) {
                 const Layer& L = m->layers[l];
                 if (L.attn) continue;
@@ -3816,7 +3906,7 @@ struct Engine {
     /// stopped mid-answer leaves the state at the tokens it has shown: a conversation that continues from them (the server's
     /// hand-over of a stopped request to a batch slot) reuses it instead of reading them again.
     int spec_step(int x_tok, const std::vector<int32_t>& fix, int D, std::vector<int32_t>& drafts, int32_t* picks,
-                  const std::atomic<bool>* cancel = nullptr) {
+                  const std::atomic<bool>* cancel = nullptr, const SpecDecide* decide = nullptr) {
         const int N = (int) m->res_width();   // the hidden rows (Qwen4: the hyper-connection residual)
         Engine& L = *lst;   // the MTP block, the picks and hlast are the last stage's
         if (main_hybrid) D = std::min<int>(D, (int) (kRebalanceEvery - pos % kRebalanceEvery) - 1);
@@ -3875,12 +3965,21 @@ struct Engine {
         pass([T](Engine& e) -> cudaGraphExec_t& { return e.gs().gv[T]; }, true, T, pos, T, true);
         rows_deferred = false;
         L.on();
-        CK(cudaMemcpyAsync(L.hpin + 2, L.pick, (size_t) T * 4, cudaMemcpyDeviceToHost, L.st));
-        CK(cudaStreamSynchronize(L.st));
         int a = 0;
-        while (a < D && L.hpin[2 + a] == drafts[(size_t) a]) ++a;
-        if (cancel != nullptr && cancel->load()) a = 0;
-        for (int i = 0; i <= a; ++i) picks[i] = L.hpin[2 + i];
+        if (decide != nullptr && *decide) {   // a sampled request: the window's rows decide (mtp_sampled)
+            const size_t V = (size_t) m->g.n_vocab;
+            spec_rows.resize((size_t) T * V);
+            CK(cudaMemcpyAsync(spec_rows.data(), L.logits, (size_t) T * V * 4, cudaMemcpyDeviceToHost, L.st));
+            CK(cudaStreamSynchronize(L.st));
+            a = (*decide)(spec_rows.data(), T, drafts, picks);
+            if (cancel != nullptr && cancel->load()) a = 0;   // picks[0] stays a draw from row 0 (a kept d1 is one)
+        } else {
+            CK(cudaMemcpyAsync(L.hpin + 2, L.pick, (size_t) T * 4, cudaMemcpyDeviceToHost, L.st));
+            CK(cudaStreamSynchronize(L.st));
+            while (a < D && L.hpin[2 + a] == drafts[(size_t) a]) ++a;
+            if (cancel != nullptr && cancel->load()) a = 0;
+            for (int i = 0; i <= a; ++i) picks[i] = L.hpin[2 + i];
+        }
         on();
         commit(a + 1);
         L.on();
@@ -4157,9 +4256,11 @@ struct Sampling {
     bool needs_logits() const { return temperature > 0.f || repeat != 1.f || freq != 0.f || present != 0.f; }
 };
 
-/// -1 when the row holds a non-finite logit (the request ends "nonfinite")
-int sample(std::vector<float>& lg, const Sampling& s, const std::vector<int32_t>& hist, std::mt19937_64& rng) {
-    if (!std::all_of(lg.begin(), lg.end(), [](float v) { return std::isfinite(v); })) return -1;
+/// The distribution a row is sampled from: the penalties applied to lg (n logits), then the kept candidates idx[0 .. keep)
+/// with weights p (their sum tot).  -1: a non-finite logit; 0: greedy (temperature 0: idx = {the pick}, p = {1}); 1: sampled.
+int sample_dist(float* lg, size_t n, const Sampling& s, const std::vector<int32_t>& hist, std::vector<int>& idx,
+                std::vector<double>& p, size_t& keep, double& tot) {
+    if (!std::all_of(lg, lg + n, [](float v) { return std::isfinite(v); })) return -1;
     if (s.last_n != 0 && (s.repeat != 1.f || s.freq != 0.f || s.present != 0.f)) {
         std::map<int, int> cnt;
         const size_t from = s.last_n < 0 || (size_t) s.last_n >= hist.size() ? 0 : hist.size() - (size_t) s.last_n;
@@ -4170,17 +4271,23 @@ int sample(std::vector<float>& lg, const Sampling& s, const std::vector<int32_t>
             v -= (float) c * s.freq + s.present;
         }
     }
-    if (s.temperature <= 0.f) return (int) (std::max_element(lg.begin(), lg.end()) - lg.begin());
-    const int kk = std::max(1, std::min(s.top_k > 0 ? s.top_k : 64, (int) lg.size()));
-    std::vector<int> idx(lg.size());
+    if (s.temperature <= 0.f) {
+        idx.assign(1, (int) (std::max_element(lg, lg + n) - lg));
+        p.assign(1, 1.0);
+        keep = 1;
+        tot = 1.0;
+        return 0;
+    }
+    const int kk = std::max(1, std::min(s.top_k > 0 ? s.top_k : 64, (int) n));
+    idx.resize(n);
     for (size_t i = 0; i < idx.size(); ++i) idx[i] = (int) i;
     std::partial_sort(idx.begin(), idx.begin() + kk, idx.end(), [&](int a, int b) { return lg[a] > lg[b]; });
     idx.resize((size_t) kk);
-    std::vector<double> p(idx.size());
+    p.resize(idx.size());
     const double mx = lg[(size_t) idx[0]];
     double sum = 0;
     for (size_t i = 0; i < idx.size(); ++i) sum += (p[i] = std::exp((lg[(size_t) idx[i]] - mx) / s.temperature));
-    size_t keep = idx.size();
+    keep = idx.size();
     double cum = 0;
     for (size_t i = 0; i < idx.size(); ++i) {
         if (p[i] / sum < s.min_p * (p[0] / sum)) { keep = i; break; }
@@ -4188,14 +4295,86 @@ int sample(std::vector<float>& lg, const Sampling& s, const std::vector<int32_t>
         if (cum >= s.top_p) { keep = i + 1; break; }
     }
     keep = std::max<size_t>(1, keep);
-    double tot = 0;
+    tot = 0;
     for (size_t i = 0; i < keep; ++i) tot += p[i];
+    return 1;
+}
+
+/// -1 when the row holds a non-finite logit (the request ends "nonfinite")
+int sample(std::vector<float>& lg, const Sampling& s, const std::vector<int32_t>& hist, std::mt19937_64& rng) {
+    std::vector<int> idx;
+    std::vector<double> p;
+    size_t keep = 0;
+    double tot = 0;
+    const int k = sample_dist(lg.data(), lg.size(), s, hist, idx, p, keep, tot);
+    if (k <= 0) return k < 0 ? -1 : idx[0];
     std::uniform_real_distribution<double> u(0.0, tot);
     double r = u(rng);
     for (size_t i = 0; i < keep; ++i) {
         if ((r -= p[i]) <= 0) return idx[i];
     }
     return idx[keep - 1];
+}
+
+/// A sampled request's verify window (--mtp-sampled): rows 0 .. T - 1 of logits (row i follows draft i - 1), drafts[i]
+/// tested on row i.  Draft d is kept with probability p(d) (its weight over tot; 0 outside the kept candidates); the
+/// first one not kept is replaced by a draw from the row's distribution without d; with every draft kept, the last row
+/// draws the next token.  picks[0 .. a] get the kept drafts and the drawn token; returns a (-1 in picks[a]: a non-finite
+/// row).  hist: the tokens so far (the penalties); the kept drafts join it as the rows go.
+int spec_decide(const float* rows, int T, size_t V, const std::vector<int32_t>& drafts, int32_t* picks,
+                const Sampling& s, std::vector<int32_t> hist, std::mt19937_64& rng) {
+    std::vector<float> row;
+    std::vector<int> idx;
+    std::vector<double> p;
+    for (int i = 0; i < T; ++i) {
+        row.assign(rows + (size_t) i * V, rows + (size_t) (i + 1) * V);
+        size_t keep = 0;
+        double tot = 0;
+        const int k = sample_dist(row.data(), V, s, hist, idx, p, keep, tot);
+        if (k < 0) {
+            picks[i] = -1;
+            return i;
+        }
+        if (i + 1 < T) {
+            const int d = drafts[(size_t) i];
+            double pd = 0;
+            for (size_t j = 0; j < keep; ++j)
+                if (idx[j] == d) pd = p[j];
+            bool kept = pd >= tot;   // the only candidate (greedy: the pick)
+            if (!kept && pd > 0) kept = std::uniform_real_distribution<double>(0.0, tot)(rng) < pd;
+            if (kept) {
+                picks[i] = d;
+                hist.push_back(d);
+                continue;
+            }
+            if (k == 0) {   // greedy (temperature 0): the pick, no draw
+                picks[i] = idx[0];
+                return i;
+            }
+            // not kept: a draw from the candidates without d (their weights sum to tot - pd > 0)
+            int last = -1;
+            double r = std::uniform_real_distribution<double>(0.0, tot - pd)(rng);
+            for (size_t j = 0; j < keep; ++j) {
+                if (idx[j] == d) continue;
+                last = idx[j];
+                if ((r -= p[j]) <= 0) break;
+            }
+            picks[i] = last;
+            return i;
+        }
+        if (k == 0) {
+            picks[i] = idx[0];
+            return i;
+        }
+        double r = std::uniform_real_distribution<double>(0.0, tot)(rng);
+        int pick = idx[keep - 1];
+        for (size_t j = 0; j < keep; ++j) {
+            if ((r -= p[j]) <= 0) { pick = idx[j]; break; }
+        }
+        picks[i] = pick;
+        return i;
+    }
+    return 0;
 }
 
 std::vector<int32_t> parse_ids(const char* s) {
@@ -4702,8 +4881,15 @@ struct Serve {
         long long produced = 0, offered = 0, accepted = 0;
         const char* finish = "length";
         // greedy requests alone with the MTP block: speculative steps of mtp_d drafts (verified, so the text is the greedy
-        // text); sampled ones, and requests beside others, one token at a time
-        const bool spec = E.mtp_d > 0 && !smp.needs_logits() && !adm;
+        // text); sampled ones too with --mtp-sampled (spec_decide: the same distribution, other draws); requests beside
+        // others one token at a time
+        const bool spec = E.mtp_d > 0 && !adm && (!smp.needs_logits() || E.mtp_sampled);
+        Engine::SpecDecide decide;
+        if (spec && smp.needs_logits())
+            decide = [&](const float* rows, int T, const std::vector<int32_t>& dr, int32_t* pk) {
+                return spec_decide(rows, T, (size_t) E.m->g.n_vocab, dr, pk, smp, hist, rng);
+            };
+        bool decided = false;   // nx came out of a speculative step (sampled requests: no new draw for it)
         std::vector<int32_t> fix, drafts;
         int32_t picks[16];
         int nx = smp.needs_logits() ? -1 : E.greedy();
@@ -4750,10 +4936,11 @@ struct Serve {
             return;
         }
         for (;;) {
-            if (smp.needs_logits()) {
+            if (smp.needs_logits() && !decided) {
                 E.host_logits(lg);
                 nx = sample(lg, smp, hist, rng);
             }
+            decided = false;
             auto emit = [&](int t) {   // false: the answer ends here
                 if (t < 0) { finish = "nonfinite"; return false; }   // no finite logit: nothing of the row goes out
                 serve_print("T %d\n", t);
@@ -4767,7 +4954,7 @@ struct Serve {
             if (!emit(nx)) break;
             if (n_active > 0) window();
             if (spec && n_active == 0 && E.pos + E.mtp_d + 1 <= E.ctx) {
-                const int a = E.spec_step(nx, fix, E.mtp_d, drafts, picks, &stop);
+                const int a = E.spec_step(nx, fix, E.mtp_d, drafts, picks, &stop, decide ? &decide : nullptr);
                 offered += (long long) drafts.size();   // the drafts made (--spec-min-p can end them early)
                 accepted += a;
                 // the state now holds x and every accepted draft, whether or not the answer ends inside them (an end of
@@ -4782,6 +4969,7 @@ struct Serve {
                     if (!emit(drafts[(size_t) i])) ended = true;
                 if (ended) break;
                 nx = picks[a];
+                decided = true;
                 continue;
             }
             if (E.pos + 1 > E.ctx) break;
@@ -4868,12 +5056,13 @@ int serve(Engine& E) {
 }  // namespace
 
 static int run_engine(int argc, char** argv) {
-    std::string model, tokens, force, dump_full, emb_file, kv = "fp16";
+    std::string model, tokens, force, dump_full, emb_file, kv = "fp16", rows_items;
     int ctx = 32768, chunk = 0, n_gen = 64, bench_pp = 0, bench_tg = 0, mtp_d = 0, cpu_threads = 0, hybrid_rows = 128;
     double expert_vram = -1.0;
     bool warm = true;
     int expert_slots = 0, batch = 0, draft_vocab = -1;
     float spec_min_p = 0.f;
+    bool mtp_sampled = false;
     std::vector<int> stage_gpus, layer_split;   // the layer split: the GPUs (the first the main one) and their layer counts
     auto int_list = [](const std::string& v) {
         std::vector<int> out;
@@ -4929,6 +5118,8 @@ static int run_engine(int argc, char** argv) {
         }
         else if (a == "--draft-vocab") draft_vocab = std::atoi(next().c_str());   // the MTP drafts pick among the first N token ids
         else if (a == "--kv") kv = next();                                        // the K / V cache's format: fp16 or q8_0
+        else if (a == "--mtp-sampled") mtp_sampled = true;
+        else if (a == "--rows-items") rows_items = next();   // a batch-rows check: one line a session (see below)   // sampled requests draft too (spec_decide)
         else if (a == "--spec-min-p") spec_min_p = (float) std::atof(next().c_str());   // drafts while this sure (0: --mtp of them)
         else if (a == "--vision") vision = true;                                  // pictures (GENI): the encoder is lamina-vision's
         else if (a == "--batch" || a == "--slots") batch = std::atoi(next().c_str());   // sessions decoding together
@@ -4992,9 +5183,12 @@ static int run_engine(int argc, char** argv) {
         return 1;
     }
     if (m.q4x) {   // Qwen4 on this path: one session, no MTP drafts (its MTP block's hyper-connection head is not ported)
-        if (batch > 1) {
-            std::fprintf(stderr, "lamina: Qwen4-35B-A3B runs one session on this path: --batch %d ignored\n", batch);
-            batch = 0;
+        // batch slots (--batch N, one GPU): the sessions' QSA key caches and PLE histories through batch rows; the MTP
+        // block's batch windows (--batch-mtp) are not ported for Qwen4 (its hyper-connection head runs one session): a slot
+        // drafts with --mtp while it decodes alone
+        if (batch > 1 && batch_mtp) {
+            std::fprintf(stderr, "lamina: Qwen4-35B-A3B: --batch-mtp is not ported (one-session drafts only): ignored\n");
+            batch_mtp = false;
         }
         // MTP drafts from the file's own block (graph_mtp), with --mtp N
         // dense attention is Qwen4's QSA while every visible block is selected: top_k / block blocks plus the incomplete
@@ -5117,8 +5311,9 @@ static int run_engine(int argc, char** argv) {
         S->mtp_d = m.has_mtp ? mtp_d : 0;
         S->draft_n = std::max(0, draft_vocab);
         S->draft_min_p = spec_min_p;
+        S->mtp_sampled = mtp_sampled;
     }
-    E.bmtp = (batch_mtp || (std::getenv("LAMINA_BATCH_MTP") != nullptr && std::string(std::getenv("LAMINA_BATCH_MTP")) != "0")) && E.n_sess > 1 && E.mtp_d > 0;
+    E.bmtp = (batch_mtp || (std::getenv("LAMINA_BATCH_MTP") != nullptr && std::string(std::getenv("LAMINA_BATCH_MTP")) != "0")) && E.n_sess > 1 && E.mtp_d > 0 && !m.q4x;
     if (batch_mtp && !E.bmtp) std::fprintf(stderr, "lamina: --batch-mtp needs --batch N (2 or more) and --mtp N: ignored\n");
     if (warm) E.warmup();
     if (serve_mode) return serve(E);
@@ -5149,6 +5344,66 @@ static int run_engine(int argc, char** argv) {
                         (double) toks.size() / (pp_ms / 1000.0), bench_tg,
                         bench_tg > 0 ? (double) bench_tg / (tg_ms / 1000.0) : 0.0);
         }
+        return 0;
+    }
+    if (!rows_items.empty()) {
+        // --rows-items FILE (with --batch K): the batch slots' check.  Each line: a prompt ids file, the forced ids
+        // (commas), a dump file.  Each session reads its prompt alone, then all decode their forced tokens TOGETHER in
+        // batch rows (step_rows; a session leaves when its tokens end); each session's logits go to its dump file, one row
+        // per step as --force --dump-full-logits writes them, so each is KL-gated against its own reference.
+        struct Item { std::vector<int32_t> prompt, forced; FILE* f = nullptr; };
+        std::vector<Item> items;
+        std::ifstream in(rows_items);
+        for (std::string line; std::getline(in, line);) {
+            std::istringstream ls(line);
+            std::string pf, fids, df;
+            if (!(ls >> pf >> fids >> df)) continue;
+            std::ifstream pin(pf);
+            const std::string ptxt((std::istreambuf_iterator<char>(pin)), std::istreambuf_iterator<char>());
+            Item it;
+            it.prompt = parse_ids(ptxt.c_str());
+            it.forced = parse_ids(fids.c_str());
+            it.f = std::fopen(df.c_str(), "wb");
+            if (it.prompt.empty() || it.forced.empty() || !it.f) { std::fprintf(stderr, "lamina: bad --rows-items line\n"); return 2; }
+            items.push_back(std::move(it));
+        }
+        const int K = (int) items.size();
+        if (K < 1 || K > E.n_sess || K > 8 || E.n_sess < 2) {   // batch rows need the slot tables (--batch 2 or more)
+            std::fprintf(stderr, "lamina: --rows-items: %d sessions, --batch gives %d (2 to 8 needed)\n", K, E.n_sess);
+            return 2;
+        }
+        std::vector<float> rl;
+        const auto r0 = Clock::now();
+        for (int k = 0; k < K; ++k) {   // each prompt alone, its first row's logits
+            E.select(k);
+            E.reset();
+            E.process(items[(size_t) k].prompt.data(), (int64_t) items[(size_t) k].prompt.size(), [](int64_t) {});
+            E.host_logits(rl);
+            std::fwrite(rl.data(), 4, rl.size(), items[(size_t) k].f);
+        }
+        const double rp_ms = ms_since(r0);
+        const auto r1 = Clock::now();
+        long long steps = 0, rowsn = 0;
+        for (size_t i = 0;; ++i) {   // the forced tokens together, a window a step
+            Engine::Row rows[8];
+            int idx[8], n = 0;
+            for (int k = 0; k < K; ++k)
+                if (i < items[(size_t) k].forced.size()) {
+                    rows[n] = {k, items[(size_t) k].forced[i]};
+                    idx[n++] = k;
+                }
+            if (n == 0) break;
+            E.step_rows(rows, n);
+            for (int r = 0; r < n; ++r) {
+                E.host_logits_row(r, rl);
+                std::fwrite(rl.data(), 4, rl.size(), items[(size_t) idx[r]].f);
+            }
+            ++steps;
+            rowsn += n;
+        }
+        for (Item& it : items) std::fclose(it.f);
+        std::fprintf(stderr, "lamina: rows check: %d sessions, prompts in %.1f ms, %lld windows (%lld rows) in %.1f ms (%.1f rows/s)\n",
+                     K, rp_ms, steps, rowsn, ms_since(r1), rowsn / (ms_since(r1) / 1000.0));
         return 0;
     }
     const std::vector<int32_t> prompt = parse_ids(tokens.c_str()), forced = parse_ids(force.c_str());

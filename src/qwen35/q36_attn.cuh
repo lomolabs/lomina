@@ -93,17 +93,25 @@ __device__ __forceinline__ void q8_store(__half* dst, const Q8Stage& s) {
     }
 }
 
+// QSA tile skip: the block's tiles that any of its tokens selects, in order, after FaSmem (2 bytes a tile of the context)
+inline size_t fa_skip_bytes(int ctx) { return (size_t) ((ctx + kBc - 1) / kBc) * sizeof(uint16_t); }
+
 /// A prompt chunk's attention: T tokens at positions p0 + t, the cache (FP16, [HKV][ctx][256], or q8_0 rows with Q8)
 /// holding every cell up to p0 + T - 1, queries q and gates [T][H][256] (FP32).  grid (ceil(T / (64 / G)), HKV), block
-/// 256, shared sizeof(FaSmem).  With Q8 the next tile waits in registers through the current one's products.
+/// 256, shared sizeof(FaSmem) (+ fa_skip_bytes(ctx) with skip).  With Q8 the next tile waits in registers through the
+/// current one's products.  QSA (sel): a cell counts only where the row's selection has its bit.  skip: the block walks
+/// only the tiles at least one of its tokens selects (a tile is one 32-bit word of the selection); a tile no row sees
+/// leaves the running max, sum and output exactly as they were (scale 1, probabilities 0), so the result is the same.
 template <int G, bool Q8>
 __global__ void __launch_bounds__(256) k_fa_prompt(const float* __restrict__ q, const __half* __restrict__ kc,
                                                    const __half* __restrict__ vc, const float* __restrict__ gate,
                                                    float* __restrict__ out, int T, int H, int ctx, int p0, float scale,
-                                                   const uint32_t* __restrict__ sel = nullptr, int sel_words = 0) {
+                                                   const uint32_t* __restrict__ sel = nullptr, int sel_words = 0,
+                                                   bool skip = false) {
     constexpr int TT = kRows / G;   // tokens a block
     extern __shared__ __align__(16) unsigned char fa_raw[];
     FaSmem& sm = *reinterpret_cast<FaSmem*>(fa_raw);
+    __shared__ int warp_n[8];
     const int w = (int) threadIdx.x >> 5, lane = (int) threadIdx.x & 31, tig = lane & 3;
     const int mt = w & 3, hf = w >> 2;
     const int kvh = (int) blockIdx.y, t0 = (int) blockIdx.x * TT;
@@ -129,7 +137,35 @@ __global__ void __launch_bounds__(256) k_fa_prompt(const float* __restrict__ q, 
         qa[k][3] = h2(x3.x, x3.y);
     }
     const int n_cells = p0 + min(t0 + TT, T);   // the block's last token sees the cells below this
-    const int n_tiles = (n_cells + kBc - 1) / kBc;
+    const int n_all = (n_cells + kBc - 1) / kBc;
+    // the tiles to walk: all, or (skip) the ones any token of the block selects, in increasing order
+    const bool lst = skip && sel != nullptr;
+    uint16_t* act = reinterpret_cast<uint16_t*>(fa_raw + sizeof(FaSmem));
+    int n_tiles = n_all;
+    if (lst) {
+        const int tlo = t0, thi = min(t0 + TT, T);
+        int done = 0;
+        for (int c0 = 0; c0 < n_all; c0 += 256) {
+            const int ti = c0 + (int) threadIdx.x;
+            uint32_t any = 0u;
+            if (ti < n_all)
+                for (int t = tlo; t < thi; ++t) any |= sel[(size_t) t * sel_words + ti];
+            const unsigned bal = __ballot_sync(0xffffffffu, any != 0u);
+            if (lane == 0) warp_n[w] = __popc(bal);
+            __syncthreads();
+            int off = done, tot = 0;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                off += k < w ? warp_n[k] : 0;
+                tot += warp_n[k];
+            }
+            if (any != 0u) act[off + __popc(bal & ((1u << lane) - 1u))] = (uint16_t) ti;
+            done += tot;
+            __syncthreads();
+        }
+        n_tiles = done;
+    }
+    auto tile_of = [&](int i) { return lst ? (int) act[i] : i; };
     const __half* kh = kc + (size_t) kvh * ctx * kHD;
     const __half* vh = vc + (size_t) kvh * ctx * kHD;
     const uint8_t* kq = reinterpret_cast<const uint8_t*>(kc) + (size_t) kvh * ctx * kQ8Row;
@@ -139,28 +175,31 @@ __global__ void __launch_bounds__(256) k_fa_prompt(const float* __restrict__ q, 
 #pragma unroll
     for (int n = 0; n < 16; ++n) o[n][0] = o[n][1] = o[n][2] = o[n][3] = 0.f;
     Q8Stage sk, sv;
-    if constexpr (Q8) {
-        q8_load(sk, kq, min(kBc, n_cells));
-        q8_load(sv, vq, min(kBc, n_cells));
-        q8_store(sm.k[0], sk);
-        q8_store(sm.v[0], sv);
-    } else {
-        load_tile(sm.k[0], kh, min(kBc, n_cells));
-        load_tile(sm.v[0], vh, min(kBc, n_cells));
-        cp_commit();
+    if (n_tiles > 0) {
+        const int b0 = tile_of(0) * kBc;
+        if constexpr (Q8) {
+            q8_load(sk, kq + (size_t) b0 * kQ8Row, min(kBc, n_cells - b0));
+            q8_load(sv, vq + (size_t) b0 * kQ8Row, min(kBc, n_cells - b0));
+            q8_store(sm.k[0], sk);
+            q8_store(sm.v[0], sv);
+        } else {
+            load_tile(sm.k[0], kh + (size_t) b0 * kHD, min(kBc, n_cells - b0));
+            load_tile(sm.v[0], vh + (size_t) b0 * kHD, min(kBc, n_cells - b0));
+            cp_commit();
+        }
     }
     const int li = lane >> 3, lr = lane & 7;   // ldmatrix: this lane's matrix and row in it
     for (int it = 0; it < n_tiles; ++it) {
-        const int st = it & 1, base = it * kBc;
+        const int st = it & 1, base = tile_of(it) * kBc;
         if constexpr (Q8) {
             if (it + 1 < n_tiles) {
-                const int nb = base + kBc;
+                const int nb = tile_of(it + 1) * kBc;
                 q8_load(sk, kq + (size_t) nb * kQ8Row, min(kBc, n_cells - nb));
                 q8_load(sv, vq + (size_t) nb * kQ8Row, min(kBc, n_cells - nb));
             }
         } else {
             if (it + 1 < n_tiles) {
-                const int nb = base + kBc;
+                const int nb = tile_of(it + 1) * kBc;
                 load_tile(sm.k[st ^ 1], kh + (size_t) nb * kHD, min(kBc, n_cells - nb));
                 load_tile(sm.v[st ^ 1], vh + (size_t) nb * kHD, min(kBc, n_cells - nb));
             }
