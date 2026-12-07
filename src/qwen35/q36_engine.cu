@@ -33,6 +33,7 @@
 #include "lamina/qwen35/engine.hpp"
 #include "lamina/platform/memory.hpp"
 #include "lamina/program/serve_io.hpp"
+#include "lamina/spec/suffix_drafter.hpp"   // prompt-lookup drafts
 #include "q36_attn.cuh"
 #include "q36_kernels.cuh"
 #include "q4x_kernels.cuh"
@@ -1854,6 +1855,13 @@ struct Engine {
     // but the random draws differ, so a seed gives another text than without drafts.
     bool mtp_sampled = false;
     std::vector<float> spec_rows;   // a verify window's logits on the host (mtp_sampled)
+    // --spec-lookup N (0: off): prompt-lookup drafts for a request decoding alone.  When the last N or more tokens of
+    // the history (the prompt and the answer so far) occurred before, the tokens that followed them there are the drafts
+    // (lamina::spec::SuffixDrafter: no weights, microseconds), at most spec_lookup_max (7: a window of 8 rows).  A window
+    // verifies them as it verifies MTP drafts (greedy: kept while each is its row's pick; sampled with --mtp-sampled:
+    // spec_decide).  The lookup is taken when it offers at least spec_lookup_min drafts (--spec-lookup-min, default
+    // mtp_d + 1), else the step drafts with MTP (or decodes one row).  The drafts depend on the history alone.
+    int spec_lookup = 0, spec_lookup_min = 1, spec_lookup_max = 7;
     using SpecDecide = std::function<int(const float* rows, int T, const std::vector<int32_t>& drafts, int32_t* picks)>;
 
     // ---- sessions: the conversation states.  One for a single-request engine; --batch N keeps N, each with its own
@@ -4627,6 +4635,19 @@ struct Engine {
     /// the MTP seed rows of a prompt chunk: a buffer the block's own forward does not use (`moe_out`, [tmax][N])
     float* mtp_seed() { return m->q4x ? mseed : moe_out; }
 
+    /// a lookup window's drafts after x (the newest token of `dk`'s history), in `out`: at most spec_lookup_max, at
+    /// most `room` (the tokens the answer may still take after x), within the context, cut after a drafted end of turn
+    /// (`eos`); none when fewer than spec_lookup_min are left.
+    void lookup_drafts(lamina::spec::SuffixDrafter& dk, int64_t room, std::vector<int32_t>& out, bool (*eos)(int) = nullptr) {
+        const int64_t k = std::min<int64_t>({(int64_t) spec_lookup_max, room, ctx - pos - 1});
+        out.resize((size_t) kVerify);
+        out.resize((size_t) (k > 0 ? dk.propose((int) k, out.data()) : 0));
+        if (eos != nullptr)
+            for (size_t i = 0; i < out.size(); ++i)
+                if (eos(out[i])) { out.resize(i + 1); break; }
+        if ((int) out.size() < spec_lookup_min) out.clear();
+    }
+
     /// One speculative step with D MTP drafts (greedy): `x` is the next token (decided, not processed); `fix` the
     /// tokens of the rows the block must redo first (the drafts the last window accepted, seeded by hmain rows
     /// 0 .. fix.size() - 1 of that window).  Drafts d1 .. dD, then the window [x, d1 .. dD] through the main model;
@@ -4634,28 +4655,40 @@ struct Engine {
     /// `cancel`: a stop asked for before the state moves keeps only x (the caller then emits no draft), so that a request
     /// stopped mid-answer leaves the state at the tokens it has shown: a conversation that continues from them (the server's
     /// hand-over of a stopped request to a batch slot) reuses it instead of reading them again.
+    ///
+    /// `ext` (a lookup window): the drafts are its first D tokens instead.  The MTP block (when there is one) still
+    /// takes the redo rows and x, its draft head off, so its caches hold every kept token; no chained drafts.
     int spec_step(int x_tok, const std::vector<int32_t>& fix, int D, std::vector<int32_t>& drafts, int32_t* picks,
-                  const std::atomic<bool>* cancel = nullptr, const SpecDecide* decide = nullptr) {
+                  const std::atomic<bool>* cancel = nullptr, const SpecDecide* decide = nullptr,
+                  const std::vector<int32_t>* ext = nullptr) {
         const int N = (int) m->res_width();   // the hidden rows (Qwen4: the hyper-connection residual)
         Engine& L = *lst;   // the MTP block, the picks and hlast are the last stage's
+        const bool look = ext != nullptr;
+        if (look) D = std::min<int>(D, (int) ext->size());
         if (main_hybrid) D = std::min<int>(D, (int) (kRebalanceEvery - pos % kRebalanceEvery) - 1);
         const int T0 = (int) fix.size() + 1;   // the redo rows and the row of x
         need(cur, pos + D + 1);   // the cells the drafts and the verify window write, on pages of the pool
         sync_all();
         L.on();
-        // rows of the first MTP call: (hmain row i, fix[i]) at positions pos - fix.size() + i, then (hlast, x) at pos
-        for (int i = 0; i < (int) fix.size(); ++i) L.hpin[16 + i] = fix[(size_t) i];
-        L.hpin[16 + fix.size()] = x_tok;
-        L.hpin[1] = (int32_t) (pos - (int64_t) fix.size());
-        CK(cudaMemcpyAsync(L.tok_m, L.hpin + 16, (size_t) T0 * 4, cudaMemcpyHostToDevice, L.st));
-        CK(cudaMemcpyAsync(L.pos0_m, L.hpin + 1, 4, cudaMemcpyHostToDevice, L.st));
-        // seeds: hmain rows 0 .. fix - 1 are the h of the positions before the fixed rows; hlast is that before x
         float* seeds = L.mtp_seed();
-        if (!fix.empty())
-            CK(cudaMemcpyAsync(seeds, L.hmain, fix.size() * (size_t) N * 4, cudaMemcpyDeviceToDevice, L.st));
-        CK(cudaMemcpyAsync(seeds + fix.size() * (size_t) N, L.hlast, (size_t) N * 4, cudaMemcpyDeviceToDevice, L.st));
-        L.forward_mtp(T0, pos - (int64_t) fix.size(), seeds, D > 0, false);
+        if (mtp_d > 0) {   // (a lookup window without MTP: no block to keep in step)
+            // rows of the first MTP call: (hmain row i, fix[i]) at positions pos - fix.size() + i, then (hlast, x) at pos
+            for (int i = 0; i < (int) fix.size(); ++i) L.hpin[16 + i] = fix[(size_t) i];
+            L.hpin[16 + fix.size()] = x_tok;
+            L.hpin[1] = (int32_t) (pos - (int64_t) fix.size());
+            CK(cudaMemcpyAsync(L.tok_m, L.hpin + 16, (size_t) T0 * 4, cudaMemcpyHostToDevice, L.st));
+            CK(cudaMemcpyAsync(L.pos0_m, L.hpin + 1, 4, cudaMemcpyHostToDevice, L.st));
+            // seeds: hmain rows 0 .. fix - 1 are the h of the positions before the fixed rows; hlast is that before x
+            if (!fix.empty())
+                CK(cudaMemcpyAsync(seeds, L.hmain, fix.size() * (size_t) N * 4, cudaMemcpyDeviceToDevice, L.st));
+            CK(cudaMemcpyAsync(seeds + fix.size() * (size_t) N, L.hlast, (size_t) N * 4, cudaMemcpyDeviceToDevice, L.st));
+            L.forward_mtp(T0, pos - (int64_t) fix.size(), seeds, D > 0 && !look, false);
+            // a lookup window rewrites hpin (tokens, position) next: the copies above read it first (the MTP drafts'
+            // take() syncs here)
+            if (look) CK(cudaStreamSynchronize(L.st));
+        }
         drafts.assign((size_t) D, 0);
+        if (look) std::copy(ext->begin(), ext->begin() + D, drafts.begin());
         // a draft's pick, and with --spec-min-p whether the drafts so far are together sure enough (the product of
         // their probabilities under the draft head) to keep it, else the drafts end before it
         float joint = 1.f;
@@ -4670,9 +4703,9 @@ struct Engine {
             joint *= p;
             if (joint < draft_min_p) D = d;
         };
-        if (D > 0) take(0);
+        if (D > 0 && !look) take(0);
         int last_row = T0 - 1;   // the row of the previous MTP call whose output seeds the next draft
-        for (int d = 1; d < D; ++d) {   // chained: (the block's own output, the last draft) at the next position
+        for (int d = 1; d < D && !look; ++d) {   // chained: (the block's own output, the last draft) at the next position
             L.hpin[0] = drafts[(size_t) d - 1];
             L.hpin[1] = (int32_t) (pos + d);
             CK(cudaMemcpyAsync(L.tok_m, L.hpin, 4, cudaMemcpyHostToDevice, L.st));
@@ -5506,8 +5539,11 @@ struct Serve {
     // decode windows of the other slots between two chunks of a prompt read: LAMINA_Q36_READ_WINDOWS (default 1; a chunk
     // takes ~0.15 s at 512 tokens, a window ~0.012 s: more windows give the decoding slots more of the time a read takes)
     int read_windows = 1;
+    // --spec-lookup: a prompt-lookup drafter per session (made at its first such request); a request makes its
+    // history the request's prompt (the common prefix kept), then appends every token it emits
+    std::vector<std::unique_ptr<lamina::spec::SuffixDrafter>> lookup;
 
-    explicit Serve(Engine& e) : E(e), slots((size_t) e.n_sess) {
+    explicit Serve(Engine& e) : E(e), slots((size_t) e.n_sess), lookup((size_t) e.n_sess) {
         if (const char* v = std::getenv("LAMINA_Q36_READ_WINDOWS")) read_windows = std::max(0, std::min(64, std::atoi(v)));
     }
 
@@ -5989,8 +6025,19 @@ struct Serve {
         // text); sampled ones too with --mtp-sampled (spec_decide: the same distribution, other draws); requests beside
         // others one token at a time
         const bool spec = E.mtp_d > 0 && !adm && (!smp.needs_logits() || E.mtp_sampled);
+        // --spec-lookup: lookup windows for the same requests (sampled ones with --mtp-sampled: spec_decide)
+        const bool look = E.spec_lookup > 0 && !adm && (!smp.needs_logits() || E.mtp_sampled);
+        lamina::spec::SuffixDrafter* dk = nullptr;
+        if (look) {
+            std::unique_ptr<lamina::spec::SuffixDrafter>& d = lookup[(size_t) s];
+            if (!d) d = std::make_unique<lamina::spec::SuffixDrafter>(E.spec_lookup, 32, (size_t) std::min<int64_t>(E.ctx, 1 << 19));
+            d->assign(ids.data(), ids.size());
+            dk = d.get();
+        }
+        long long lk_windows = 0, lk_offered = 0, lk_accepted = 0;
+        std::vector<int32_t> lk;
         Engine::SpecDecide decide;
-        if (spec && smp.needs_logits())
+        if ((spec || look) && smp.needs_logits())
             decide = [&](const float* rows, int T, const std::vector<int32_t>& dr, int32_t* pk) {
                 return spec_decide(rows, T, (size_t) E.m->g.n_vocab, dr, pk, smp, hist, rng);
             };
@@ -6051,6 +6098,7 @@ struct Serve {
                 serve_print("T %d\n", t);
                 ++produced;
                 hist.push_back(t);
+                if (dk != nullptr) dk->append(t);
                 if (is_eos(t)) { finish = "stop"; return false; }
                 if (produced >= max_new) return false;
                 if (stop.load()) { finish = "cancel"; return false; }
@@ -6058,12 +6106,28 @@ struct Serve {
             };
             if (!emit(nx)) break;
             if (n_active > 0) window();
+            // a lookup window when the history offers one, its cells on the pages the session has or gets from the
+            // free list (a draft never evicts another session's conversation): shorter when they run out, MTP's step or a
+            // plain one below it
+            lk.clear();
+            if (dk != nullptr && n_active == 0) {
+                E.lookup_drafts(*dk, (int64_t) max_new - produced, lk, is_eos);
+                while (!lk.empty() && !E.reserve(s, E.pos + (int64_t) lk.size() + 1, {}, false)) lk.pop_back();
+                if ((int) lk.size() < E.spec_lookup_min) lk.clear();
+            }
+            const bool lw = !lk.empty();
             // (the pooled K / V cache: a speculative step writes up to mtp_d cells past x, a plain step x's; the request
             // ends as at its context's end when the pool has no page for x)
-            if (spec && n_active == 0 && E.pos + E.mtp_d + 1 <= E.ctx && E.reserve(s, E.pos + E.mtp_d + 1)) {
-                const int a = E.spec_step(nx, fix, E.mtp_d, drafts, picks, &stop, decide ? &decide : nullptr);
+            if (n_active == 0 && (lw || (spec && E.pos + E.mtp_d + 1 <= E.ctx && E.reserve(s, E.pos + E.mtp_d + 1)))) {
+                const int a = E.spec_step(nx, fix, lw ? (int) lk.size() : E.mtp_d, drafts, picks, &stop,
+                                          decide ? &decide : nullptr, lw ? &lk : nullptr);
                 offered += (long long) drafts.size();   // the drafts made (--spec-min-p can end them early)
                 accepted += a;
+                if (lw) {
+                    ++lk_windows;
+                    lk_offered += (long long) drafts.size();
+                    lk_accepted += a;
+                }
                 // the state now holds x and every accepted draft, whether or not the answer ends inside them (an end of
                 // answer, max_new): the held tokens say so, so a later request that continues this conversation matches them
                 // (a prompt that has the same tokens next reuses the state, any other reads from the start) and never reads
@@ -6106,6 +6170,9 @@ struct Serve {
                      "%lld generated in %.0f ms (%.1f tok/s), drafts accepted %lld of %lld (%s)\n", s, ids.size(), reuse,
                      (long long) fresh, prompt_ms, prompt_ms > 0 ? 1000.0 * (double) fresh / prompt_ms : 0.0, produced,
                      decode_ms, decode_ms > 0 ? 1000.0 * (double) produced / decode_ms : 0.0, accepted, offered, finish);
+        if (look)
+            std::fprintf(stderr, "lamina serve: session %d: lookup windows %lld, their drafts accepted %lld of %lld\n", s,
+                         lk_windows, lk_accepted, lk_offered);
         E.hy_stats_line("request");   // LAMINA_Q36_HY_STATS=1
     }
 
@@ -6182,6 +6249,7 @@ static int run_engine(int argc, char** argv) {
     int64_t kv_pool = 0;   // --kv-pool-cells: the pooled K / V cache's cells (0: every session at the full context)
     float spec_min_p = 0.f;
     bool mtp_sampled = false;
+    int spec_lookup = 0, spec_lookup_min = -1, spec_lookup_max = 7;   // -1: mtp_d + 1
     std::vector<int> stage_gpus, layer_split;   // the layer split: the GPUs (the first the main one) and their layer counts
     auto int_list = [](const std::string& v) {
         std::vector<int> out;
@@ -6240,6 +6308,9 @@ static int run_engine(int argc, char** argv) {
         else if (a == "--mtp-sampled") mtp_sampled = true;
         else if (a == "--rows-items") rows_items = next();   // a batch-rows check: one line a session (see below)   // sampled requests draft too (spec_decide)
         else if (a == "--spec-min-p") spec_min_p = (float) std::atof(next().c_str());   // drafts while this sure (0: --mtp of them)
+        else if (a == "--spec-lookup") spec_lookup = std::atoi(next().c_str());           // lookup drafts on a match of N+
+        else if (a == "--spec-lookup-min") spec_lookup_min = std::atoi(next().c_str());   // ... taken when they are K or more
+        else if (a == "--spec-lookup-max") spec_lookup_max = std::atoi(next().c_str());   // ... at most M a window (1 .. 7)
         else if (a == "--vision") vision = true;                                  // pictures (GENI): the encoder is lamina-vision's
         else if (a == "--batch" || a == "--slots") batch = std::atoi(next().c_str());   // sessions decoding together
         else if (a == "--kv-pool-cells") kv_pool = std::atoll(next().c_str());           // the sessions' shared K / V cells
@@ -6266,7 +6337,7 @@ static int run_engine(int argc, char** argv) {
         } else {
             std::fprintf(stderr,
                          "usage: lamina-q36 --model GGUF [--max-context 32768] [--chunk 512] [--no-graph] "
-                         "[--batch N] [--kv-pool-cells N] [--prompt-group N]\n"
+                         "[--batch N] [--kv-pool-cells N] [--prompt-group N] [--mtp N] [--spec-lookup N]\n"
                          "       (--serve | --tokens IDS [--n 64] [--force IDS] [--dump-full-logits F] | --bench-pp N "
                          "--bench-tg N)\n");
             return 2;
@@ -6279,6 +6350,12 @@ static int run_engine(int argc, char** argv) {
     if (std::getenv("CUDA_MODULE_LOADING") == nullptr) _putenv_s("CUDA_MODULE_LOADING", "EAGER");
 #endif
     if (mtp_d < 0 || mtp_d > 7) { std::fprintf(stderr, "lamina: --mtp takes 0 .. 7 drafts\n"); return 2; }
+    if (spec_lookup < 0 || spec_lookup > 256 || spec_lookup_max < 1 || spec_lookup_max > 7 || spec_lookup_min > 7) {
+        std::fprintf(stderr, "lamina: --spec-lookup takes 0 (off) or a match length of 3 .. 256 tokens, --spec-lookup-min "
+                             "and --spec-lookup-max 1 .. 7 drafts\n");
+        return 2;
+    }
+    if (spec_lookup > 0 && spec_lookup < 3) spec_lookup = 3;   // (SuffixDrafter's index: trigrams)
     if (chunk < 0 || chunk > 4096 || ctx < 256) { std::fprintf(stderr, "lamina: bad --chunk / --max-context\n"); return 2; }
     if (stage_gpus.empty()) {
         int cur = 0;
@@ -6483,7 +6560,14 @@ static int run_engine(int argc, char** argv) {
         S->draft_n = std::max(0, draft_vocab);
         S->draft_min_p = spec_min_p;
         S->mtp_sampled = mtp_sampled;
+        S->spec_lookup = spec_lookup;
+        S->spec_lookup_max = spec_lookup_max;
+        S->spec_lookup_min = std::max(1, std::min(spec_lookup_max, spec_lookup_min >= 0 ? spec_lookup_min : S->mtp_d + 1));
     }
+    if (spec_lookup > 0)
+        std::fprintf(stderr, "lamina: prompt-lookup drafts (--spec-lookup %d): a window of %d to %d drafts where the last %d+ "
+                     "tokens occurred before, for a request decoding alone%s\n", spec_lookup, E.spec_lookup_min,
+                     spec_lookup_max, spec_lookup, mtp_sampled ? " (sampled ones too: --mtp-sampled)" : " (greedy)");
     // --batch-mtp / LAMINA_BATCH_MTP=1 (opt-in, Qwen4 too): batch windows verify MTP proposals (depth 1)
     E.bmtp = (batch_mtp || (std::getenv("LAMINA_BATCH_MTP") != nullptr && std::string(std::getenv("LAMINA_BATCH_MTP")) != "0")) && E.n_sess > 1 && E.mtp_d > 0;
     if (batch_mtp && !E.bmtp) std::fprintf(stderr, "lamina: --batch-mtp needs --batch N (2 or more) and --mtp N: ignored\n");
@@ -6726,19 +6810,44 @@ static int run_engine(int argc, char** argv) {
     E.process(prompt.data(), (int64_t) prompt.size(), [](int64_t) {});
     const double pp_ms = ms_since(t0);
     const auto t1 = Clock::now();
-    if (E.mtp_d > 0 && forced.empty() && !ff) {
+    // --spec-lookup: the drafter's history is the prompt, then every token generated (or fed)
+    const bool cli_look = E.spec_lookup > 0;
+    lamina::spec::SuffixDrafter dk(std::max(E.spec_lookup, 3), 32, cli_look ? (size_t) std::min<int64_t>(E.ctx, 1 << 19) : 16);
+    if (cli_look) dk.assign(prompt.data(), prompt.size());
+    long long lk_windows = 0, lk_offered = 0, lk_accepted = 0;
+    std::vector<int32_t> lk;
+    if ((E.mtp_d > 0 || cli_look) && forced.empty() && !ff) {
         long long offered = 0, accepted = 0;
         std::vector<int32_t> fix, drafts;
         int32_t picks[16];
         int nx = E.greedy();
         while ((int) gen.size() < n_gen) {
             gen.push_back(nx);
+            if (cli_look) dk.append(nx);
             if ((int) gen.size() >= n_gen) break;
-            const int a = E.spec_step(nx, fix, E.mtp_d, drafts, picks);
+            lk.clear();
+            if (cli_look) E.lookup_drafts(dk, (int64_t) n_gen - (int64_t) gen.size(), lk);
+            if (lk.empty() && E.mtp_d == 0) {   // no drafts: one row
+                const int32_t one = nx;
+                E.process(&one, 1, [](int64_t) {});
+                fix.clear();
+                nx = E.greedy();
+                continue;
+            }
+            const int a = E.spec_step(nx, fix, lk.empty() ? E.mtp_d : (int) lk.size(), drafts, picks, nullptr, nullptr,
+                                      lk.empty() ? nullptr : &lk);
             offered += (long long) drafts.size();
             accepted += a;
+            if (!lk.empty()) {
+                ++lk_windows;
+                lk_offered += (long long) drafts.size();
+                lk_accepted += a;
+            }
             fix.assign(drafts.begin(), drafts.begin() + a);
-            for (int i = 0; i < a && (int) gen.size() < n_gen; ++i) gen.push_back(drafts[(size_t) i]);
+            for (int i = 0; i < a && (int) gen.size() < n_gen; ++i) {
+                gen.push_back(drafts[(size_t) i]);
+                if (cli_look) dk.append(drafts[(size_t) i]);
+            }
             nx = picks[a];
         }
         gen.resize((size_t) n_gen);
@@ -6749,6 +6858,83 @@ static int run_engine(int argc, char** argv) {
                      "%lld of %lld accepted (%.0f%%)\n", prompt.size(), pp_ms, gen.size(), ms_since(t1),
                      gen.size() / (ms_since(t1) / 1000.0), E.mtp_d, accepted, offered,
                      offered ? 100.0 * accepted / offered : 0.0);
+        if (cli_look)
+            std::fprintf(stderr, "lamina: lookup windows %lld, their drafts accepted %lld of %lld\n", lk_windows,
+                         lk_accepted, lk_offered);
+        return 0;
+    }
+    if (cli_look && !forced.empty()) {
+        // the forced tokens through lookup windows, the check that a window's rows are single steps' rows: after each
+        // fed token the drafts the history offers (LAMINA_Q36_LOOKUP_ORACLE=1: the next forced tokens themselves, 1 to 7
+        // of them in turn, so that every window size runs; =2: the same with one wrong draft, at a rotating index, so that
+        // the rows after it are rejected) are kept while they equal the forced tokens; every kept row's logits go to
+        // --dump-full-logits as the single steps write them, and its argmax to gen
+        const char* ov = std::getenv("LAMINA_Q36_LOOKUP_ORACLE");
+        const int oracle = ov != nullptr ? std::atoi(ov) : 0;
+        const size_t V = (size_t) m.g.n_vocab;
+        std::vector<int32_t> fix, drafts;
+        int32_t picks[16];
+        size_t j = 0;   // the next forced token to feed
+        int turn = 0;
+        Engine::SpecDecide keep = [&](const float* rows, int T, const std::vector<int32_t>& dr, int32_t* pk) {
+            int a = 0;
+            while (a < T - 1 && dr[(size_t) a] == forced[j + 1 + (size_t) a]) ++a;
+            for (int i = 0; i <= a; ++i) {
+                const float* r = rows + (size_t) i * V;
+                pk[i] = (int32_t) (std::max_element(r, r + V) - r);
+                if (ff) std::fwrite(r, 4, V, ff);
+            }
+            return a;
+        };
+        gen.push_back(E.greedy());
+        if (ff) {
+            E.host_logits(lg);
+            std::fwrite(lg.data(), 4, lg.size(), ff);
+        }
+        while (j < forced.size()) {
+            const int32_t x = forced[j];
+            dk.append(x);
+            const int64_t left = (int64_t) (forced.size() - 1 - j);   // forced tokens after x
+            lk.clear();
+            if (oracle) {
+                const int64_t k = std::min<int64_t>({(int64_t) (1 + turn % 7), left, E.ctx - E.pos - 1});
+                if (k > 0) lk.assign(forced.begin() + (long) j + 1, forced.begin() + (long) j + 1 + (long) k);
+                if (k > 0 && oracle == 2) {   // a wrong draft at index turn / 7 % k (another token than the forced one)
+                    int32_t& w = lk[(size_t) (turn / 7 % k)];
+                    w = (int32_t) ((w + 1) % (int32_t) V);
+                }
+                ++turn;
+            } else {
+                E.lookup_drafts(dk, left, lk);
+            }
+            if (lk.empty()) {   // one row
+                E.process(&x, 1, [](int64_t) {});
+                gen.push_back(E.greedy());
+                if (ff) {
+                    E.host_logits(lg);
+                    std::fwrite(lg.data(), 4, lg.size(), ff);
+                }
+                fix.clear();
+                ++j;
+                continue;
+            }
+            const int a = E.spec_step(x, fix, (int) lk.size(), drafts, picks, nullptr, &keep, &lk);
+            ++lk_windows;
+            lk_offered += (long long) drafts.size();
+            lk_accepted += a;
+            for (int i = 0; i < a; ++i) dk.append(drafts[(size_t) i]);
+            for (int i = 0; i <= a; ++i) gen.push_back(picks[i]);
+            fix.assign(drafts.begin(), drafts.begin() + a);
+            j += (size_t) a + 1;
+        }
+        if (ff) std::fclose(ff);
+        serve_print("gen:");
+        for (int t : gen) serve_print(" %d", t);
+        serve_print("\n");
+        std::fprintf(stderr, "lamina: prompt %zu tokens in %.1f ms, %zu forced in %.1f ms, lookup windows %lld (%s), their "
+                     "drafts accepted %lld of %lld\n", prompt.size(), pp_ms, forced.size(), ms_since(t1), lk_windows,
+                     oracle == 2 ? "oracle drafts, one wrong" : oracle ? "oracle drafts" : "history drafts", lk_accepted,
+                     lk_offered);
         return 0;
     }
     for (int i = 0; i < n_gen; ++i) {
