@@ -125,6 +125,35 @@ The numbers in each commit message are A/B runs on the build at that commit, unl
 show what each change does alone.
 The table above is what they give together.
 
+### RTX 3060: batch lookup, staging loan, duplicate arena, 16-bit projections
+
+Measured later, in a window of its own, on the same host with the RTX 3060 at 100 W. The build with every change in
+this branch against the build without the last four (batch lookup, staging loan, NUMA duplicate arena, 16-bit
+indexer projections). Both builds run the RTX 3060 settings of "Release numbers". The full build adds
+`LAMINA_ARENA_NUMA_DUP=1` and `LAMINA_Q36_STAGE_LOAN=1`, and in the last column `--spec-lookup-batch`. 3 reps, tok/s;
+whether the summary is a median or a mean was not recorded.
+
+| Measure | Without the last four | Loan and duplicate arena on | Batch lookup, loan and duplicate arena on |
+| --- | ---: | ---: | ---: |
+| 1 stream, T0 | 63.5 | 70.5 | 73.5 |
+| 1 stream, sampled | 57.9 | 66.1 | 67.3 |
+| 2 streams, T0 (total) | 82.0 | 94.3 | 93.9 |
+| 2 streams, sampled (total) | 72.6 | 85.9 | 83.1 |
+| 2 streams, quote | 68.1 | 74.4 | 84.7 |
+| 34K prompt | 1,085 | not recorded | 1,096 |
+
+- With the loan and the duplicate arena on: +11% for one stream at T0 (63.5 to 70.5) and +15% for 2 streams at T0
+  (82.0 to 94.3). Prompt reading +1% with all three on.
+- `--spec-lookup-batch` acts only on batch windows (two requests at once), so the one-stream difference between the
+  last two columns is run-to-run spread. It gains 14% on the 2-stream quote and is flat or slightly lower on the other
+  2-stream rows.
+- The first column is lower than in "Release numbers" (63.5 against 66.0 at one stream): another window. Compare
+  within this table.
+- The quote's output hash was the same in each run checked (6 of 6).
+- In the measured build the 16-bit indexer projections were on by default, and whether these runs turned them off
+  was not recorded. In this branch they are off by default.
+- The RTX 3090 was not measured with these four changes together.
+
 ### First measurements of the port
 
 One stream, the same file, the same 16 CPU cores and GPU power caps (RTX 3090 at 320 W, RTX 3060 at 140 W), one
@@ -759,3 +788,25 @@ other node's queue once its own runs out. This change keeps a second copy of the
   - temperature 0, 2 streams: 80.3 / 80.9 -> 86.7 / 85.1 (+7%);
   - the 34K prompt: -0.6%.
   - The RTX 3090 was not measured.
+
+## 16-bit indexer projections (`LAMINA_Q4X_IDX16=1`, opt-in)
+
+UD-Q4_K_XL stores the QSA indexer's q and k projections in BF16 (11 of each). The engine widens them to f32 at load,
+and every indexer product reads the f32 matrices.
+
+- **What changes:** with `LAMINA_Q4X_IDX16=1` the projections stay on the GPU in 16 bits as the file stores them (BF16,
+  or F16): half the bytes. A step of 8 rows or fewer runs `k_gemv_h16`: each weight is widened to f32 in registers
+  (exact: both formats are subsets of f32), then the same loads per lane, the same expression and the same reduction
+  as `k_gemv_f32`. A longer prompt chunk widens the matrix into one f32 scratch buffer and runs the same SGEMM as
+  before. Other tensor types keep the f32 path. Only the value `1` turns it on.
+- **Same bits by construction:** in the compiled code, each 4-weight step of `k_gemv_h16<BF16>` is the same FMUL, FFMA,
+  FFMA, FFMA, FADD sequence as `k_gemv_f32`, with the same warp reduction; the widening is a shift or a mask.
+- **Tests:** full logits with fixed expert slots, on a build of the branch before batch lookup plus the NUMA duplicate
+  arena and this change (not in branch order), against the build before batch lookup. Both GPUs: a 6,878-token prompt
+  with 256 forced steps and a 61-token prompt with 96, with the switch on and off, and in combinations with the
+  duplicate arena, the fused pool and the NUMA split. All 36 comparisons are identical. Not tested: the F16 branch (no
+  tested file stores F16) and the instruction check of the F16 kernel.
+- **Speed:** RTX 3060 at 100 W, lamina-server, the full build with the staging loan, the duplicate arena and batch
+  lookup on, one stream at temperature 0, 2 reps: 74.4 tok/s without, 73.3 with.
+  The VRAM it saves did not change the slot count there (17 experts per layer in both). The RTX 3090 was not measured.
+- **Default:** off. The outputs are the same either way, and no speed gain was measured.

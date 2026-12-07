@@ -315,6 +315,37 @@ __global__ void k_gemv_f32(const float* W, const float* x, float* y, int n_in, i
     for (int m = 16; m > 0; m >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, m);
     if (lane == 0) y[(size_t) blockIdx.y * n_out + o] = acc;
 }
+/// k_gemv_f32 for 16-bit W (BF16, else F16): each weight widened exactly (both formats are subsets of f32), then
+/// the same loads per lane (4 weights a step), the same expression and the same reduction: the same sums as k_gemv_f32
+/// on the widened matrix, from half the weight bytes.
+template <bool BF>
+__device__ __forceinline__ float h16_f32(uint32_t u) {
+    if constexpr (BF) return __uint_as_float(u << 16);
+    else return __half2float(__ushort_as_half((unsigned short) u));
+}
+template <bool BF>
+__global__ void k_gemv_h16(const uint16_t* W, const float* x, float* y, int n_in, int n_out) {
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const int o = blockIdx.x * 8 + warp;
+    if (o >= n_out) return;
+    const uint2* wr = (const uint2*) (W + (size_t) o * n_in);
+    const float4* xr = (const float4*) (x + (size_t) blockIdx.y * n_in);
+    float acc = 0.f;
+    for (int i = lane; i < n_in / 4; i += 32) {
+        const uint2 w = wr[i];
+        const float4 a = make_float4(h16_f32<BF>(w.x & 0xffffu), h16_f32<BF>(w.x >> 16), h16_f32<BF>(w.y & 0xffffu),
+                                     h16_f32<BF>(w.y >> 16)), b = xr[i];
+        acc += a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+    }
+    for (int m = 16; m > 0; m >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, m);
+    if (lane == 0) y[(size_t) blockIdx.y * n_out + o] = acc;
+}
+/// 16-bit W widened to f32 (n elements), for a prompt chunk's cuBLAS product
+template <bool BF>
+__global__ void k_widen_h16(const uint16_t* W, float* out, size_t n) {
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = h16_f32<BF>(W[i]);
+}
 unsigned rows8(int n) { return (unsigned) ((n + 7) / 8); }
 /// GDN gate / beta in place for T rows of HV: alpha -> softplus(alpha + dt) * ssm_a, beta -> sigmoid(beta).
 __global__ void k_gdn_gb(float* alpha, const float* dt, const float* ssm_a, float* beta, int HV, int T) {
@@ -1141,6 +1172,12 @@ struct Layer {
     const float *ple_nk = nullptr, *ple_nq = nullptr, *ple_nc = nullptr, *ple_conv = nullptr;   // [kHc][N] x3, [hc_dim][4]
     // Qwen4 QSA indexer (attention layers): projections widened to f32 ([heads * 128][N], [128][N]) and norms [128]
     const float *idx_q = nullptr, *idx_k = nullptr, *idx_qn = nullptr, *idx_kn = nullptr;
+    // LAMINA_Q4X_IDX16=1 (opt-in): the projections as the file stores them when it stores them in 16 bits
+    // (BF16 or F16; idx_q / idx_k then stay null), read by k_gemv_h16, which widens each weight exactly as upload_f32
+    // did and sums in k_gemv_f32's order
+    const uint16_t *idx_q16 = nullptr, *idx_k16 = nullptr;
+    bool idx16_bf = true;   // idx_q16 / idx_k16: BF16 (else F16)
+    bool has_idx() const { return idx_q != nullptr || idx_q16 != nullptr; }
 };
 
 struct Model {
@@ -1513,6 +1550,15 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp, co
         bytes += t->elements() * 4;
         return upload_f32(*t, gm.shard(s).tensor_data(*t));
     };
+    // a BF16 / F16 tensor's bits on the device as the file stores them
+    auto h16 = [&](const lamina::TensorInfo& t, size_t s) -> const uint16_t* {
+        const size_t nb = (size_t) t.elements() * 2;
+        bytes += nb;
+        uint16_t* d = nullptr;
+        CK(dmalloc(&d, nb));
+        CK(cudaMemcpy(d, gm.shard(s).tensor_data(t), nb, cudaMemcpyHostToDevice));
+        return d;
+    };
     auto mat = [&](const std::string& name) -> Mat {
         size_t s = 0;
         const lamina::TensorInfo* t = find(name, s);
@@ -1607,8 +1653,19 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp, co
             y.q_norm = f32(L(l, "attn_q_norm.weight"));
             y.k_norm = f32(L(l, "attn_k_norm.weight"));
             if (m.q4x) {   // the QSA indexer (used when the context passes the dense-exact bound)
-                y.idx_q = f32(L(l, "indexer.q_proj.weight"));
-                y.idx_k = f32(L(l, "indexer.k_proj.weight"));
+                // LAMINA_Q4X_IDX16=1: 16-bit projections kept in 16 bits (else widened to f32 at load, as before)
+                static const bool idx16 = [] { const char* v = std::getenv("LAMINA_Q4X_IDX16"); return v && std::string(v) == "1"; }();
+                size_t sq = 0, sk = 0;
+                const lamina::TensorInfo* tq = find(L(l, "indexer.q_proj.weight"), sq);
+                const lamina::TensorInfo* tk = find(L(l, "indexer.k_proj.weight"), sk);
+                if (idx16 && tq->type == tk->type && (tq->type == 30 || tq->type == 1)) {
+                    y.idx16_bf = tq->type == 30;
+                    y.idx_q16 = h16(*tq, sq);
+                    y.idx_k16 = h16(*tk, sk);
+                } else {
+                    y.idx_q = f32(L(l, "indexer.q_proj.weight"));
+                    y.idx_k = f32(L(l, "indexer.k_proj.weight"));
+                }
                 y.idx_qn = f32(L(l, "indexer.q_norm.weight"));
                 y.idx_kn = f32(L(l, "indexer.k_norm.weight"));
             }
@@ -1795,6 +1852,8 @@ struct Engine {
     float* ple_hist_bak = nullptr;     // Qwen4 MTP: the PLE state before a verify window (commit() keeps its rows)
     int32_t* ple_tok_bak = nullptr;
     float *iq = nullptr, *ik = nullptr, *iqn = nullptr;   // a step's indexer rows: q [T][H 128], k [T][128], normed q
+    float* idx_w32 = nullptr;   // a 16-bit indexer projection widened for a prompt chunk's SGEMM (T > kGemmT)
+    size_t idx_w32_n = 0;
     uint32_t* selm = nullptr;          // a step's selection masks [T][sel_words]
     int sel_words = 0;
     float* sel_scratch = nullptr;      // long contexts: block scores, [kSelRows][ctx / block + 1] (else shared memory)
@@ -2358,12 +2417,12 @@ struct Engine {
         // QSA: raw keys [pool cells][128], pooled keys [pool pages * (kPage / block)][128] (q4x idx_cell / idx_block)
         const size_t pooled = (size_t) pool_pages * (size_t) (m->qsa ? kPage / m->idx_blk : 0);
         for (size_t l = 0; l < m->layers.size(); ++l) {
-            const bool on = m->qsa && m->layers[l].attn && m->layers[l].idx_q != nullptr && l >= l0 && l < l1;
+            const bool on = m->qsa && m->layers[l].attn && m->layers[l].has_idx() && l >= l0 && l < l1;
             ikr.push_back(on ? dalloc_t<__half>(P * q4x::kIdxDim) : nullptr);
             ikp.push_back(on ? dalloc_t<__half>(pooled * q4x::kIdxDim) : nullptr);
         }
         if (m->q4x) {   // the MTP block's (index n_layers, the last stage)
-            const bool on = m->qsa && m->has_mtp && lst == this && m->mtp.idx_q != nullptr;
+            const bool on = m->qsa && m->has_mtp && lst == this && m->mtp.has_idx();
             ikr.push_back(on ? dalloc_t<__half>(P * q4x::kIdxDim) : nullptr);
             ikp.push_back(on ? dalloc_t<__half>(pooled * q4x::kIdxDim) : nullptr);
         }
@@ -2479,6 +2538,12 @@ struct Engine {
                 iq = dalloc(T * (size_t) m->idx_heads * q4x::kIdxDim);
                 ik = dalloc(T * (size_t) q4x::kIdxDim);
                 iqn = dalloc(T * (size_t) m->idx_heads * q4x::kIdxDim);
+                bool any16 = m->mtp.idx_q16 != nullptr;
+                for (const Layer& L : m->layers) any16 = any16 || L.idx_q16 != nullptr;
+                if (any16 && T > kGemmT) {   // the widest projection (q: heads x 128 rows of n_embd)
+                    idx_w32_n = (size_t) m->idx_heads * q4x::kIdxDim * (size_t) m->g.n_embd;
+                    idx_w32 = dalloc(idx_w32_n);
+                }
                 sel_words = (ctx + 31) / 32;
                 selm = dalloc_t<uint32_t>(T * (size_t) sel_words);
                 const size_t pools = (size_t) (ctx / m->idx_blk + 1);
@@ -2661,7 +2726,7 @@ struct Engine {
             size_t n_attn = m->has_mtp ? 1 : 0, n_gdn = 0, n_qsa = 0;
             for (const Layer& L : m->layers) {
                 (L.attn ? n_attn : n_gdn) += 1;
-                n_qsa += m->qsa && L.attn && L.idx_q != nullptr ? 1 : 0;
+                n_qsa += m->qsa && L.attn && L.has_idx() ? 1 : 0;
             }
             const size_t cell = (size_t) g.n_head_kv * m->kv_row() * 2 * n_attn +
                                 (m->qsa ? (size_t) q4x::kIdxDim * 2 * n_qsa * (m->idx_blk + 1) / m->idx_blk : 0);
@@ -3256,8 +3321,13 @@ struct Engine {
     /// session's cache, the blocks the step completes pooled, the queries, and each row's selection mask (rs.sel).
     void qsa_select(const Layer& L, size_t li, int T, const int32_t* dpos, RowSel& rs) {
         const int N = (int) m->g.n_embd, D = q4x::kIdxDim, Hh = m->idx_heads;
-        f32big(L.idx_k, h, ik, N, D, T);
-        f32big(L.idx_q, h, iq, N, Hh * D, T);
+        if (L.idx_q16 != nullptr) {   // the 16-bit projections
+            h16big(L.idx_k16, L.idx16_bf, h, ik, N, D, T);
+            h16big(L.idx_q16, L.idx16_bf, h, iq, N, Hh * D, T);
+        } else {
+            f32big(L.idx_k, h, ik, N, D, T);
+            f32big(L.idx_q, h, iq, N, Hh * D, T);
+        }
         // the key caches: the layer's pools, a session's cells through its page table (rs.pg; batch rows: rs.pgs by slot)
         if (rows_mode) {   // batch rows (decode or verify windows of several sessions): each row on its session's keys
             const int max_pools = ctx / m->idx_blk + 1;
@@ -3325,6 +3395,23 @@ struct Engine {
         }
         rs.sel = selm;
         rs.sel_words = sel_words;
+    }
+    /// f32big for 16-bit W: a decode batch on k_gemv_h16 (k_gemv_f32's sums), a prompt chunk on the same SGEMM
+    /// over W widened into idx_w32 (the same f32 matrix upload_f32 made)
+    void h16big(const uint16_t* W, bool bf, const float* xin, float* out, int n_in, int n_out, int T) {
+        if (T <= kGemmT) {
+            if (bf) k_gemv_h16<true><<<dim3(rows8(n_out), T), kThreads, 0, st>>>(W, xin, out, n_in, n_out);
+            else k_gemv_h16<false><<<dim3(rows8(n_out), T), kThreads, 0, st>>>(W, xin, out, n_in, n_out);
+            return;
+        }
+        const size_t n = (size_t) n_in * (size_t) n_out;
+        if (idx_w32 == nullptr || n > idx_w32_n) {
+            std::fprintf(stderr, "lamina: no f32 scratch for a 16-bit indexer product of %zu weights\n", n);
+            throw Fatal{1};
+        }
+        if (bf) k_widen_h16<true><<<(unsigned) ((n + 255) / 256), 256, 0, st>>>(W, idx_w32, n);
+        else k_widen_h16<false><<<(unsigned) ((n + 255) / 256), 256, 0, st>>>(W, idx_w32, n);
+        f32big(idx_w32, xin, out, n_in, n_out, T);
     }
     void f32big(const float* W, const float* xin, float* out, int n_in, int n_out, int T) {
         if (T <= kGemmT) {
