@@ -1789,6 +1789,7 @@ struct Engine {
     int pn = 0, pq = -1;
     bool p16 = false;
     void* mq_dx = nullptr;
+    size_t mq_dx_cap = 0, x16_cap = 0;   // their sizes (bytes / halves): apply() refuses a product past them
     float *mq_gu = nullptr, *mq_h = nullptr;
     __half* x16 = nullptr;
     bool use_graph = true;
@@ -2234,7 +2235,12 @@ struct Engine {
                                      &L.ffn_gate, &L.ffn_up, &L.ffn_down})
                     il_quant = il_quant || (w->d != nullptr && w->type != 8 && il_pays(w->type, 3));
         }
-        x16 = dalloc_t<__half>(T * (size_t) max_in);
+        // Qwen4's MTP block projects T x kHc rows of [enorm | hnorm] (2 * n_embd wide, forward_mtp's eh_proj): twice
+        // T x max_in.  Both prompt-projection buffers hold the wider of the two (before: an overflow past mq_dx / x16 on
+        // every MTP prompt pass; the chunk-4096 crash)
+        const size_t mtp_rows = (m->q4x && m->has_mtp) ? (size_t) T * q4x::kHc : 0;
+        x16_cap = std::max<size_t>(T * (size_t) max_in, mtp_rows * 2 * (size_t) g.n_embd);
+        x16 = dalloc_t<__half>(x16_cap);
         if (blas_new(&blas) != CUBLAS_STATUS_SUCCESS || cublasSetStream(blas, st) != CUBLAS_STATUS_SUCCESS) {
             std::fprintf(stderr, "lamina: cuBLAS handle failed\n");
             throw Fatal{1};
@@ -2251,7 +2257,8 @@ struct Engine {
         if (m->has_mtp) use_mmq = use_mmq && mmq_ok(m->mtp);
         if (mmq_built) {   // the prompt's projections on MMQ (apply)
             mctx = std::make_unique<MMQ::Context>();
-            CK(dmalloc(&mq_dx, MMQ::q8_bytes(T, max_in)));
+            mq_dx_cap = std::max(MMQ::q8_bytes(T, max_in), MMQ::q8_bytes((int64_t) mtp_rows, 2 * g.n_embd));
+            CK(dmalloc(&mq_dx, mq_dx_cap));
         }
         if (use_mmq) {
             const int64_t ne = (int64_t) T * Kp;
@@ -2514,12 +2521,22 @@ struct Engine {
         if (T <= kGemmT) {
             mmq(w, xq81, out, T);
         } else if (mq_dx != nullptr && MMQ::fits(w.type, w.n_out)) {
+            if (MMQ::q8_bytes(T, pn) > mq_dx_cap) {
+                std::fprintf(stderr, "lamina: a prompt projection of %d rows x %d needs %zu bytes, mq_dx holds %zu\n", T, pn,
+                             MMQ::q8_bytes(T, pn), mq_dx_cap);
+                throw Fatal{1};
+            }
             if (pq != w.type) {
                 MMQ::quantize(px, nullptr, mq_dx, w.type, pn, pn, T, st);
                 pq = w.type;
             }
             mctx->run_dense(w.d, w.type, w.n_out, w.n_in, mq_dx, T, out, w.n_out, st);
         } else {
+            if ((size_t) pn * T > x16_cap) {
+                std::fprintf(stderr, "lamina: a prompt projection of %d rows x %d needs %zu halves, x16 holds %zu\n", T, pn,
+                             (size_t) pn * T, x16_cap);
+                throw Fatal{1};
+            }
             if (!p16) {
                 k_to_f16<<<grid1((int64_t) pn * T), kThreads, 0, st>>>(px, x16, (int64_t) pn * T);
                 p16 = true;
