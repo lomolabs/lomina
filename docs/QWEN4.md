@@ -492,9 +492,9 @@ the tokens that followed them there are the drafts, and one verify window checks
   - `--spec-lookup-max M`: at most M drafts a window (1 to 7, default 7: a window of 8 rows).
   - stderr says `prompt-lookup drafts (--spec-lookup N)` at start; each request adds
     `lookup windows W, their drafts accepted A of O`.
-- **Who:** a request decoding alone, greedy, or sampled with `--mtp-sampled`. Batch windows (two streams at once) do
-  not use lookup drafts yet. The drafter's history is the request's prompt and every token it emits, so the drafts
-  depend on the history only.
+- **Who:** a request decoding alone, greedy, or sampled with `--mtp-sampled`. Batch windows (two streams at once) use
+  them only with `--spec-lookup-batch` (see "Prompt lookup drafts in batch windows"). The drafter's history is the
+  request's prompt and every token it emits, so the drafts depend on the history only.
 - **The window:** the MTP block (with `--mtp N`) still takes the kept tokens and x, its draft head off, so it stays in
   step; the window is `[x, d1 .. dD]`, cut at the context, at `max_tokens`, after a drafted end of turn, and on one GPU
   before the next 32-position rebalance boundary.
@@ -539,7 +539,7 @@ the tokens that followed them there are the drafts, and one verify window checks
 - **Recommended setting:** `--spec-lookup 16` on both GPUs, with `LAMINA_Q36_IL=exact`. The RTX 3060 does better with
   the default 7 drafts than with `--spec-lookup-max 4`.
 - **Limits:**
-  - Batch windows (two requests at once) verify only their MTP proposal; lookup windows there are the next step.
+  - Batch windows (two requests at once) verify only their MTP proposal unless `--spec-lookup-batch` is set.
   - Sampled windows copy every row's logits to the host for `spec_decide` (as `--mtp-sampled` does).
   - Through lamina-server with the expert placement live, two-stream outputs depend on timing (batch windows rebalance
     by window count), with and without lookup; compare runs with `LAMINA_Q36_FIXED_SLOTS=1 --expert-slots S`.
@@ -607,3 +607,52 @@ bits as the path it replaces:
 | 128K | 83.0 | 87.0 (+4.8%) | 47.6 | 50.5 (+6.1%) |
 
 The gain grows with the context. At 16K the change is within run-to-run spread. Prefill is unchanged.
+
+## Prompt lookup drafts in batch windows (`--spec-lookup-batch`, opt-in)
+
+With two requests at once, the batch windows of `--batch-mtp` verify one MTP proposal a slot, and lookup drafts (see
+"Prompt lookup drafts") run only for a request decoding alone. `--spec-lookup-batch` lets the batch windows verify
+lookup drafts too. Each session has its own drafter, over its prompt and every token it emits.
+
+- **Switch:** `--spec-lookup-batch`, with `--batch-mtp` (`--batch N`, `--mtp N`) and `--spec-lookup N`, Qwen4 only.
+  Without one of them the engine says `--spec-lookup-batch needs Qwen4, --batch-mtp (with --batch N and --mtp N) and
+  --spec-lookup N: ignored`. Off by default: the batch windows run as before, byte for byte.
+- **Rows:** a window has at most 8 rows. First each slot gets one extra row in turn, as a window without lookup gives
+  them: a slot with lookup drafts takes it for its first draft, any other slot for its MTP proposal. The rows left go
+  one at a time, in turn, to the slots with more drafts. `--spec-lookup-min` and `--spec-lookup-max` apply per slot;
+  below the minimum the slot verifies its MTP proposal instead.
+- **Pages:** a slot's drafts take K / V pages from the slot's own pages or the free list only, never by evicting
+  another session. The slot drafts fewer tokens while they do not fit.
+- **Greedy:** a draft is kept while it equals its row's pick. With `LAMINA_Q36_IL=exact` every row has the bits of a
+  single step, so the text is the text without drafts.
+- **Sampled (`--mtp-sampled`):** a slot's rows decide with `spec_decide`, as in the window of a request decoding alone.
+- **stderr:** at start `batch windows verify lookup drafts too (--spec-lookup-batch: up to 8 rows a window, a slot's
+  drafts on its own or free pages)`; at the end of each slot's request `lookup windows W, their drafts accepted A of O`.
+- **Test hook:** `--rows-items` with `--batch-mtp --spec-lookup-batch` runs a drafter per session over its prompt and
+  its forced tokens; `LAMINA_Q36_LOOKUP_ORACLE=1|2` as in "Prompt lookup drafts". The rows check prints the drafts cut
+  for want of a free page.
+- **Tests:**
+  - Off, RTX 3090, `LAMINA_Q36_IL=exact`, 262,144 cells, q8_0 K/V: rows of 2 sessions (`--rows-items`), served tokens of
+    2 requests in batch windows and of a request alone, and forced rows are identical to the build without this change.
+  - On, forced rows through batch windows (`--rows-items`, `LAMINA_Q36_IL=exact`, 262,144 cells): every session's rows
+    are identical to its plain rows on both GPUs (a quote of 257 steps, a chat of 513 and a 30K-token prompt of 257).
+    This holds with every draft kept, with rejected drafts, with shuffled pages and a 40,960-cell pool, with
+    `--spec-lookup-min 1` and with `--batch 2`. No draft was cut for want of a page.
+  - On, served on the RTX 3060 (lamina-server, `LAMINA_Q36_IL=exact`, 2 requests at once): a quote beside a chat, two
+    quotes, a greedy request beside a sampled quote, and `--spec-lookup 8 --spec-lookup-min 1` with rejected drafts. The
+    greedy answers are identical to the answers without the switch.
+  - Later serve runs, on against off, were identical too: the same kind of cases on the RTX 3090, and small pools
+    (`--max-context 8192`, pools of 15,104, 14,848 and 14,336 cells) on both GPUs, including the runs where the pool
+    evicts sessions, cuts drafts for want of a page and ends a request because the pool is full.
+  - Sampled (RTX 3090, a 32K context, fixed expert slots, `LAMINA_Q36_IL=exact`; temperature 1.5, top_k 40, top_p 1.0;
+    1,600 seeds of 8 tokens from a prompt that makes lookup drafts land in the windows): with `--batch 4 --batch-mtp
+    --mtp-sampled --spec-lookup 8 --spec-lookup-min 1 --spec-lookup-batch`, every adjacent token pair from (t1, t2) to
+    (t4, t5) matches plain sampling (p 0.45 to 0.95; total variation 0.73x to 0.98x of a plain-against-plain control
+    pair, gate p > 0.01 and 1.5x). 3,870 lookup windows, 5,931 of 6,429 drafts accepted, none cut.
+  - Not covered: the same sampled test at `--batch 2` with the default `--spec-lookup-min` (not finished), and the CUDA
+    graphs of the windows (they run only when no layer has experts on the CPU, which these runs did not have).
+- **Speed** (RTX 3060 at 100 W, lamina-server on a build with the later staging loan and NUMA duplicate arena applied
+  and on, 2 slots, 262,144 cells, 3 reps, tok/s, off to on):
+  - a quote on 2 streams: 74.4 to 84.7 (+14%);
+  - 2 streams at temperature 0: 94.3 to 93.9; 2 streams sampled: 85.9 to 83.1 (-3%).
+  - The RTX 3090 was not measured.
