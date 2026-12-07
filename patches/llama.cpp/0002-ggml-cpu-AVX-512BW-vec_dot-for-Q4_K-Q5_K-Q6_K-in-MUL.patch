@@ -1,0 +1,685 @@
+From d6a4b9475eb0fd5996e19280cff004b822f7254e Mon Sep 17 00:00:00 2001
+From: "lomo.dev" <14312984+lomolabs@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 20:31:17 +0100
+Subject: [PATCH] ggml-cpu : AVX-512BW vec_dot for Q4_K/Q5_K/Q6_K in MUL_MAT_ID
+
+Decode each weight block once for all tokens of an expert and prefetch
+the rows ahead, on AVX-512 F/BW/DQ/VL without needing VNNI. Results are
+bit-identical to the AVX2 dot. GGML_CPU_KQ512=0 keeps the stock loop.
+---
+ ggml/src/ggml-cpu/arch/x86/quants.c | 476 ++++++++++++++++++++++++++++
+ ggml/src/ggml-cpu/ggml-cpu.c        | 106 +++++++
+ ggml/src/ggml-cpu/quants.h          |  16 +
+ tests/test-backend-ops.cpp          |   7 +
+ 4 files changed, 605 insertions(+)
+
+diff --git a/ggml/src/ggml-cpu/arch/x86/quants.c b/ggml/src/ggml-cpu/arch/x86/quants.c
+index 72a75191f..efb2768b7 100644
+--- a/ggml/src/ggml-cpu/arch/x86/quants.c
++++ b/ggml/src/ggml-cpu/arch/x86/quants.c
+@@ -4235,3 +4235,479 @@ void ggml_vec_dot_iq4_xs_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const v
+     ggml_vec_dot_iq4_xs_q8_K_generic(n, s, bs, vx, bx, vy, by, nrc);
+ #endif
+ }
++
++#if defined(GGML_CPU_KQ512)
++// Q4_K/Q5_K/Q6_K x Q8_K dot of one weight row against 1..GGML_CPU_KQ512_MAXT token rows, for the MUL_MAT_ID vec_dot path on AVX-512 F/BW/DQ/VL (VNNI not needed)
++// s[t] is bit-identical to ggml_vec_dot_qX_K_q8_K(n, x, vy[t]):
++// - the integer part may be grouped differently (zmm lanes 8-15 are folded onto 0-7), integer sums do not change
++// - every float step is the AVX2 code above, with the same width and order
++// each weight block is decoded once for all tokens; pf > 0 prefetches the weights pf bytes ahead, up to pf_end
++
++static inline __m256i kq512_fold(const __m512i s) {
++    return _mm256_add_epi32(_mm512_castsi512_si256(s), _mm512_extracti64x4_epi64(s, 1));
++}
++
++static inline void kq512_prefetch(const void * block, size_t size, const char * pf_end, size_t pf) {
++    if (pf == 0) {
++        return;
++    }
++    const char * a = (const char *) block + pf;
++    const char * e = a + size;
++    if (e > pf_end) {
++        e = pf_end;
++    }
++    for (; a < e; a += 64) {
++        _mm_prefetch(a, _MM_HINT_T0);
++    }
++}
++
++// Q4_K / Q5_K: the 12 bytes of 6-bit scales and mins as the AVX2 code unpacks them (8 scales, then 8 mins, as int16)
++static inline __m256i kq512_scales_mins(const uint8_t * s12) {
++    const uint32_t kmask1 = 0x3f3f3f3f;
++    const uint32_t kmask2 = 0x0f0f0f0f;
++    const uint32_t kmask3 = 0x03030303;
++    uint32_t utmp[4];
++    memcpy(utmp, s12, 12);
++    utmp[3] = ((utmp[2] >> 4) & kmask2) | (((utmp[1] >> 6) & kmask3) << 4);
++    const uint32_t uaux = utmp[1] & kmask1;
++    utmp[1] = (utmp[2] & kmask2) | (((utmp[0] >> 6) & kmask3) << 4);
++    utmp[2] = uaux;
++    utmp[0] &= kmask1;
++    return _mm256_cvtepu8_epi16(_mm_set_epi32(utmp[3], utmp[2], utmp[1], utmp[0]));
++}
++
++// Q4_K / Q5_K mins against the activation's bsums: 4 int32 lanes, the AVX2 code's `prod`
++static inline __m128i kq512_mins_prod(const __m128i mins, const block_q8_K * y) {
++    const __m256i q8sums = _mm256_loadu_si256((const __m256i *) y->bsums);
++    const __m128i q8s = _mm_hadd_epi16(_mm256_extracti128_si256(q8sums, 0), _mm256_extracti128_si256(q8sums, 1));
++    return _mm_madd_epi16(mins, q8s);
++}
++
++// the int16 scales 2j (bytes 0-31) and 2j+1 (bytes 32-63) of a Q4_K / Q5_K block, from the 8 scales in sc128
++static inline __m512i kq512_scale_pair(const __m512i sc4, int j) {
++    const __m512i idx = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_set1_epi16((short) (((4*j + 1) << 8) | (4*j)))),
++                                           _mm256_set1_epi16((short) (((4*j + 3) << 8) | (4*j + 2))), 1);
++    return _mm512_shuffle_epi8(sc4, idx);
++}
++
++// the nibbles of a Q4_K / Q5_K block: zmm j = sub-block 2j (low nibbles of qs[32j..32j+31]) in bytes 0-31, sub-block 2j+1 (high nibbles) in bytes 32-63
++static inline void kq512_nibbles(const uint8_t * qs, __m512i w[4]) {
++    const __m512i m4 = _mm512_set1_epi8(0xF);
++    const __m512i a  = _mm512_loadu_si512((const void *) qs);
++    const __m512i b  = _mm512_loadu_si512((const void *) (qs + 64));
++    const __m512i la = _mm512_and_si512(a, m4);
++    const __m512i ha = _mm512_and_si512(_mm512_srli_epi16(a, 4), m4);
++    const __m512i lb = _mm512_and_si512(b, m4);
++    const __m512i hb = _mm512_and_si512(_mm512_srli_epi16(b, 4), m4);
++    w[0] = _mm512_shuffle_i64x2(la, ha, 0x44);
++    w[1] = _mm512_shuffle_i64x2(la, ha, 0xEE);
++    w[2] = _mm512_shuffle_i64x2(lb, hb, 0x44);
++    w[3] = _mm512_shuffle_i64x2(lb, hb, 0xEE);
++}
++
++static inline __attribute__((always_inline)) void kq512_q4_K(int nb, float * GGML_RESTRICT s, const block_q4_K * GGML_RESTRICT x,
++        const void * const * vy, const int nt, const char * pf_end, size_t pf) {
++    __m256 acc[GGML_CPU_KQ512_MAXT];
++    __m128 acc_m[GGML_CPU_KQ512_MAXT];
++    for (int t = 0; t < nt; ++t) {
++        acc[t]   = _mm256_setzero_ps();
++        acc_m[t] = _mm_setzero_ps();
++    }
++    for (int i = 0; i < nb; ++i) {
++        kq512_prefetch(&x[i], sizeof(block_q4_K), pf_end, pf);
++        const float xd    = GGML_CPU_FP16_TO_FP32(x[i].d);
++        const float xdmin = GGML_CPU_FP16_TO_FP32(x[i].dmin);
++        const __m256i mins_and_scales = kq512_scales_mins(x[i].scales);
++        const __m128i mins = _mm256_extracti128_si256(mins_and_scales, 1);
++        const __m512i sc4  = _mm512_broadcast_i32x4(_mm256_extracti128_si256(mins_and_scales, 0));
++        __m512i w[4], sc[4];
++        kq512_nibbles(x[i].qs, w);
++        for (int j = 0; j < 4; ++j) {
++            sc[j] = kq512_scale_pair(sc4, j);
++        }
++        for (int t = 0; t < nt; ++t) {
++            const block_q8_K * y = (const block_q8_K *) vy[t] + i;
++            const float d    =  y->d * xd;
++            const float dmin = -y->d * xdmin;
++            acc_m[t] = _mm_fmadd_ps(_mm_set1_ps(dmin), _mm_cvtepi32_ps(kq512_mins_prod(mins, y)), acc_m[t]);
++            __m512i sumi = _mm512_setzero_si512();
++            for (int j = 0; j < 4; ++j) {
++                const __m512i q8 = _mm512_loadu_si512((const void *) (y->qs + 64*j));
++                sumi = _mm512_add_epi32(sumi, _mm512_madd_epi16(sc[j], _mm512_maddubs_epi16(w[j], q8)));
++            }
++            acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(kq512_fold(sumi)), acc[t]);
++        }
++    }
++    for (int t = 0; t < nt; ++t) {
++        __m128 m = acc_m[t];
++        m = _mm_add_ps(m, _mm_movehl_ps(m, m));
++        m = _mm_add_ss(m, _mm_movehdup_ps(m));
++        s[t] = hsum_float_8(acc[t]) + _mm_cvtss_f32(m);
++    }
++}
++
++static inline __attribute__((always_inline)) void kq512_q5_K(int nb, float * GGML_RESTRICT s, const block_q5_K * GGML_RESTRICT x,
++        const void * const * vy, const int nt, const char * pf_end, size_t pf) {
++    const __m128i mzero   = _mm_setzero_si128();
++    const __m512i sixteen = _mm512_set1_epi8(16);
++    __m256 acc[GGML_CPU_KQ512_MAXT];
++    float summs[GGML_CPU_KQ512_MAXT];
++    for (int t = 0; t < nt; ++t) {
++        acc[t]   = _mm256_setzero_ps();
++        summs[t] = 0.f;
++    }
++    for (int i = 0; i < nb; ++i) {
++        kq512_prefetch(&x[i], sizeof(block_q5_K), pf_end, pf);
++        const float xd    = GGML_CPU_FP16_TO_FP32(x[i].d);
++        const float xdmin = GGML_CPU_FP16_TO_FP32(x[i].dmin);
++        const __m256i mins_and_scales = kq512_scales_mins(x[i].scales);
++        const __m128i mins = _mm256_extracti128_si256(mins_and_scales, 1);
++        const __m512i sc4  = _mm512_broadcast_i32x4(_mm256_extracti128_si256(mins_and_scales, 0));
++        const __m512i hb   = _mm512_broadcast_i64x4(_mm256_loadu_si256((const __m256i *) x[i].qh));
++        __m512i w[4], sc[4];
++        kq512_nibbles(x[i].qs, w);
++        for (int j = 0; j < 4; ++j) {
++            sc[j] = kq512_scale_pair(sc4, j);
++            // the AVX2 code's q5h: 16 where bit 2j (bytes 0-31) or 2j+1 (bytes 32-63) of qh is set
++            const __m512i bit = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_set1_epi8((char) (1u << (2*j)))),
++                                                   _mm256_set1_epi8((char) (1u << (2*j + 1))), 1);
++            w[j] = _mm512_mask_add_epi8(w[j], _mm512_test_epi8_mask(hb, bit), w[j], sixteen);
++        }
++        for (int t = 0; t < nt; ++t) {
++            const block_q8_K * y = (const block_q8_K *) vy[t] + i;
++            const float d    =  y->d * xd;
++            const float dmin = -y->d * xdmin;
++            const __m128i prod = kq512_mins_prod(mins, y);
++            const __m128i hsum = _mm_hadd_epi32(_mm_hadd_epi32(prod, mzero), mzero);
++            summs[t] += dmin * _mm_extract_epi32(hsum, 0);
++            __m512i sumi = _mm512_setzero_si512();
++            for (int j = 0; j < 4; ++j) {
++                const __m512i q8 = _mm512_loadu_si512((const void *) (y->qs + 64*j));
++                sumi = _mm512_add_epi32(sumi, _mm512_madd_epi16(sc[j], _mm512_maddubs_epi16(w[j], q8)));
++            }
++            acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(kq512_fold(sumi)), acc[t]);
++        }
++    }
++    for (int t = 0; t < nt; ++t) {
++        s[t] = hsum_float_8(acc[t]) + summs[t];
++    }
++}
++
++static inline __attribute__((always_inline)) void kq512_q6_K(int nb, float * GGML_RESTRICT s, const block_q6_K * GGML_RESTRICT x,
++        const void * const * vy, const int nt, const char * pf_end, size_t pf) {
++    const __m512i m15 = _mm512_set1_epi8(15);
++    const __m512i m48 = _mm512_set1_epi8(48);
++    __m256 acc[GGML_CPU_KQ512_MAXT];
++    for (int t = 0; t < nt; ++t) {
++        acc[t] = _mm256_setzero_ps();
++    }
++    for (int i = 0; i < nb; ++i) {
++        kq512_prefetch(&x[i], sizeof(block_q6_K), pf_end, pf);
++        const float xd = GGML_CPU_FP16_TO_FP32(x[i].d);
++        const __m128i scales    = _mm_loadu_si128((const __m128i *) x[i].scales);
++        const __m256i scales_16 = _mm256_cvtepi8_epi16(scales);
++        const __m256i scb       = _mm256_broadcastsi128_si256(scales);
++        // w[2j] = [q4_0 | q4_1] for q8[128j .. 128j+63], w[2j+1] = [q4_2 | q4_3] for q8[128j+64 .. 128j+127]; sc[q] = int8 scales 4q .. 4q+3 as int16
++        __m512i w[4], sc[4];
++        for (int q = 0; q < 4; ++q) {
++            const long long r = 0x0101010101010101LL;
++            const __m256i idx = _mm256_set_epi64x((4*q + 3)*r, (4*q + 2)*r, (4*q + 1)*r, (4*q)*r);
++            sc[q] = _mm512_cvtepi8_epi16(_mm256_shuffle_epi8(scb, idx));
++        }
++        for (int j = 0; j < 2; ++j) {
++            const __m512i l = _mm512_loadu_si512((const void *) (x[i].ql + 64*j));
++            const __m256i h = _mm256_loadu_si256((const __m256i *) (x[i].qh + 32*j));
++            // bits 4-5 of each weight: (h & 3) << 4 | (h & 12) << 2 for q4_0 | q4_1, h & 48 | (h & 192) >> 2 for q4_2 | q4_3
++            const __m512i h01 = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_slli_epi16(h, 4)), _mm256_slli_epi16(h, 2), 1);
++            const __m512i h23 = _mm512_inserti64x4(_mm512_castsi256_si512(h), _mm256_srli_epi16(h, 2), 1);
++            w[2*j + 0] = _mm512_or_si512(_mm512_and_si512(l, m15), _mm512_and_si512(h01, m48));
++            w[2*j + 1] = _mm512_or_si512(_mm512_and_si512(_mm512_srli_epi16(l, 4), m15), _mm512_and_si512(h23, m48));
++        }
++        for (int t = 0; t < nt; ++t) {
++            const block_q8_K * y = (const block_q8_K *) vy[t] + i;
++            const float d = y->d * xd;
++            const __m256i q8sums   = _mm256_loadu_si256((const __m256i *) y->bsums);
++            const __m256i q8sclsub = _mm256_slli_epi32(_mm256_madd_epi16(q8sums, scales_16), 5);
++            __m512i sumi = _mm512_setzero_si512();
++            for (int q = 0; q < 4; ++q) {
++                const __m512i q8 = _mm512_loadu_si512((const void *) (y->qs + 64*q));
++                sumi = _mm512_add_epi32(sumi, _mm512_madd_epi16(sc[q], _mm512_maddubs_epi16(w[q], q8)));
++            }
++            const __m256i sumi8 = _mm256_sub_epi32(kq512_fold(sumi), q8sclsub);
++            acc[t] = _mm256_fmadd_ps(_mm256_broadcast_ss(&d), _mm256_cvtepi32_ps(sumi8), acc[t]);
++        }
++    }
++    for (int t = 0; t < nt; ++t) {
++        s[t] = hsum_float_8(acc[t]);
++    }
++}
++
++// the same kernels with the integer part in ymm (AVX2 vectors, AVX-512BW/VL masked add for the Q5_K high bit): no 512-bit multiply, same bits
++static inline __attribute__((always_inline)) void kq256_q4_K(int nb, float * GGML_RESTRICT s, const block_q4_K * GGML_RESTRICT x,
++        const void * const * vy, const int nt, const char * pf_end, size_t pf) {
++    const __m256i m4 = _mm256_set1_epi8(0xF);
++    __m256 acc[GGML_CPU_KQ512_MAXT];
++    __m128 acc_m[GGML_CPU_KQ512_MAXT];
++    for (int t = 0; t < nt; ++t) {
++        acc[t]   = _mm256_setzero_ps();
++        acc_m[t] = _mm_setzero_ps();
++    }
++    for (int i = 0; i < nb; ++i) {
++        kq512_prefetch(&x[i], sizeof(block_q4_K), pf_end, pf);
++        const float xd    = GGML_CPU_FP16_TO_FP32(x[i].d);
++        const float xdmin = GGML_CPU_FP16_TO_FP32(x[i].dmin);
++        const __m256i mins_and_scales = kq512_scales_mins(x[i].scales);
++        const __m128i mins = _mm256_extracti128_si256(mins_and_scales, 1);
++        const __m128i sc128  = _mm256_extracti128_si256(mins_and_scales, 0);
++        const __m256i scales = MM256_SET_M128I(sc128, sc128);
++        __m256i scale_l[4], scale_h[4], q4l[4], q4h[4];
++        for (int j = 0; j < 4; ++j) {
++            scale_l[j] = _mm256_shuffle_epi8(scales, get_scale_shuffle_k4(2*j + 0));
++            scale_h[j] = _mm256_shuffle_epi8(scales, get_scale_shuffle_k4(2*j + 1));
++            const __m256i q4bits = _mm256_loadu_si256((const __m256i *) (x[i].qs + 32*j));
++            q4l[j] = _mm256_and_si256(q4bits, m4);
++            q4h[j] = _mm256_and_si256(_mm256_srli_epi16(q4bits, 4), m4);
++        }
++        for (int t = 0; t < nt; ++t) {
++            const block_q8_K * y = (const block_q8_K *) vy[t] + i;
++            const float d    =  y->d * xd;
++            const float dmin = -y->d * xdmin;
++            acc_m[t] = _mm_fmadd_ps(_mm_set1_ps(dmin), _mm_cvtepi32_ps(kq512_mins_prod(mins, y)), acc_m[t]);
++            __m256i sumi = _mm256_setzero_si256();
++            for (int j = 0; j < 4; ++j) {
++                const __m256i q8l = _mm256_loadu_si256((const __m256i *) (y->qs + 64*j));
++                const __m256i q8h = _mm256_loadu_si256((const __m256i *) (y->qs + 64*j + 32));
++                const __m256i p16l = _mm256_madd_epi16(scale_l[j], _mm256_maddubs_epi16(q4l[j], q8l));
++                const __m256i p16h = _mm256_madd_epi16(scale_h[j], _mm256_maddubs_epi16(q4h[j], q8h));
++                sumi = _mm256_add_epi32(sumi, _mm256_add_epi32(p16l, p16h));
++            }
++            acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(sumi), acc[t]);
++        }
++    }
++    for (int t = 0; t < nt; ++t) {
++        __m128 m = acc_m[t];
++        m = _mm_add_ps(m, _mm_movehl_ps(m, m));
++        m = _mm_add_ss(m, _mm_movehdup_ps(m));
++        s[t] = hsum_float_8(acc[t]) + _mm_cvtss_f32(m);
++    }
++}
++
++static inline __attribute__((always_inline)) void kq256_q5_K(int nb, float * GGML_RESTRICT s, const block_q5_K * GGML_RESTRICT x,
++        const void * const * vy, const int nt, const char * pf_end, size_t pf) {
++    const __m256i m4      = _mm256_set1_epi8(0xF);
++    const __m256i sixteen = _mm256_set1_epi8(16);
++    const __m128i mzero   = _mm_setzero_si128();
++    __m256 acc[GGML_CPU_KQ512_MAXT];
++    float summs[GGML_CPU_KQ512_MAXT];
++    for (int t = 0; t < nt; ++t) {
++        acc[t]   = _mm256_setzero_ps();
++        summs[t] = 0.f;
++    }
++    for (int i = 0; i < nb; ++i) {
++        kq512_prefetch(&x[i], sizeof(block_q5_K), pf_end, pf);
++        const float xd    = GGML_CPU_FP16_TO_FP32(x[i].d);
++        const float xdmin = GGML_CPU_FP16_TO_FP32(x[i].dmin);
++        const __m256i mins_and_scales = kq512_scales_mins(x[i].scales);
++        const __m128i mins = _mm256_extracti128_si256(mins_and_scales, 1);
++        const __m128i sc128  = _mm256_extracti128_si256(mins_and_scales, 0);
++        const __m256i scales = MM256_SET_M128I(sc128, sc128);
++        const __m256i hbits  = _mm256_loadu_si256((const __m256i *) x[i].qh);
++        __m256i w[8], sc[8];
++        for (int j = 0; j < 4; ++j) {
++            const __m256i q5bits = _mm256_loadu_si256((const __m256i *) (x[i].qs + 32*j));
++            const __m256i l0 = _mm256_and_si256(q5bits, m4);
++            const __m256i l1 = _mm256_and_si256(_mm256_srli_epi16(q5bits, 4), m4);
++            // the AVX2 code's q5h: 16 where bit 2j / 2j+1 of qh is set
++            w[2*j + 0] = _mm256_mask_add_epi8(l0, _mm256_test_epi8_mask(hbits, _mm256_set1_epi8((char) (1u << (2*j)))),     l0, sixteen);
++            w[2*j + 1] = _mm256_mask_add_epi8(l1, _mm256_test_epi8_mask(hbits, _mm256_set1_epi8((char) (1u << (2*j + 1)))), l1, sixteen);
++            sc[2*j + 0] = _mm256_shuffle_epi8(scales, get_scale_shuffle_k4(2*j + 0));
++            sc[2*j + 1] = _mm256_shuffle_epi8(scales, get_scale_shuffle_k4(2*j + 1));
++        }
++        for (int t = 0; t < nt; ++t) {
++            const block_q8_K * y = (const block_q8_K *) vy[t] + i;
++            const float d    =  y->d * xd;
++            const float dmin = -y->d * xdmin;
++            const __m128i prod = kq512_mins_prod(mins, y);
++            const __m128i hsum = _mm_hadd_epi32(_mm_hadd_epi32(prod, mzero), mzero);
++            summs[t] += dmin * _mm_extract_epi32(hsum, 0);
++            __m256i sumi = _mm256_setzero_si256();
++            for (int j = 0; j < 4; ++j) {
++                const __m256i q8_0 = _mm256_loadu_si256((const __m256i *) (y->qs + 64*j));
++                const __m256i q8_1 = _mm256_loadu_si256((const __m256i *) (y->qs + 64*j + 32));
++                const __m256i p16_0 = _mm256_madd_epi16(sc[2*j + 0], _mm256_maddubs_epi16(w[2*j + 0], q8_0));
++                const __m256i p16_1 = _mm256_madd_epi16(sc[2*j + 1], _mm256_maddubs_epi16(w[2*j + 1], q8_1));
++                sumi = _mm256_add_epi32(sumi, _mm256_add_epi32(p16_0, p16_1));
++            }
++            acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(sumi), acc[t]);
++        }
++    }
++    for (int t = 0; t < nt; ++t) {
++        s[t] = hsum_float_8(acc[t]) + summs[t];
++    }
++}
++
++static inline __attribute__((always_inline)) void kq256_q6_K(int nb, float * GGML_RESTRICT s, const block_q6_K * GGML_RESTRICT x,
++        const void * const * vy, const int nt, const char * pf_end, size_t pf) {
++    const __m256i m3  = _mm256_set1_epi8(3);
++    const __m256i m15 = _mm256_set1_epi8(15);
++    __m256 acc[GGML_CPU_KQ512_MAXT];
++    for (int t = 0; t < nt; ++t) {
++        acc[t] = _mm256_setzero_ps();
++    }
++    for (int i = 0; i < nb; ++i) {
++        kq512_prefetch(&x[i], sizeof(block_q6_K), pf_end, pf);
++        const float xd = GGML_CPU_FP16_TO_FP32(x[i].d);
++        const __m128i scales    = _mm_loadu_si128((const __m128i *) x[i].scales);
++        const __m256i scales_16 = _mm256_cvtepi8_epi16(scales);
++        __m256i w[8], sc[8];
++        for (int j = 0; j < 2; ++j) {
++            const __m256i q4bits1 = _mm256_loadu_si256((const __m256i *) (x[i].ql + 64*j));
++            const __m256i q4bits2 = _mm256_loadu_si256((const __m256i *) (x[i].ql + 64*j + 32));
++            const __m256i q4bitsH = _mm256_loadu_si256((const __m256i *) (x[i].qh + 32*j));
++            const __m256i q4h_0 = _mm256_slli_epi16(_mm256_and_si256(q4bitsH, m3), 4);
++            const __m256i q4h_1 = _mm256_slli_epi16(_mm256_and_si256(q4bitsH, _mm256_set1_epi8(12)), 2);
++            const __m256i q4h_2 = _mm256_and_si256(q4bitsH, _mm256_set1_epi8(48));
++            const __m256i q4h_3 = _mm256_srli_epi16(_mm256_and_si256(q4bitsH, _mm256_set1_epi8(-64)), 2);
++            w[4*j + 0] = _mm256_or_si256(_mm256_and_si256(q4bits1, m15), q4h_0);
++            w[4*j + 1] = _mm256_or_si256(_mm256_and_si256(q4bits2, m15), q4h_1);
++            w[4*j + 2] = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(q4bits1, 4), m15), q4h_2);
++            w[4*j + 3] = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(q4bits2, 4), m15), q4h_3);
++            for (int k = 0; k < 4; ++k) {
++                sc[4*j + k] = _mm256_cvtepi8_epi16(_mm_shuffle_epi8(scales, get_scale_shuffle(4*j + k)));
++            }
++        }
++        for (int t = 0; t < nt; ++t) {
++            const block_q8_K * y = (const block_q8_K *) vy[t] + i;
++            const float d = y->d * xd;
++            const __m256i q8sums   = _mm256_loadu_si256((const __m256i *) y->bsums);
++            const __m256i q8sclsub = _mm256_slli_epi32(_mm256_madd_epi16(q8sums, scales_16), 5);
++            __m256i sumi = _mm256_setzero_si256();
++            for (int j = 0; j < 2; ++j) {
++                const int8_t * q8 = y->qs + 128*j;
++                const __m256i p16_0 = _mm256_madd_epi16(sc[4*j + 0], _mm256_maddubs_epi16(w[4*j + 0], _mm256_loadu_si256((const __m256i *) (q8 +  0))));
++                const __m256i p16_1 = _mm256_madd_epi16(sc[4*j + 1], _mm256_maddubs_epi16(w[4*j + 1], _mm256_loadu_si256((const __m256i *) (q8 + 32))));
++                const __m256i p16_2 = _mm256_madd_epi16(sc[4*j + 2], _mm256_maddubs_epi16(w[4*j + 2], _mm256_loadu_si256((const __m256i *) (q8 + 64))));
++                const __m256i p16_3 = _mm256_madd_epi16(sc[4*j + 3], _mm256_maddubs_epi16(w[4*j + 3], _mm256_loadu_si256((const __m256i *) (q8 + 96))));
++                sumi = _mm256_add_epi32(sumi, _mm256_add_epi32(p16_0, p16_1));
++                sumi = _mm256_add_epi32(sumi, _mm256_add_epi32(p16_2, p16_3));
++            }
++            sumi = _mm256_sub_epi32(sumi, q8sclsub);
++            acc[t] = _mm256_fmadd_ps(_mm256_broadcast_ss(&d), _mm256_cvtepi32_ps(sumi), acc[t]);
++        }
++    }
++    for (int t = 0; t < nt; ++t) {
++        s[t] = hsum_float_8(acc[t]);
++    }
++}
++
++#define KQ512_DISPATCH(KERNEL, BLOCK)                                                                   \
++    const BLOCK * x = (const BLOCK *) vx;                                                               \
++    const int nb = n / QK_K;                                                                            \
++    switch (nt) {                                                                                       \
++        case 1:  KERNEL(nb, s, x, vy, 1, (const char *) pf_end, pf); break;                             \
++        case 2:  KERNEL(nb, s, x, vy, 2, (const char *) pf_end, pf); break;                             \
++        case 3:  KERNEL(nb, s, x, vy, 3, (const char *) pf_end, pf); break;                             \
++        case 4:  KERNEL(nb, s, x, vy, 4, (const char *) pf_end, pf); break;                             \
++        case 5:  KERNEL(nb, s, x, vy, 5, (const char *) pf_end, pf); break;                             \
++        case 6:  KERNEL(nb, s, x, vy, 6, (const char *) pf_end, pf); break;                             \
++        case 7:  KERNEL(nb, s, x, vy, 7, (const char *) pf_end, pf); break;                             \
++        default: KERNEL(nb, s, x, vy, 8, (const char *) pf_end, pf); break;                             \
++    }
++
++void ggml_vec_dot_q4_K_q8_K_kq512(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * const * vy, int nt, const void * pf_end, size_t pf) {
++    assert(n % QK_K == 0 && nt >= 1 && nt <= GGML_CPU_KQ512_MAXT);
++    KQ512_DISPATCH(kq512_q4_K, block_q4_K)
++}
++
++void ggml_vec_dot_q5_K_q8_K_kq512(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * const * vy, int nt, const void * pf_end, size_t pf) {
++    assert(n % QK_K == 0 && nt >= 1 && nt <= GGML_CPU_KQ512_MAXT);
++    KQ512_DISPATCH(kq512_q5_K, block_q5_K)
++}
++
++void ggml_vec_dot_q6_K_q8_K_kq512(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * const * vy, int nt, const void * pf_end, size_t pf) {
++    assert(n % QK_K == 0 && nt >= 1 && nt <= GGML_CPU_KQ512_MAXT);
++    KQ512_DISPATCH(kq512_q6_K, block_q6_K)
++}
++
++void ggml_vec_dot_q4_K_q8_K_kq256(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * const * vy, int nt, const void * pf_end, size_t pf) {
++    assert(n % QK_K == 0 && nt >= 1 && nt <= GGML_CPU_KQ512_MAXT);
++    KQ512_DISPATCH(kq256_q4_K, block_q4_K)
++}
++
++void ggml_vec_dot_q5_K_q8_K_kq256(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * const * vy, int nt, const void * pf_end, size_t pf) {
++    assert(n % QK_K == 0 && nt >= 1 && nt <= GGML_CPU_KQ512_MAXT);
++    KQ512_DISPATCH(kq256_q5_K, block_q5_K)
++}
++
++void ggml_vec_dot_q6_K_q8_K_kq256(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * const * vy, int nt, const void * pf_end, size_t pf) {
++    assert(n % QK_K == 0 && nt >= 1 && nt <= GGML_CPU_KQ512_MAXT);
++    KQ512_DISPATCH(kq256_q6_K, block_q6_K)
++}
++
++#undef KQ512_DISPATCH
++
++ggml_vec_dot_kq512_t ggml_vec_dot_kq512_get(enum ggml_type type, int width) {
++    switch (type) {
++        case GGML_TYPE_Q4_K: return width == 256 ? ggml_vec_dot_q4_K_q8_K_kq256 : ggml_vec_dot_q4_K_q8_K_kq512;
++        case GGML_TYPE_Q5_K: return width == 256 ? ggml_vec_dot_q5_K_q8_K_kq256 : ggml_vec_dot_q5_K_q8_K_kq512;
++        case GGML_TYPE_Q6_K: return width == 256 ? ggml_vec_dot_q6_K_q8_K_kq256 : ggml_vec_dot_q6_K_q8_K_kq512;
++        default:             return NULL;
++    }
++}
++
++// true if the kernel matches the AVX2 dot bit for bit on pseudo-random rows (2 and 8 blocks, 1 to 8 tokens, three activation scales)
++bool ggml_vec_dot_kq512_check(enum ggml_type type, int width) {
++    const ggml_vec_dot_kq512_t kq = ggml_vec_dot_kq512_get(type, width);
++    if (kq == NULL) {
++        return false;
++    }
++    enum { NMAX = 8*QK_K, NT = GGML_CPU_KQ512_MAXT, NROWS = 6 };
++    float * f = (float *) malloc(NMAX * sizeof(float));
++    void * w  = malloc(ggml_row_size(type, NMAX));
++    block_q8_K * y = (block_q8_K *) malloc(NT * (NMAX/QK_K) * sizeof(block_q8_K));
++    if (f == NULL || w == NULL || y == NULL) {
++        free(f); free(w); free(y);
++        return false;
++    }
++    uint64_t state = 0x9E3779B97F4A7C15ULL ^ (uint64_t) type;
++    #define KQ512_RAND() (state = state * 6364136223846793005ULL + 1442695040888963407ULL, (float) ((int64_t) (state >> 33) - (1LL << 30)) / (float) (1LL << 30))
++    bool ok = true;
++    for (int rep = 0; rep < NROWS && ok; ++rep) {
++        const int n = (rep % 2 == 0) ? 2*QK_K : NMAX;
++        const float scale = rep < 2 ? 1.0f : (rep < 4 ? 40.0f : 0.02f);
++        for (int t = 0; t < NT; ++t) {
++            for (int k = 0; k < n; ++k) {
++                f[k] = scale * KQ512_RAND() * (1.0f + 3.0f * (k % 7 == 0));
++            }
++            quantize_row_q8_K_ref(f, y + t*(n/QK_K), n);
++        }
++        for (int k = 0; k < n; ++k) {
++            f[k] = KQ512_RAND() * (k % 5 == 0 ? 4.0f : 1.0f);
++        }
++        switch (type) {
++            case GGML_TYPE_Q4_K: quantize_row_q4_K_ref(f, (block_q4_K *) w, n); break;
++            case GGML_TYPE_Q5_K: quantize_row_q5_K_ref(f, (block_q5_K *) w, n); break;
++            default:             quantize_row_q6_K_ref(f, (block_q6_K *) w, n); break;
++        }
++        const void * vy[NT];
++        for (int t = 0; t < NT; ++t) {
++            vy[t] = y + t*(n/QK_K);
++        }
++        for (int nt = 1; nt <= NT && ok; ++nt) {
++            float got[NT], ref[NT];
++            kq(n, got, w, vy, nt, (const char *) w + ggml_row_size(type, n), 64);
++            for (int t = 0; t < nt; ++t) {
++                switch (type) {
++                    case GGML_TYPE_Q4_K: ggml_vec_dot_q4_K_q8_K(n, &ref[t], 0, w, 0, vy[t], 0, 1); break;
++                    case GGML_TYPE_Q5_K: ggml_vec_dot_q5_K_q8_K(n, &ref[t], 0, w, 0, vy[t], 0, 1); break;
++                    default:             ggml_vec_dot_q6_K_q8_K(n, &ref[t], 0, w, 0, vy[t], 0, 1); break;
++                }
++            }
++            ok = memcmp(got, ref, nt*sizeof(float)) == 0;
++        }
++    }
++    #undef KQ512_RAND
++    free(f); free(w); free(y);
++    return ok;
++}
++#endif // GGML_CPU_KQ512
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
+index 56943f0cd..adfa7aa0e 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -1635,6 +1635,95 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
+     }
+ }
+ 
++#if defined(GGML_CPU_KQ512)
++// MUL_MAT_ID vec_dot path for Q4_K/Q5_K/Q6_K on AVX-512 (NULL = stock loop); a type is enabled only if ggml_vec_dot_kq512_check() passes
++// env: GGML_CPU_KQ512=0 (stock loop), GGML_CPU_KQ512_WIDTH=256|512 (default 256), GGML_CPU_KQ512_PREFETCH=<bytes> (default 4096, 0 = off)
++static ggml_vec_dot_kq512_t ggml_cpu_kq512[GGML_TYPE_COUNT];
++static size_t ggml_cpu_kq512_pf = 4096;
++
++static void ggml_cpu_kq512_init(void) {
++    const char * env = getenv("GGML_CPU_KQ512");
++    if (env != NULL && atoi(env) == 0) {
++        GGML_LOG_INFO("%s: GGML_CPU_KQ512=0: the stock vec_dot loop for the K-quant experts\n", __func__);
++        return;
++    }
++    const char * pf = getenv("GGML_CPU_KQ512_PREFETCH");
++    if (pf != NULL) {
++        const long v = atol(pf);
++        ggml_cpu_kq512_pf = v <= 0 ? 0 : (size_t) MIN(v, 65536);
++    }
++    const char * w = getenv("GGML_CPU_KQ512_WIDTH");
++    const int width = (w != NULL && atoi(w) == 512) ? 512 : 256;
++    const enum ggml_type types[] = { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K };
++    for (size_t i = 0; i < sizeof(types)/sizeof(types[0]); ++i) {
++        if (ggml_vec_dot_kq512_check(types[i], width)) {
++            ggml_cpu_kq512[types[i]] = ggml_vec_dot_kq512_get(types[i], width);
++        } else {
++            GGML_LOG_WARN("%s: the AVX-512 %s dot (width %d) differs from the AVX2 one: %s keeps the stock loop\n", __func__,
++                    ggml_type_name(types[i]), width, ggml_type_name(types[i]));
++        }
++    }
++    GGML_LOG_INFO("%s: MUL_MAT_ID K-quant experts on AVX-512: Q4_K %s, Q5_K %s, Q6_K %s, width %d, prefetch %zu bytes\n", __func__,
++            ggml_cpu_kq512[GGML_TYPE_Q4_K] ? "on" : "off", ggml_cpu_kq512[GGML_TYPE_Q5_K] ? "on" : "off",
++            ggml_cpu_kq512[GGML_TYPE_Q6_K] ? "on" : "off", width, ggml_cpu_kq512_pf);
++}
++
++// same result as ggml_compute_forward_mul_mat_id_one_chunk, but each weight row is read once for up to GGML_CPU_KQ512_MAXT tokens
++static void ggml_compute_forward_mul_mat_id_one_chunk_kq512(
++    ggml_vec_dot_kq512_t kq,
++    struct ggml_tensor * dst,
++    const struct ggml_tensor * src0,
++    const struct ggml_tensor * src1,
++    const struct ggml_tensor * ids,
++    const int64_t cur_a,
++    const int64_t ir0_start,
++    const int64_t ir0_end,
++    const int64_t ir1_start,
++    const int64_t ir1_end,
++    const char * src0_cur,
++    const struct mmid_row_mapping * matrix_rows,
++    const size_t row_size,
++    const bool src1_cont,
++    const void * wdata) {
++
++    GGML_TENSOR_BINARY_OP_LOCALS
++
++    enum ggml_type const vec_dot_type = type_traits_cpu[src0->type].vec_dot_type;
++
++    const char * pf_end = src0_cur + ir0_end*nb01;
++
++    for (int64_t t0 = ir1_start; t0 < ir1_end; t0 += GGML_CPU_KQ512_MAXT) {
++        const int nt = (int) MIN(GGML_CPU_KQ512_MAXT, ir1_end - t0);
++
++        const void * cols[GGML_CPU_KQ512_MAXT];
++        float      * dsts[GGML_CPU_KQ512_MAXT];
++
++        for (int t = 0; t < nt; ++t) {
++            const struct mmid_row_mapping row_mapping = MMID_MATRIX_ROW(cur_a, t0 + t);
++
++            const int     id  = row_mapping.i1; // selected expert index
++            const int64_t i11 = id % ne11;
++            const int64_t i12 = row_mapping.i2; // row index in src1
++
++            // as in ggml_compute_forward_mul_mat_id_one_chunk
++            cols[t] = (const char *) wdata +
++                (src1_cont || src1->type != vec_dot_type
++                ? (i11      + i12*ne11)*row_size
++                : (i11*nb11 + i12*nb12));
++            dsts[t] = (float *) ((char *) dst->data + (id*nb1 + i12*nb2));
++        }
++
++        for (int64_t ir0 = ir0_start; ir0 < ir0_end; ++ir0) {
++            float tmp[GGML_CPU_KQ512_MAXT];
++            kq(ne00, tmp, src0_cur + ir0*nb01, cols, nt, pf_end, ggml_cpu_kq512_pf);
++            for (int t = 0; t < nt; ++t) {
++                dsts[t][ir0] = tmp[t];
++            }
++        }
++    }
++}
++#endif // GGML_CPU_KQ512
++
+ static void * incr_ptr_aligned(void ** p, size_t size, size_t align) {
+ 
+     void * ptr = *p;
+@@ -1710,6 +1799,10 @@ static void ggml_compute_forward_mul_mat_id(
+     enum ggml_type    const vec_dot_type = type_traits_cpu[type].vec_dot_type;
+     ggml_from_float_t const from_float   = type_traits_cpu[vec_dot_type].from_float;
+ 
++#if defined(GGML_CPU_KQ512)
++    ggml_vec_dot_kq512_t const kq512 = params->use_ref ? NULL : ggml_cpu_kq512[type];
++#endif
++
+     // TODO: a more efficient F16 x F16 path can be used here if ggml_prec_get_src(dst, 1) allows converting src1 to F16
+     //       the code needs to be refactored to enable this (src1 is currently converted based on vec_dot_type alone)
+ 
+@@ -1871,6 +1964,15 @@ static void ggml_compute_forward_mul_mat_id(
+             const int64_t ir1_start = dr1 * ith1;
+             const int64_t ir1_end = MIN(ir1_start + dr1, nr1);
+ 
++#if defined(GGML_CPU_KQ512)
++            if (kq512 != NULL) {
++                ggml_compute_forward_mul_mat_id_one_chunk_kq512(
++                    kq512, dst, src0, src1, ids, cur_a,
++                    ir0_start, ir0_end, ir1_start, ir1_end,
++                    src0_cur, matrix_rows, row_size, src1_cont, wdata
++                );
++            } else
++#endif
+             ggml_compute_forward_mul_mat_id_one_chunk(
+                 dst, src0, src1, ids, cur_a,
+                 ir0_start, ir0_end, ir1_start, ir1_end,
+@@ -4093,6 +4195,10 @@ void ggml_cpu_init(void) {
+             ggml_cpu_disable_fusion = (env != NULL && atoi(env) == 1);
+         }
+ 
++#if defined(GGML_CPU_KQ512)
++        ggml_cpu_kq512_init();
++#endif
++
+         is_first_call = false;
+     }
+ 
+diff --git a/ggml/src/ggml-cpu/quants.h b/ggml/src/ggml-cpu/quants.h
+index 2459b768d..d4563fcfc 100644
+--- a/ggml/src/ggml-cpu/quants.h
++++ b/ggml/src/ggml-cpu/quants.h
+@@ -70,6 +70,22 @@ void ggml_vec_dot_iq4_nl_q8_0 (int n, float * GGML_RESTRICT s, size_t bs, const
+ void ggml_vec_dot_iq4_xs_q8_K (int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
+ void ggml_vec_dot_iq3_s_q8_K  (int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
+ 
++// x86 AVX-512 F/BW/DQ/VL: one Q4_K/Q5_K/Q6_K row against nt Q8_K rows, bit-identical to ggml_vec_dot_qX_K_q8_K; used by MUL_MAT_ID
++#if defined(__x86_64__) && defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512DQ__) && defined(__AVX512VL__) && defined(__FMA__)
++#define GGML_CPU_KQ512 1
++#define GGML_CPU_KQ512_MAXT 8
++typedef void (*ggml_vec_dot_kq512_t)(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * const * vy, int nt, const void * pf_end, size_t pf);
++void ggml_vec_dot_q4_K_q8_K_kq512(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * const * vy, int nt, const void * pf_end, size_t pf);
++void ggml_vec_dot_q5_K_q8_K_kq512(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * const * vy, int nt, const void * pf_end, size_t pf);
++void ggml_vec_dot_q6_K_q8_K_kq512(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * const * vy, int nt, const void * pf_end, size_t pf);
++// the same in 256-bit registers (AVX2 forms, AVX-512BW/VL masked adds): no 512-bit multiply, the same bits
++void ggml_vec_dot_q4_K_q8_K_kq256(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * const * vy, int nt, const void * pf_end, size_t pf);
++void ggml_vec_dot_q5_K_q8_K_kq256(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * const * vy, int nt, const void * pf_end, size_t pf);
++void ggml_vec_dot_q6_K_q8_K_kq256(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * const * vy, int nt, const void * pf_end, size_t pf);
++ggml_vec_dot_kq512_t ggml_vec_dot_kq512_get(enum ggml_type type, int width);
++bool ggml_vec_dot_kq512_check(enum ggml_type type, int width);
++#endif
++
+ // Generic implementation
+ void quantize_row_q8_0_generic(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t k);
+ void quantize_row_q8_1_generic(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t k);
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 656eaa7db..3348e9bda 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -14115,6 +14115,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     test_cases.emplace_back(new test_mul_mat_pos(GGML_TYPE_Q5_K, GGML_TYPE_F32, 1000, 13, 4608, {1, 1}, {1, 1}));
+     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 6170, 13, 4608, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true));
+     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 1000, 21, 4608, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true));
++    // MUL_MAT_ID with 1-8 tokens per expert for the K-quants (CPU AVX-512 vec_dot path)
++    for (ggml_type type_a : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
++        for (int64_t n : {1, 3, 8}) {
++            test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 8, 2, false, 64, n, 512));
++        }
++        test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 4, 4, false, 64, 5, 2048));
++    }
+     // CUDA few-row MMQ for MUL_MAT_ID: strided experts, more than 32 experts
+     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32,  16, 4, true,  72, 13, 2048, 80));
+     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 128, 8, false, 72, 16, 2048));
+-- 
+2.56.0
+

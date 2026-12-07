@@ -1,0 +1,253 @@
+From a9730237156d622a99186919ab942675d9ef12d8 Mon Sep 17 00:00:00 2001
+From: "lomo.dev" <14312984+lomolabs@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 20:31:17 +0100
+Subject: [PATCH] server : end only the slot that cannot fit when the KV cache
+ is full with drafts
+
+A sub-batch of the KV-full retry no longer ends inside a slot's draft
+group (#24840). When the smallest sub-batch does not fit, only the slot
+that owns it gets the context size error and the other slots continue.
+---
+ tools/server/server-context.cpp             | 110 +++++++++++++++++---
+ tools/server/tests/unit/test_speculative.py |  58 +++++++++++
+ 2 files changed, 154 insertions(+), 14 deletions(-)
+
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 85eb49e13..5e5a0f34a 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -232,6 +232,22 @@ struct server_batch {
+         tokens.resize(n);
+     }
+ 
++    // remove the entries of slot id_slot from index off on; returns the new index of each entry, indexed by old index - off (-1 = removed)
++    std::vector<int32_t> erase_slot_from(int32_t off, int32_t id_slot) {
++        GGML_ASSERT(off >= 0 && off <= size());
++        std::vector<int32_t> idx(size() - off, -1);
++        int32_t n = off;
++        for (int32_t i = off; i < size(); i++) {
++            if (tokens[i].id_slot == id_slot) {
++                continue;
++            }
++            idx[i - off] = n;
++            tokens[n++] = tokens[i];
++        }
++        tokens.resize(n);
++        return idx;
++    }
++
+     void set_output(int32_t idx, bool output) {
+         GGML_ASSERT(idx >= 0 && idx < (int32_t)tokens.size());
+         tokens[idx].output = output;
+@@ -3627,13 +3643,15 @@ private:
+         int32_t off_next = 0;
+         int32_t n_batch = llama_n_batch(ctx_tgt);
+         for (int32_t off = 0; off < batch.size(); off = off_next) {
+-            const int32_t n_tokens = std::min(n_batch, batch.size() - off);
++            const int32_t n_tokens = sub_batch_size(off, std::min(n_batch, batch.size() - off));
++            // decode() cannot retry the smallest sub-batch with a smaller size
++            const bool    is_unit  = n_tokens <= sub_batch_size(off, 1);
+             try {
+                 scoped_timer t(t_decode, n_decode);
+                 // TODO @ngxson : maybe handle n_batch == 1 here instead of inside decode()
+ 
+                 batch.render(off, n_tokens);
+-                bool ok = decode(n_batch, off);
++                bool ok = decode(n_batch, off, is_unit);
+ #ifdef DEBUG_TIMINGS
+                 llama_synchronize(ctx_tgt);
+ #endif
+@@ -4629,9 +4647,62 @@ private:
+         return true;
+     }
+ 
+-    // returns true = success ; false = retry with smaller batch size
++    // a sub-batch must not end inside a speculative group: the sampled token and its drafts need the logits of one decode (#24840)
++    // the end moves to the group start, or to the group end when the group starts at off
++    int32_t sub_batch_size(int32_t off, int32_t n_tokens) const {
++        const int32_t end = off + n_tokens;
++        for (const auto & slot : slots) {
++            if (slot.spec_i_batch.empty()) {
++                continue;
++            }
++            const int32_t beg_group = slot.spec_i_batch.front();
++            const int32_t end_group = slot.spec_i_batch.back() + 1;
++            if (beg_group < end && end < end_group) {
++                return beg_group > off ? beg_group - off : end_group - off;
++            }
++        }
++        return n_tokens;
++    }
++
++    // no room for the smallest sub-batch at off: end only the slot that owns it and keep the other slots
++    // returns false if the slot cannot end alone (parent or child task)
++    bool end_slot_no_memory(int32_t off) {
++        server_slot * slot = get_slot_by_id(batch.tokens[off].id_slot);
++        if (slot == nullptr || !slot->is_processing() || slot->task->is_parent() || slot->task->is_child()) {
++            return false;
++        }
++
++        // the entries of the other slots move down, so update their batch indices
++        const std::vector<int32_t> idx = batch.erase_slot_from(off, slot->id);
++        auto reindex = [&](int32_t & i) {
++            if (i >= off && i - off < (int32_t) idx.size() && idx[i - off] >= 0) {
++                i = idx[i - off];
++            }
++        };
++        for (auto & other : slots) {
++            if (&other == slot || !other.is_processing()) {
++                continue;
++            }
++            reindex(other.i_batch);
++            for (auto & i : other.spec_i_batch) {
++                reindex(i);
++            }
++        }
++        slot->i_batch = -1;
++
++        SLT_WRN(*slot, "no room in the KV cache for this slot, ending it alone, off = %d, n_tokens = %d\n", off, slot->prompt.n_tokens());
++        send_error(*slot, "Context size has been exceeded.");
++        slot->release();
++
++        // the cache may hold part of this iteration's tokens, clear it (this also frees the cells)
++        slot->prompt_clear();
++
++        return true;
++    }
++
++    // returns true = success ; false = retry with smaller batch size, or retry after the slot at off has ended
+     // throw std::runtime_error on fatal error
+-    bool decode(int32_t & n_batch, int32_t off) {
++    bool decode(int32_t & n_batch, int32_t off, bool is_unit) {
+         SRV_DBG("n_batch (effective) = %d, off = %d\n", n_batch, off);
+ 
+         metrics_pre_decode();
+@@ -4676,9 +4747,16 @@ private:
+             {
+                 std::string err;
+ 
+-                if (n_batch == 1 && ret == 1) {
+-                    // TODO: try to terminate only the largest active slot/sequence and continue with the rest
+-                    //       need to remove the tokens from the current batch too
++                if (ret == 1 && is_unit) {
++                    // the smallest sub-batch does not fit: purge an idle slot, else end only the slot that owns it
++                    if (try_clear_idle_slots()) {
++                        SRV_WRN("failed to find free space in the KV cache, retrying after purging an idle slot, off = %d, n_batch = %d, ret = %d\n", off, n_batch, ret);
++                        return false;
++                    }
++                    if (end_slot_no_memory(off)) {
++                        n_batch = llama_n_batch(ctx_tgt);
++                        return false;
++                    }
+                     err = "Context size has been exceeded.";
+                 }
+ 
+@@ -4776,13 +4854,12 @@ private:
+             return idx >= off && idx < off + n_batch_tokens;
+         };
+ 
+-        // TODO @ngxson : it's tricky to make sub-batch compatible with common_sampler_sample_and_accept_n,
+-        // so for now we will throw an error in this case: https://github.com/ggml-org/llama.cpp/issues/24840
++        // sub_batch_size() never splits a speculative group; a group outside this sub-batch is verified with its own sub-batch
+         iterate(slots, [&](server_slot & slot) {
+-            for (auto & i : slot.spec_i_batch) {
+-                if (!is_inside_view(i)) {
+-                    throw std::runtime_error(string_format("speculative batch index %d is not inside the current sub-batch [%d, %d)", i, off, off + n_batch_tokens));
+-                }
++            if (!slot.spec_i_batch.empty() &&
++                    is_inside_view(slot.spec_i_batch.front()) != is_inside_view(slot.spec_i_batch.back())) {
++                throw std::runtime_error(string_format("speculative batch indices [%d, %d] are split by the current sub-batch [%d, %d)",
++                            slot.spec_i_batch.front(), slot.spec_i_batch.back(), off, off + n_batch_tokens));
+             }
+         });
+ 
+@@ -4893,7 +4970,7 @@ private:
+         // speculative decoding - main model sample and accept
+         iterate(slots, [&](server_slot & slot) {
+             if (slot.state != SLOT_STATE_GENERATING || !slot.can_speculate() ||
+-                    slot.spec_draft.empty() || slot.spec_i_batch.empty()) {
++                    slot.spec_draft.empty() || slot.spec_i_batch.empty() || !is_inside_view(slot.spec_i_batch.front())) {
+                 return;
+             }
+ 
+@@ -4905,6 +4982,11 @@ private:
+             // batch indices of the draft tokens, used to get the token probabilities below
+             auto spec_i_batch = std::move(slot.spec_i_batch);
+ 
++            // shifted according to the current sub-batch
++            for (auto & i : spec_i_batch) {
++                i -= off;
++            }
++
+             // verify and try to accept the draft
+             {
+                 common_sampler_ptr smpl_save(common_sampler_clone(slot.smpl.get()));
+diff --git a/tools/server/tests/unit/test_speculative.py b/tools/server/tests/unit/test_speculative.py
+index 82e97f5d0..d5c4e42f3 100644
+--- a/tools/server/tests/unit/test_speculative.py
++++ b/tools/server/tests/unit/test_speculative.py
+@@ -283,3 +283,61 @@ def test_mtp_draft_matches_target():
+     assert res.status_code == 200
+     assert res.body["timings"]["draft_n"] > 0
+     assert res.body["tokens"] == tokens_no_draft
++
++
++def test_kv_full_with_drafts_ends_one_slot():
++    # two slots share a unified KV cache that fills during generation (each request fits alone);
++    # only the slot that cannot fit gets the context size error, the other one must finish (#24840)
++    global server
++    server.n_ctx = 256
++    server.n_slots = 2
++    server.kv_unified = True
++    server.start()
++    tasks = []
++    for word in ["Hello ", "World "]:
++        tasks.append((server.make_request, ("POST", "/completion", {
++            "prompt": word * 60,
++            "temperature": 0.0,
++            "top_k": 1,
++            "n_predict": 150,
++            "ignore_eos": True,
++            "speculative.p_min": 0.0,
++        })))
++    results = parallel_function_calls(tasks)
++    ok = [res for res in results if res.status_code == 200]
++    failed = [res for res in results if res.status_code != 200]
++    assert len(ok) == 1 and len(failed) == 1
++    assert ok[0].body["tokens_predicted"] == 150
++    assert ok[0].body["timings"]["draft_n"] > 0
++    assert "Context size has been exceeded" in failed[0].body["error"]["message"]
++    # the ended slot is usable again
++    res = server.make_request("POST", "/completion", data={
++        "prompt": "I believe the meaning of life is",
++        "temperature": 0.0,
++        "top_k": 1,
++    })
++    assert res.status_code == 200
++
++
++def test_kv_full_with_drafts_prompts_do_not_fit_together():
++    # two prompts that fit alone but not together: one request is served in full, the other one gets the context size error
++    global server
++    server.n_ctx = 256
++    server.n_slots = 2
++    server.kv_unified = True
++    server.start()
++    tasks = []
++    for word in ["Hello ", "World "]:
++        tasks.append((server.make_request, ("POST", "/completion", {
++            "prompt": word * 150,
++            "temperature": 0.0,
++            "top_k": 1,
++            "n_predict": 60,
++            "ignore_eos": True,
++        })))
++    results = parallel_function_calls(tasks)
++    ok = [res for res in results if res.status_code == 200]
++    failed = [res for res in results if res.status_code != 200]
++    assert len(ok) == 1 and len(failed) == 1
++    assert ok[0].body["tokens_predicted"] == 60
++    assert "Context size has been exceeded" in failed[0].body["error"]["message"]
+-- 
+2.56.0
+

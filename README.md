@@ -11,6 +11,8 @@ serving on a two-socket workstation, measured against llama.cpp.
 
 **This branch, `qwen4`, adds Qwen4-35B-A3B:** hyper-connections, the n-gram embedding table, QSA sparse attention and
 the model's own MTP drafts, measured against llama.cpp on an RTX 3090 and an RTX 3060. See [docs/QWEN4.md](docs/QWEN4.md).
+Our llama.cpp patches and settings for the same model, with their tests and numbers, are in
+[patches/llama.cpp](patches/llama.cpp/).
 
 **Strata engine + Lamina fork + [67 engine patches](docs/PATCHES.md) + Linux performance tuning.** Each patch is one commit, and
 [docs/PATCHES.md](docs/PATCHES.md) lists them all by area, with links; the report measures what they do.

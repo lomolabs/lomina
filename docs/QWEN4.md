@@ -78,7 +78,8 @@ on timing). On both GPUs every expert is in VRAM and repeated temperature-0 answ
 
 Measured with every change in this branch up to and including "QSA decode selection on the whole GPU" below, against
 llama.cpp 59b716523 with two small patches of ours (a server fix for a full K/V cache with MTP drafts, and AVX-512BW
-dot kernels for Q4_K, Q5_K and Q6_K experts; not part of Lomina). Same host for both. One GPU per server; the experts
+dot kernels for Q4_K, Q5_K and Q6_K experts; not part of Lomina, see
+[patches/llama.cpp](../patches/llama.cpp/)). Same host for both. One GPU per server; the experts
 that do not fit in VRAM run on the CPU. Median of 3, tok/s. The first number is what the client sees, prompt reading
 and latency included; the engine's own decode rate is in parentheses.
 
