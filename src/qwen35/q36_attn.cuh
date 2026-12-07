@@ -29,6 +29,17 @@ constexpr int kHD = 256;     // the head size
 constexpr int kBc = 32;      // cells a tile
 constexpr int kRows = 64;    // query rows a block
 
+// The pooled (paged) K / V cache: the sessions of an engine share one pool per layer, in pages of kPageCells cells; a
+// session's page table (device int32, one entry per logical page) maps its logical cell c to the physical cell
+// pg[c >> kPageShift] * kPageCells + (c & (kPageCells - 1)) of the pool.  A tile (32 cells, 32-aligned) never crosses a
+// page, so only the address of its first cell changes.
+constexpr int kPageShift = 8;
+constexpr int kPageCells = 1 << kPageShift;
+static_assert(kPageCells % kBc == 0, "a tile never crosses a page");
+__device__ __forceinline__ size_t page_cell(const int32_t* pg, int c) {
+    return (size_t) pg[c >> kPageShift] * kPageCells + (size_t) (c & (kPageCells - 1));
+}
+
 __device__ __forceinline__ void mma16816(float (&d)[4], const unsigned (&a)[4], unsigned b0, unsigned b1) {
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
                  "{%0,%1,%2,%3};\n"
@@ -96,16 +107,18 @@ __device__ __forceinline__ void q8_store(__half* dst, const Q8Stage& s) {
 // QSA tile skip: the block's tiles that any of its tokens selects, in order, after FaSmem (2 bytes a tile of the context)
 inline size_t fa_skip_bytes(int ctx) { return (size_t) ((ctx + kBc - 1) / kBc) * sizeof(uint16_t); }
 
-/// A prompt chunk's attention: T tokens at positions p0 + t, the cache (FP16, [HKV][ctx][256], or q8_0 rows with Q8)
-/// holding every cell up to p0 + T - 1, queries q and gates [T][H][256] (FP32).  grid (ceil(T / (64 / G)), HKV), block
-/// 256, shared sizeof(FaSmem) (+ fa_skip_bytes(ctx) with skip).  With Q8 the next tile waits in registers through the
-/// current one's products.  QSA (sel): a cell counts only where the row's selection has its bit.  skip: the block walks
-/// only the tiles at least one of its tokens selects (a tile is one 32-bit word of the selection); a tile no row sees
-/// leaves the running max, sum and output exactly as they were (scale 1, probabilities 0), so the result is the same.
+/// A prompt chunk's attention: T tokens at positions p0 + t, the cache (the layer's pool: FP16, [HKV][stride][256], or
+/// q8_0 rows with Q8; the session's cells through its page table pg) holding every cell up to p0 + T - 1, queries q and
+/// gates [T][H][256] (FP32).  grid (ceil(T / (64 / G)), HKV), block 256, shared sizeof(FaSmem) (+ fa_skip_bytes(ctx)
+/// with skip).  With Q8 the next tile waits in registers through the current one's products.  QSA (sel): a cell counts
+/// only where the row's selection has its bit.  skip: the block walks only the tiles at least one of its tokens selects
+/// (a tile is one 32-bit word of the selection); a tile no row sees leaves the running max, sum and output exactly as
+/// they were (scale 1, probabilities 0), so the result is the same.
 template <int G, bool Q8>
 __global__ void __launch_bounds__(256) k_fa_prompt(const float* __restrict__ q, const __half* __restrict__ kc,
                                                    const __half* __restrict__ vc, const float* __restrict__ gate,
-                                                   float* __restrict__ out, int T, int H, int ctx, int p0, float scale,
+                                                   float* __restrict__ out, int T, int H, int stride, int p0, float scale,
+                                                   const int32_t* __restrict__ pg,
                                                    const uint32_t* __restrict__ sel = nullptr, int sel_words = 0,
                                                    bool skip = false) {
     constexpr int TT = kRows / G;   // tokens a block
@@ -166,10 +179,11 @@ __global__ void __launch_bounds__(256) k_fa_prompt(const float* __restrict__ q, 
         n_tiles = done;
     }
     auto tile_of = [&](int i) { return lst ? (int) act[i] : i; };
-    const __half* kh = kc + (size_t) kvh * ctx * kHD;
-    const __half* vh = vc + (size_t) kvh * ctx * kHD;
-    const uint8_t* kq = reinterpret_cast<const uint8_t*>(kc) + (size_t) kvh * ctx * kQ8Row;
-    const uint8_t* vq = reinterpret_cast<const uint8_t*>(vc) + (size_t) kvh * ctx * kQ8Row;
+    // the KV head's rows of the pool; a tile's (logical) first cell b at its physical cell page_cell(pg, b)
+    const __half* kh = kc + (size_t) kvh * stride * kHD;
+    const __half* vh = vc + (size_t) kvh * stride * kHD;
+    const uint8_t* kq = reinterpret_cast<const uint8_t*>(kc) + (size_t) kvh * stride * kQ8Row;
+    const uint8_t* vq = reinterpret_cast<const uint8_t*>(vc) + (size_t) kvh * stride * kQ8Row;
     float mA = -INFINITY, mB = -INFINITY, lA = 0.f, lB = 0.f;
     float o[16][4];
 #pragma unroll
@@ -177,14 +191,15 @@ __global__ void __launch_bounds__(256) k_fa_prompt(const float* __restrict__ q, 
     Q8Stage sk, sv;
     if (n_tiles > 0) {
         const int b0 = tile_of(0) * kBc;
+        const size_t pb0 = page_cell(pg, b0);
         if constexpr (Q8) {
-            q8_load(sk, kq + (size_t) b0 * kQ8Row, min(kBc, n_cells - b0));
-            q8_load(sv, vq + (size_t) b0 * kQ8Row, min(kBc, n_cells - b0));
+            q8_load(sk, kq + pb0 * kQ8Row, min(kBc, n_cells - b0));
+            q8_load(sv, vq + pb0 * kQ8Row, min(kBc, n_cells - b0));
             q8_store(sm.k[0], sk);
             q8_store(sm.v[0], sv);
         } else {
-            load_tile(sm.k[0], kh + (size_t) b0 * kHD, min(kBc, n_cells - b0));
-            load_tile(sm.v[0], vh + (size_t) b0 * kHD, min(kBc, n_cells - b0));
+            load_tile(sm.k[0], kh + pb0 * kHD, min(kBc, n_cells - b0));
+            load_tile(sm.v[0], vh + pb0 * kHD, min(kBc, n_cells - b0));
             cp_commit();
         }
     }
@@ -194,14 +209,16 @@ __global__ void __launch_bounds__(256) k_fa_prompt(const float* __restrict__ q, 
         if constexpr (Q8) {
             if (it + 1 < n_tiles) {
                 const int nb = tile_of(it + 1) * kBc;
-                q8_load(sk, kq + (size_t) nb * kQ8Row, min(kBc, n_cells - nb));
-                q8_load(sv, vq + (size_t) nb * kQ8Row, min(kBc, n_cells - nb));
+                const size_t pnb = page_cell(pg, nb);
+                q8_load(sk, kq + pnb * kQ8Row, min(kBc, n_cells - nb));
+                q8_load(sv, vq + pnb * kQ8Row, min(kBc, n_cells - nb));
             }
         } else {
             if (it + 1 < n_tiles) {
                 const int nb = tile_of(it + 1) * kBc;
-                load_tile(sm.k[st ^ 1], kh + (size_t) nb * kHD, min(kBc, n_cells - nb));
-                load_tile(sm.v[st ^ 1], vh + (size_t) nb * kHD, min(kBc, n_cells - nb));
+                const size_t pnb = page_cell(pg, nb);
+                load_tile(sm.k[st ^ 1], kh + pnb * kHD, min(kBc, n_cells - nb));
+                load_tile(sm.v[st ^ 1], vh + pnb * kHD, min(kBc, n_cells - nb));
             }
             cp_commit();
             cp_wait<1>();

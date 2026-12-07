@@ -311,19 +311,33 @@ __global__ void k_gdn_gb(float* alpha, const float* dt, const float* ssm_a, floa
 }
 
 /// Batch rows (several sessions decoded in one window, one token each): row t reads and writes the cache of session
-/// slot[t] at cell[t]; its rotary position is cell[t] + delta[t].  Every field null: one session, the rows are its
-/// consecutive cells *pos0 + t (the prompt, a verify window, a decode step).
+/// slot[t] at cell[t]; its rotary position is cell[t] + delta[t].  cell / slot / delta null: one session, the rows are
+/// its consecutive cells *pos0 + t (the prompt, a verify window, a decode step).  The cache is the layer's pool (shared
+/// by the sessions, q36a::kPageCells-cell pages): a session's cells through its page table - pg (one session), or pgs
+/// (batch rows: each session's, by slot[t]).
 struct RowSel {
     const int32_t* cell = nullptr;   // device [T]
     const int32_t* slot = nullptr;   // device [T]
     const int32_t* delta = nullptr;  // device [T]
-    __half* const* kc = nullptr;     // device [n_sessions]: this layer's K / V base of each session (FP16 or q8_0 rows)
-    __half* const* vc = nullptr;
+    const int32_t* pg = nullptr;               // device [ctx / page]: the session's page table (logical page -> physical)
+    const int32_t* const* pgs = nullptr;       // device [n_sessions]: every session's page table (batch rows)
     // Qwen4's QSA selection (q4x_kernels.cuh k_idx_select): bit c of sel[row * sel_words + c / 32] set when the row
     // attends to cell c; null: every cell up to the row's position
     const uint32_t* sel = nullptr;
     int sel_words = 0;
 };
+/// Row t's page table
+__device__ __forceinline__ const int32_t* row_pages(const RowSel& rs, int t) { return rs.pgs ? rs.pgs[rs.slot[t]] : rs.pg; }
+static_assert(kChunkCells == q36a::kPageCells, "a decode attention chunk is one page of the pooled cache");
+
+/// Whole pages of a pool from one session's pages to another's (copy_session): grid (pages, heads), 256 threads; page p
+/// of head h is the bytes [h * head_bytes + page * page_bytes, + page_bytes), page from[p] copied to page to[p].
+__global__ void k_copy_pages(uint8_t* base, size_t head_bytes, size_t page_bytes, const int32_t* from, const int32_t* to) {
+    const size_t h = blockIdx.y * head_bytes;
+    const uint4* s = reinterpret_cast<const uint4*>(base + h + (size_t) from[blockIdx.x] * page_bytes);
+    uint4* d = reinterpret_cast<uint4*>(base + h + (size_t) to[blockIdx.x] * page_bytes);
+    for (size_t i = threadIdx.x; i < page_bytes / 16; i += blockDim.x) d[i] = s[i];
+}
 
 /// K and V in q8_0 (--kv q8_0): a KV head's cell is a row of its 256 values in int8, then its eight 32-value blocks'
 /// scales in FP16 (llama.cpp's q8_0 rounding: d = amax / 127, q = round(x / d)), 272 bytes against FP16's 512.
@@ -342,20 +356,17 @@ __device__ __forceinline__ void q8_put(uint8_t* row, int i, float v) {
 /// Rotary position of a cell: the cell itself (text) plus *rdelta (what the pictures before a text run did not use
 /// of their cells, see mrope), or, with `mtab` (a request's prompt cells, device int32 [cell][3] = t, h, w), the
 /// interleaved M-RoPE position (llama.cpp's IMROPE with sections 11 / 11 / 10: pair p takes stream p % 3).
+/// kc / vc: the layer's pools ([HKV][stride][row]); the row's cell at its physical cell (its session's page table).
 /// grid (H + HKV, T), block 256 (HD <= 256; 256 with `q8`).
 __global__ void k_attn_prep(const float* qg, const float* kx, const float* vx, const float* qw, const float* kw,
                             float* q, float* gate, __half* kc, __half* vc, int H, int HKV, int HD, int n_rot,
-                            const int32_t* pos0, int ctx, float base, float eps, const int32_t* rdelta,
+                            const int32_t* pos0, int stride, float base, float eps, const int32_t* rdelta,
                             const int32_t* mtab, RowSel rs, bool q8) {
     __shared__ float sh[kThreads];
     __shared__ float buf[256];
     const int head = blockIdx.x, t = blockIdx.y;
     const int pos = rs.cell ? rs.cell[t] : *pos0 + t;
     const int dl = rs.delta ? rs.delta[t] : (rdelta ? *rdelta : 0);
-    if (rs.kc) {
-        kc = rs.kc[rs.slot[t]];
-        vc = rs.vc[rs.slot[t]];
-    }
     const bool isq = head < H;
     const float* src = isq ? qg + ((size_t) t * H + head) * 2 * HD : kx + ((size_t) t * HKV + head - H) * HD;
     const int i = threadIdx.x;
@@ -381,12 +392,13 @@ __global__ void k_attn_prep(const float* qg, const float* kx, const float* vx, c
     } else {
         const int kh = head - H;
         const float vv = vx[((size_t) t * HKV + kh) * HD + i];
+        const size_t at = (size_t) kh * stride + q36a::page_cell(row_pages(rs, t), pos);   // the cell's row in the pool
         if (q8) {
-            q8_put(reinterpret_cast<uint8_t*>(kc) + ((size_t) kh * ctx + pos) * kKvQ8Row, i, v);
-            q8_put(reinterpret_cast<uint8_t*>(vc) + ((size_t) kh * ctx + pos) * kKvQ8Row, i, vv);
+            q8_put(reinterpret_cast<uint8_t*>(kc) + at * kKvQ8Row, i, v);
+            q8_put(reinterpret_cast<uint8_t*>(vc) + at * kKvQ8Row, i, vv);
         } else {
-            kc[((size_t) kh * ctx + pos) * HD + i] = __float2half(v);
-            vc[((size_t) kh * ctx + pos) * HD + i] = __float2half(vv);
+            kc[at * HD + i] = __float2half(v);
+            vc[at * HD + i] = __float2half(vv);
         }
     }
 }
@@ -397,13 +409,14 @@ __global__ void k_attn_prep(const float* qg, const float* kx, const float* vx, c
 /// (each lane its cell, the dims in an order rotated by the lane, so no two lanes read one bank), then hold 8 dims each
 /// of the rows' accumulators.  Row t sees the cells [0, *pos0 + t] (rows_mode: rs.cell[t] of its session's K / V, one
 /// row a block).  Writes the chunk's partial accumulator, max and sum per query row t * H + h (t from t0), which
-/// k_attn_merge combines; a chunk past a row's cells writes nothing for it (the merge stops before it).
+/// k_attn_merge combines; a chunk past a row's cells writes nothing for it (the merge stops before it).  kc / vc: the
+/// layer's pools ([HKV][stride][row]); a chunk is one page of the session's (its page table: rs).
 /// grid (n_chunk, HKV, rows_mode ? rows : 1), block 32 * G, dynamic shared attn_dec_smem(G, NR), HD == 256.
 constexpr int kAttnTile = 32;
 constexpr size_t attn_dec_smem(int G, int NR) { return (size_t) (G * NR + kAttnTile) * 256 * sizeof(float); }
 template <int NR, bool Q8>
 __global__ void __launch_bounds__(256) k_attn_dec(const float* q, const __half* kc, const __half* vc, const int32_t* pos0,
-                                                  int t0, int H, int ctx, float scale, int n_chunk, float* pacc,
+                                                  int t0, int H, int stride, float scale, int n_chunk, float* pacc,
                                                   float* pm, float* pl, RowSel rs) {
     constexpr int HD = 256;
     extern __shared__ float smem[];
@@ -413,13 +426,11 @@ __global__ void __launch_bounds__(256) k_attn_dec(const float* q, const __half* 
     int pos[NR];
 #pragma unroll
     for (int r = 0; r < NR; ++r) pos[r] = rs.cell ? rs.cell[r0 + r] : *pos0 + r0 + r;
-    if (rs.kc) {
-        kc = rs.kc[rs.slot[r0]];
-        vc = rs.vc[rs.slot[r0]];
-    }
     const int p0 = c * kChunkCells;
     const int end = min(p0 + kChunkCells, pos[NR - 1] + 1);   // a later row sees more cells
     if (p0 >= end) return;
+    // the chunk's (logical) cells p0 .. are the physical cells pc0 .. of the pool (the chunk is one page)
+    const size_t pc0 = (size_t) row_pages(rs, r0)[p0 >> q36a::kPageShift] * kChunkCells;
     float* qs = smem + w * NR * HD;   // this warp's rows' queries
     float* tile = smem + G * NR * HD;
 #pragma unroll
@@ -427,10 +438,10 @@ __global__ void __launch_bounds__(256) k_attn_dec(const float* q, const __half* 
         for (int d = lane; d < HD; d += 32) qs[r * HD + d] = q[((size_t) (r0 + r) * H + h) * HD + d];
     // FP16: 8 halves (16 bytes) a load, widened into two float4; q8_0: 16 values a load, times their block's scale
     const size_t row = Q8 ? kKvQ8Row : HD * sizeof(__half);
-    const uint8_t* kb = reinterpret_cast<const uint8_t*>(kc) + (size_t) kvh * ctx * row;
-    const uint8_t* vb = reinterpret_cast<const uint8_t*>(vc) + (size_t) kvh * ctx * row;
+    const uint8_t* kb = reinterpret_cast<const uint8_t*>(kc) + (size_t) kvh * stride * row;
+    const uint8_t* vb = reinterpret_cast<const uint8_t*>(vc) + (size_t) kvh * stride * row;
     float4* tile4 = reinterpret_cast<float4*>(tile);
-    auto widen = [&](const uint8_t* src, int base, int n) {
+    auto widen = [&](const uint8_t* src, size_t base, int n) {   // base: a physical cell
         if constexpr (Q8) {
             for (int i = threadIdx.x; i < n * HD / 16; i += blockDim.x) {
                 const uint8_t* r = src + (size_t) (base + i / (HD / 16)) * kKvQ8Row;
@@ -476,7 +487,7 @@ __global__ void __launch_bounds__(256) k_attn_dec(const float* q, const __half* 
             if (any == 0u) continue;   // no row attends to these cells: skip their K / V
         }
         __syncthreads();   // the last tile's V is read (and the queries written)
-        widen(kb, base, n);
+        widen(kb, pc0 + (size_t) (base - p0), n);
         __syncthreads();
         float s[NR];
 #pragma unroll
@@ -505,7 +516,7 @@ __global__ void __launch_bounds__(256) k_attn_dec(const float* q, const __half* 
             s[r] = p;
         }
         __syncthreads();   // every warp has scored the K tile
-        widen(vb, base, n);
+        widen(vb, pc0 + (size_t) (base - p0), n);
         __syncthreads();
         for (int j = 0; j < n; ++j) {
             const float4 v0 = tile4[j * (HD / 4) + lane * 2], v1 = tile4[j * (HD / 4) + lane * 2 + 1];
@@ -545,7 +556,7 @@ constexpr AttnDec kAttnDec[2][8] = {
     {k_attn_dec<1, true>, k_attn_dec<2, true>, k_attn_dec<3, true>, k_attn_dec<4, true>, k_attn_dec<5, true>,
      k_attn_dec<6, true>, k_attn_dec<7, true>, k_attn_dec<8, true>}};
 using FaPrompt = void (*)(const float*, const __half*, const __half*, const float*, float*, int, int, int, int, float,
-                         const uint32_t*, int, bool);
+                         const int32_t*, const uint32_t*, int, bool);
 // [q8_0 K / V][query heads a KV head - 1]
 constexpr FaPrompt kFaPrompt[2][8] = {
     {q36a::k_fa_prompt<1, false>, q36a::k_fa_prompt<2, false>, q36a::k_fa_prompt<3, false>, q36a::k_fa_prompt<4, false>,
@@ -1720,7 +1731,7 @@ struct Engine {
     float *pemb = nullptr, *pkey = nullptr, *pval = nullptr, *pgat = nullptr, *pnrm = nullptr;
     float* ple_hist = nullptr;
     int32_t* ple_tok = nullptr;
-    std::vector<__half*> ikr, ikp;     // the current session's QSA caches (per layer; null where none)
+    std::vector<__half*> ikr, ikp;     // the QSA key caches' pools (per layer; null where none): raw, pooled (see kc)
     float *hhead = nullptr, *hhead_m = nullptr, *mseed = nullptr;   // Qwen4: head-mixed rows; the MTP seeds [T][kHc N]
     float* ple_hist_bak = nullptr;     // Qwen4 MTP: the PLE state before a verify window (commit() keeps its rows)
     int32_t* ple_tok_bak = nullptr;
@@ -1746,7 +1757,9 @@ struct Engine {
     int32_t* ami;
     int n_chunk = 0, att_rows = 0;   // the decode attention's partials: att_rows query rows x n_chunk chunks
     std::vector<float*> conv, S;     // per layer: the CURRENT session's (select)
-    std::vector<__half*> kc, vc;     // per layer, FP16; the MTP block's K / V at index n_layers
+    // per layer (the MTP block's at index n_layers; null: not an attention layer of this stage): the K / V pool
+    // [HKV][pool_cells][row] in the --kv format, shared by the sessions through their page tables (the pooled cache)
+    std::vector<__half*> kc, vc;
     // verify windows (T <= kVerify): the GDN inputs of every row per layer, kept for the commit
     static constexpr int kVerify = 8;
     std::vector<float*> v_qkv, v_hc, v_alpha, v_beta;
@@ -1826,31 +1839,144 @@ struct Engine {
     using SpecDecide = std::function<int(const float* rows, int T, const std::vector<int32_t>& drafts, int32_t* picks)>;
 
     // ---- sessions: the conversation states.  One for a single-request engine; --batch N keeps N, each with its own
-    // recurrent state and KV cache, so N requests run at once: their rows share one decode window (forward_rows).  The
-    // members conv / S / kc / vc / pos / hlast above are the CURRENT session's (select() swaps them).
+    // recurrent state and its cells of the pooled K / V cache, so N requests run at once: their rows share one decode
+    // window (forward_rows).  The members conv / S / pos / hlast above are the CURRENT session's (select() swaps them).
     struct Sess {
         std::vector<float*> conv, S;
-        std::vector<__half*> kc, vc;
         float* hlast = nullptr;
         float* ple_hist = nullptr;     // Qwen4: the PLE conv history [kPleHist][kHc N] (the PLE layer's stage)
-        std::vector<__half*> ikr, ikp;  // Qwen4 QSA, per layer: raw indexer keys [ctx][128], pooled [ctx / block][128]
         int32_t* ple_tok = nullptr;    // Qwen4: the last two tokens [2] (-1: none)
         int64_t pos = 0;
         int32_t rdelta = 0;                 // rotary offset of the text after the last picture (see k_attn_prep)
         std::vector<int32_t> live;          // the tokens whose state it holds (cell i = live[i])
         std::vector<ImgKey> imgs;           // the pictures among them
         bool active = false;                // a batch slot is decoding in it
+        bool hold = false;                  // a request is being read or decoded in it outside the batch windows
         uint64_t used = 0;                  // when it was last used (the LRU pick)
+        uint64_t touched = 0;               // when it was last selected or decoded in a batch window (eviction's LRU)
+        std::vector<int32_t> pages;         // (stage 0) its physical pages of the pool: logical page i = pages[i]
     };
     std::vector<Sess> sess;
     int n_sess = 1, cur = 0;
-    uint64_t use_clock = 0;
+    uint64_t use_clock = 0, touch_clock = 0;
+
+    // ---- the pooled (paged) K / V cache.  Every attention state index of a stage has one pool for K, one for V (and,
+    // Qwen4 QSA, one of raw and one of pooled indexer keys), of pool_pages pages of kPage cells; the sessions share them.
+    // A session's page table maps its logical page (cell / kPage) to a physical page, the same one in every pool; the
+    // kernels address cell c at physical cell table[c / kPage] * kPage + c % kPage.  The tables live on every stage's GPU
+    // (d_pages, constant addresses: the graphs stay valid); stage 0 keeps the host side - the free pages, each session's
+    // pages - and uploads each change to every stage.  A session takes pages as it grows (before a forward writes its
+    // cells) and gives them back at reset, or when an idle session is evicted for another one (least recently used first,
+    // never a decoding slot or a request's own).  --kv-pool-cells N (default n_sess * ctx: every session at the full
+    // context, no eviction ever needed) sets the pool; at least one session's full context.
+    static constexpr int kPage = q36a::kPageCells;
+    int64_t kv_pool_want = 0;           // --kv-pool-cells (0: the default), set before init
+    int pool_pages = 0, max_pages = 0;  // the pool's pages; a session's at most (the context)
+    int pool_cells = 0;                 // pool_pages * kPage: the pools' row stride per KV head
+    std::vector<int32_t> free_pages;    // (stage 0) handed out from the back
+    int32_t* d_pages = nullptr;         // [n_sess][max_pages] each session's page table on this GPU (-1: no page)
+    const int32_t** d_pgtab = nullptr;  // [n_sess] d_pages + s * max_pages (batch rows: RowSel::pgs)
+    int32_t* h_pages = nullptr;         // (stage 0) pinned: the tables' host copy, uploaded from
+    long long pool_evicted = 0;
+    const int32_t* pg_of(int s) const { return d_pages + (size_t) s * max_pages; }
+    const int32_t* pg_cur() const { return pg_of(cur); }
+    static int pages_of(int64_t cells) { return (int) ((cells + kPage - 1) / kPage); }
+    /// The pool's pages for --kv-pool-cells `want` (0: every session at the full context), rounded up to whole pages: at
+    /// least one session's full context, at most every session's.
+    static int pool_pages_for(int64_t want, int ctx_, int ns) {
+        const int64_t per = pages_of(ctx_);
+        const int64_t p = want > 0 ? (int64_t) pages_of(want) : per * ns;
+        return (int) std::max<int64_t>(per, std::min<int64_t>(p, per * ns));
+    }
+    int64_t sess_pos(int i) const { return i == cur ? pos : sess[(size_t) i].pos; }
+    /// Session i's pages may go to another session: it holds some, no slot decodes in it, no request runs in it, and it
+    /// is neither the session that needs them nor one in `keep`.
+    bool may_evict(int i, int s, const std::vector<int>& keep) const {
+        const Sess& x = sess[(size_t) i];
+        return i != s && !x.active && !x.hold && !x.pages.empty() && std::find(keep.begin(), keep.end(), i) == keep.end();
+    }
+    /// The pages session s could hold at most now: its own, the free ones, and those of the sessions it may evict.
+    int pool_room(int s, const std::vector<int>& keep = {}) const {
+        int n = (int) sess[(size_t) s].pages.size() + (int) free_pages.size();
+        for (int i = 0; i < n_sess; ++i)
+            if (may_evict(i, s, keep)) n += (int) sess[(size_t) i].pages.size();
+        return n;
+    }
+    /// (stage 0) Session s's table entries [p0, p1) from h_pages to every stage's GPU (on its stream, in order with the
+    /// forwards; the callers synchronized before they changed h_pages).
+    void upload_pages(int s, int p0, int p1) {
+        if (p1 <= p0) return;
+        const size_t off = (size_t) s * max_pages + (size_t) p0;
+        int32_t* src = h_pages + off;
+        for_each([&](Engine& e) {
+            CK(cudaMemcpyAsync(e.d_pages + off, src, (size_t) (p1 - p0) * sizeof(int32_t), cudaMemcpyHostToDevice, e.st));
+        });
+    }
+    /// (stage 0) Session s's pages back to the free list (its table entries to -1 on every stage).
+    void release(int s) {
+        Sess& x = sess[(size_t) s];
+        if (x.pages.empty()) return;
+        sync_all();   // nothing in flight reads the table or the pinned copy
+        for (size_t i = x.pages.size(); i-- > 0;) free_pages.push_back(x.pages[i]);   // handed out again in this order
+        const int n = (int) x.pages.size();
+        for (int i = 0; i < n; ++i) h_pages[(size_t) s * max_pages + (size_t) i] = -1;
+        x.pages.clear();
+        upload_pages(s, 0, n);
+    }
+    /// (stage 0) Idle session i's conversation goes: its pages to the free list, its held tokens dropped (a later request
+    /// reads them again), its position 0 on every stage.
+    void evict(int i, int for_s) {
+        const int n = (int) sess[(size_t) i].pages.size();
+        release(i);
+        sess[(size_t) i].live.clear();
+        sess[(size_t) i].imgs.clear();
+        for_each([&](Engine& e) {
+            e.sess[(size_t) i].pos = 0;
+            e.sess[(size_t) i].rdelta = 0;
+            if (i == e.cur) e.pos = 0;
+        });
+        ++pool_evicted;
+        std::fprintf(stderr, "lamina: K/V pool: session %d's cached conversation (%d pages) evicted for session %d\n", i, n,
+                     for_s);
+    }
+    /// (stage 0) Session s's cells [0, cells) on pages of the pool: the pages it lacks from the free list, then from idle
+    /// sessions (may_evict; least recently used first), whose conversations go.  false (nothing changed): the context
+    /// or the pool has no room for them.
+    bool reserve(int s, int64_t cells, const std::vector<int>& keep = {}) {
+        Sess& x = sess[(size_t) s];
+        const int want = pages_of(cells), have = (int) x.pages.size();
+        if (want <= have) return true;
+        if (want > max_pages || want - have > pool_room(s, keep) - have) return false;
+        while ((int) free_pages.size() < want - have) {   // evict, least recently used first
+            int v = -1;
+            for (int i = 0; i < n_sess; ++i)
+                if (may_evict(i, s, keep) && (v < 0 || sess[(size_t) i].touched < sess[(size_t) v].touched)) v = i;
+            if (v < 0) return false;   // (pool_room said there was room)
+            evict(v, s);
+        }
+        sync_all();
+        for (int p = have; p < want; ++p) {
+            const int32_t pg = free_pages.back();
+            free_pages.pop_back();
+            x.pages.push_back(pg);
+            h_pages[(size_t) s * max_pages + (size_t) p] = pg;
+        }
+        upload_pages(s, have, want);
+        return true;
+    }
+    /// reserve, or the run ends (the engine's own paths; the server reserves first and refuses or ends a request instead)
+    void need(int s, int64_t cells, const std::vector<int>& keep = {}) {
+        if (reserve(s, cells, keep)) return;
+        std::fprintf(stderr, "lamina: the K/V pool (%d cells, %zu pages free) has no room for session %d's %lld cells: a "
+                     "larger --kv-pool-cells, fewer sessions or a shorter context\n", pool_cells, free_pages.size(), s,
+                     (long long) cells);
+        throw Fatal{1};
+    }
+
     // device tables for batch rows: per state index (layer, then the MTP block) the session pointers
     float **d_conv_tab = nullptr, **d_S_tab = nullptr;
-    __half **d_kc_tab = nullptr, **d_vc_tab = nullptr;
     int32_t *d_rcell = nullptr, *d_rslot = nullptr, *d_rdelta = nullptr;   // [kVerify] the rows' cell / session / rotary offset
     int32_t* d_rj = nullptr;                                                // [kVerify] Qwen4: a row's index in its group's run
-    __half **d_ikr_tab = nullptr, **d_ikp_tab = nullptr;                    // Qwen4 QSA: per state index the sessions' raw / pooled keys
     int32_t** d_pletok_tab = nullptr;                                       // Qwen4 PLE: the sessions' token histories
     float** d_plehist_tab = nullptr;                                        // ... and conv histories
     // the GDN layers run a slot's rows in sequence: per group (a slot) its session, its first row and its row count
@@ -1931,6 +2057,52 @@ struct Engine {
         }
     }
 
+    /// The stage's pools (the pooled K / V cache): per attention state index of the stage K and V, and Qwen4 QSA's raw
+    /// and pooled indexer keys, each of pool_pages pages; the page tables (every session's, -1: no page).
+    void alloc_pool() {
+        const auto& g = m->g;
+        const size_t P = (size_t) pool_cells, kvb = (size_t) g.n_head_kv * P * m->kv_row() / 2;   // halves
+        for (size_t l = 0; l < m->layers.size(); ++l) {
+            const bool here = m->layers[l].attn && l >= l0 && l < l1;   // another stage's layer: nothing here
+            kc.push_back(here ? dalloc_t<__half>(kvb) : nullptr);
+            vc.push_back(here ? dalloc_t<__half>(kvb) : nullptr);
+        }
+        if (m->has_mtp) {   // the MTP block's own K / V (an attention layer at index n_layers), on the last stage
+            kc.push_back(lst == this ? dalloc_t<__half>(kvb) : nullptr);
+            vc.push_back(lst == this ? dalloc_t<__half>(kvb) : nullptr);
+        }
+        // QSA: raw keys [pool cells][128], pooled keys [pool pages * (kPage / block)][128] (q4x idx_cell / idx_block)
+        const size_t pooled = (size_t) pool_pages * (size_t) (m->qsa ? kPage / m->idx_blk : 0);
+        for (size_t l = 0; l < m->layers.size(); ++l) {
+            const bool on = m->qsa && m->layers[l].attn && m->layers[l].idx_q != nullptr && l >= l0 && l < l1;
+            ikr.push_back(on ? dalloc_t<__half>(P * q4x::kIdxDim) : nullptr);
+            ikp.push_back(on ? dalloc_t<__half>(pooled * q4x::kIdxDim) : nullptr);
+        }
+        if (m->q4x) {   // the MTP block's (index n_layers, the last stage)
+            const bool on = m->qsa && m->has_mtp && lst == this && m->mtp.idx_q != nullptr;
+            ikr.push_back(on ? dalloc_t<__half>(P * q4x::kIdxDim) : nullptr);
+            ikp.push_back(on ? dalloc_t<__half>(pooled * q4x::kIdxDim) : nullptr);
+        }
+        d_pages = dalloc_t<int32_t>((size_t) n_sess * max_pages);
+        CK(cudaMemset(d_pages, 0xff, (size_t) n_sess * max_pages * sizeof(int32_t)));
+        std::vector<const int32_t*> tabs((size_t) n_sess);
+        for (int s_ = 0; s_ < n_sess; ++s_) tabs[(size_t) s_] = pg_of(s_);
+        CK(dmalloc((void**) &d_pgtab, tabs.size() * sizeof(const int32_t*)));
+        CK(cudaMemcpy((void*) d_pgtab, tabs.data(), tabs.size() * sizeof(const int32_t*), cudaMemcpyHostToDevice));
+        if (l0 == 0) {   // stage 0: the host side
+            CK(hmalloc((void**) &h_pages, (size_t) n_sess * max_pages * sizeof(int32_t), cudaHostAllocPortable));
+            for (size_t i = 0; i < (size_t) n_sess * max_pages; ++i) h_pages[i] = -1;
+            // handed out from the back: pages 0, 1, 2 .. (LAMINA_Q36_KV_PAGES=reverse: from the top down; shuffle: in a
+            // fixed random order - checks that every kernel reads through the tables, the logits the same bits)
+            free_pages.resize((size_t) pool_pages);
+            for (int i = 0; i < pool_pages; ++i) free_pages[(size_t) i] = pool_pages - 1 - i;
+            const char* order = std::getenv("LAMINA_Q36_KV_PAGES");
+            if (order && std::string(order) == "reverse") std::reverse(free_pages.begin(), free_pages.end());
+            if (order && std::string(order) == "shuffle") std::shuffle(free_pages.begin(), free_pages.end(), std::mt19937(1234));
+            if (order && *order) std::fprintf(stderr, "lamina: K/V pool pages handed out in %s order\n", order);
+        }
+    }
+
     void alloc_session(Sess& ss) const {
         const auto& g = m->g;
         const size_t C = (size_t) g.ssm_conv_channels;
@@ -1940,33 +2112,16 @@ struct Engine {
             if (L.attn) {
                 ss.conv.push_back(nullptr);
                 ss.S.push_back(nullptr);
-                ss.kc.push_back(here ? dalloc_t<__half>((size_t) g.n_head_kv * ctx * m->kv_row() / 2) : nullptr);
-                ss.vc.push_back(here ? dalloc_t<__half>((size_t) g.n_head_kv * ctx * m->kv_row() / 2) : nullptr);
             } else {
                 ss.conv.push_back(here ? dalloc(C * (g.ssm_d_conv - 1)) : nullptr);
                 ss.S.push_back(here ? dalloc((size_t) g.ssm_v_heads * g.ssm_state_size * g.ssm_state_size) : nullptr);
-                ss.kc.push_back(nullptr);
-                ss.vc.push_back(nullptr);
             }
         }
-        if (m->has_mtp) {   // the MTP block's own K / V (an attention layer at index n_layers), on the last stage
-            const bool here = lst == this;
+        if (m->has_mtp) {   // the MTP block (an attention layer at index n_layers): no recurrent state
             ss.conv.push_back(nullptr);
             ss.S.push_back(nullptr);
-            ss.kc.push_back(here ? dalloc_t<__half>((size_t) g.n_head_kv * ctx * m->kv_row() / 2) : nullptr);
-            ss.vc.push_back(here ? dalloc_t<__half>((size_t) g.n_head_kv * ctx * m->kv_row() / 2) : nullptr);
         }
         ss.hlast = dalloc((size_t) m->res_width());
-        for (size_t l = 0; l < m->layers.size(); ++l) {
-            const bool on = m->qsa && m->layers[l].attn && m->layers[l].idx_q != nullptr && l >= l0 && l < l1;
-            ss.ikr.push_back(on ? dalloc_t<__half>((size_t) ctx * q4x::kIdxDim) : nullptr);
-            ss.ikp.push_back(on ? dalloc_t<__half>((size_t) (ctx / m->idx_blk + 1) * q4x::kIdxDim) : nullptr);
-        }
-        if (m->q4x) {   // the MTP block's (index n_layers, the last stage)
-            const bool on = m->qsa && m->has_mtp && lst == this && m->mtp.idx_q != nullptr;
-            ss.ikr.push_back(on ? dalloc_t<__half>((size_t) ctx * q4x::kIdxDim) : nullptr);
-            ss.ikp.push_back(on ? dalloc_t<__half>((size_t) (ctx / m->idx_blk + 1) * q4x::kIdxDim) : nullptr);
-        }
         if (m->q4x && m->ple_layer >= 0 && (size_t) m->ple_layer >= l0 && (size_t) m->ple_layer < l1) {
             ss.ple_hist = dalloc((size_t) q4x::kPleHist * q4x::kHc * g.n_embd);
             ss.ple_tok = dalloc_t<int32_t>(2);
@@ -1986,14 +2141,13 @@ struct Engine {
     }
     void load_cur() {
         Sess& ss = sess[(size_t) cur];
-        conv = ss.conv; S = ss.S; kc = ss.kc; vc = ss.vc;
+        conv = ss.conv; S = ss.S;   // (K / V and the QSA keys: the pools, through pg_cur())
         hlast = ss.hlast;
         ple_hist = ss.ple_hist;
         ple_tok = ss.ple_tok;
-        ikr = ss.ikr;
-        ikp = ss.ikp;
         pos = ss.pos;
         ss.used = ++use_clock;
+        ss.touched = ++touch_clock;
         set_delta_own(ss.rdelta);
     }
     /// The rotary offset the decode graphs read (a device scalar), for the current session.
@@ -2189,36 +2343,51 @@ struct Engine {
         }
         sess.resize((size_t) n_sess);
         gsets.resize((size_t) n_sess);
-        {   // the sessions' caches: said before they fail (a slot's K / V at the context, in the --kv format, for the
-            // attention layers and the MTP block, and its recurrent state)
-            size_t n_attn = m->has_mtp ? 1 : 0, n_gdn = 0;
-            for (const Layer& L : m->layers) (L.attn ? n_attn : n_gdn) += 1;
-            const size_t per = (size_t) g.n_head_kv * m->kv_row() * 2 * (size_t) ctx * n_attn +
-                               (size_t) g.ssm_v_heads * g.ssm_state_size * g.ssm_state_size * 4 * n_gdn;
+        // the pooled K / V cache: its size, every session up to the context
+        if (m->qsa && (m->idx_blk <= 0 || kPage % m->idx_blk != 0)) {
+            std::fprintf(stderr, "lamina: the QSA block (%d cells) does not divide the K/V pool's page (%d)\n", m->idx_blk, kPage);
+            throw Fatal{1};
+        }
+        max_pages = pages_of(ctx);
+        pool_pages = pool_pages_for(kv_pool_want, ctx, n_sess);
+        pool_cells = pool_pages * kPage;
+        {   // the caches: said before they fail (the pool's K / V in the --kv format for the attention layers and the MTP
+            // block, Qwen4 QSA's key caches, and each session's recurrent state)
+            size_t n_attn = m->has_mtp ? 1 : 0, n_gdn = 0, n_qsa = 0;
+            for (const Layer& L : m->layers) {
+                (L.attn ? n_attn : n_gdn) += 1;
+                n_qsa += m->qsa && L.attn && L.idx_q != nullptr ? 1 : 0;
+            }
+            const size_t cell = (size_t) g.n_head_kv * m->kv_row() * 2 * n_attn +
+                                (m->qsa ? (size_t) q4x::kIdxDim * 2 * n_qsa * (m->idx_blk + 1) / m->idx_blk : 0);
+            const size_t pool_b = cell * (size_t) pool_cells,
+                         per_s = (size_t) g.ssm_v_heads * g.ssm_state_size * g.ssm_state_size * 4 * n_gdn;
             size_t fr0 = 0, tot0 = 0;
             CK(cudaMemGetInfo(&fr0, &tot0));
-            if (n_sess > 1)
-                std::fprintf(stderr, "lamina: %d sessions (--batch): %.2f GiB of VRAM each at a context of %d (%.2f GiB in "
-                             "all), %.2f GiB free before them\n", n_sess, (double) per / (1 << 30), ctx,
-                             (double) per * n_sess / (1 << 30), (double) fr0 / (1 << 30));
-            if (n_sess > 1 && per * (size_t) n_sess + ((size_t) 1 << 30) > fr0) {
-                std::fprintf(stderr, "lamina: not enough VRAM for %d slots at a context of %d (%.2f GiB each, %.2f GiB "
-                             "free): use fewer slots (\"parallel\" / --batch) or a shorter --max-context\n", n_sess, ctx,
-                             (double) per / (1 << 30), (double) fr0 / (1 << 30));
+            if (l0 == 0 && (n_sess > 1 || kv_pool_want > 0))
+                std::fprintf(stderr, "lamina: K/V pool: %d cells (%d pages of %d) for %d session(s) of up to %d cells, %.2f GiB "
+                             "(%s), + %.2f GiB of recurrent state; %.2f GiB free before them\n", pool_cells, pool_pages,
+                             kPage, n_sess, ctx, (double) pool_b / (1 << 30),
+                             pool_pages == n_sess * max_pages ? "every session at the full context"
+                                                              : "--kv-pool-cells: shared, idle sessions evicted as needed",
+                             (double) per_s * n_sess / (1 << 30), (double) fr0 / (1 << 30));
+            if (n_sess > 1 && pool_b + per_s * (size_t) n_sess + ((size_t) 1 << 30) > fr0) {
+                std::fprintf(stderr, "lamina: not enough VRAM for %d slots and a K/V pool of %d cells (%.2f GiB, %.2f GiB "
+                             "free): use fewer slots (\"parallel\" / --batch), a smaller --kv-pool-cells or a shorter "
+                             "--max-context\n", n_sess, pool_cells, (double) (pool_b + per_s * n_sess) / (1 << 30),
+                             (double) fr0 / (1 << 30));
                 throw Fatal{1};
             }
         }
+        alloc_pool();
         for (Sess& ss : sess) alloc_session(ss);
         if (n_sess > 1) {   // the batch rows' tables: per state index the session pointers, on the device
             const size_t ns = sess[0].conv.size();
             std::vector<float*> hcs(ns * (size_t) n_sess), hs(hcs);
-            std::vector<__half*> hk(ns * (size_t) n_sess), hv(hk);
             for (size_t li = 0; li < ns; ++li)
                 for (int s_ = 0; s_ < n_sess; ++s_) {
                     hcs[li * n_sess + s_] = sess[(size_t) s_].conv[li];
                     hs[li * n_sess + s_] = sess[(size_t) s_].S[li];
-                    hk[li * n_sess + s_] = sess[(size_t) s_].kc[li];
-                    hv[li * n_sess + s_] = sess[(size_t) s_].vc[li];
                 }
             auto upload = [](void** dst, const void* src, size_t bytes) {
                 CK(dmalloc(dst, bytes));
@@ -2226,24 +2395,12 @@ struct Engine {
             };
             upload((void**) &d_conv_tab, hcs.data(), hcs.size() * sizeof(float*));
             upload((void**) &d_S_tab, hs.data(), hs.size() * sizeof(float*));
-            upload((void**) &d_kc_tab, hk.data(), hk.size() * sizeof(__half*));
-            upload((void**) &d_vc_tab, hv.data(), hv.size() * sizeof(__half*));
-            if (m->q4x) {   // Qwen4's per-session state for batch rows: the QSA key caches, the PLE histories
-                const size_t ni = sess[0].ikr.size();
-                std::vector<__half*> hr(ni * (size_t) n_sess), hp(hr);
+            if (m->q4x) {   // Qwen4's per-session state for batch rows: the PLE histories (the QSA keys: the pools)
                 std::vector<int32_t*> ht((size_t) n_sess);
                 std::vector<float*> hh((size_t) n_sess);
                 for (int s_ = 0; s_ < n_sess; ++s_) {
-                    for (size_t li = 0; li < ni; ++li) {
-                        hr[li * n_sess + s_] = sess[(size_t) s_].ikr[li];
-                        hp[li * n_sess + s_] = sess[(size_t) s_].ikp[li];
-                    }
                     ht[(size_t) s_] = sess[(size_t) s_].ple_tok;
                     hh[(size_t) s_] = sess[(size_t) s_].ple_hist;
-                }
-                if (ni) {
-                    upload((void**) &d_ikr_tab, hr.data(), hr.size() * sizeof(__half*));
-                    upload((void**) &d_ikp_tab, hp.data(), hp.size() * sizeof(__half*));
                 }
                 upload((void**) &d_pletok_tab, ht.data(), ht.size() * sizeof(int32_t*));
                 upload((void**) &d_plehist_tab, hh.data(), hh.size() * sizeof(float*));
@@ -2280,8 +2437,9 @@ struct Engine {
                      m->has_mtp ? ", MTP block loaded" : "", (double) fr / (1 << 30));
     }
 
-    /// The recurrent state and the cache to a fresh sequence.
+    /// The recurrent state and the cache to a fresh sequence (the current session's pages back to the pool).
     void reset() {
+        release(cur);
         for_each([](Engine& e) { e.reset_own(); });
     }
     void reset_own() {
@@ -2771,48 +2929,51 @@ struct Engine {
         const int N = (int) m->g.n_embd, D = q4x::kIdxDim, Hh = m->idx_heads;
         f32big(L.idx_k, h, ik, N, D, T);
         f32big(L.idx_q, h, iq, N, Hh * D, T);
+        // the key caches: the layer's pools, a session's cells through its page table (rs.pg; batch rows: rs.pgs by slot)
         if (rows_mode) {   // batch rows (decode or verify windows of several sessions): each row on its session's keys
-            __half* const* rt = d_ikr_tab + li * n_sess;
-            __half* const* pt = d_ikp_tab + li * n_sess;
             const int max_pools = ctx / m->idx_blk + 1;
-            q4x::k_idx_store<<<T, D, 0, st>>>(ik, nullptr, dpos, d_rcell, rt, d_rslot);
-            q4x::k_idx_pool_rows<<<T, D, 0, st>>>(rt, pt, L.idx_kn, d_rcell, d_rslot, m->idx_blk, m->n_rot, m->rope_base,
-                                                   m->eps);
+            q4x::k_idx_store<<<T, D, 0, st>>>(ik, ikr[li], dpos, nullptr, d_rcell, rs.pgs, d_rslot);
+            q4x::k_idx_pool_rows<<<T, D, 0, st>>>(ikr[li], ikp[li], L.idx_kn, d_rcell, d_rslot, rs.pgs, m->idx_blk, m->n_rot,
+                                                   m->rope_base, m->eps);
             q4x::k_idx_q<<<dim3(T, Hh), D, 0, st>>>(iq, L.idx_qn, iqn, dpos, m->n_rot, m->rope_base, m->eps, d_rcell);
             if (sc_dec == nullptr) sc_dec = dalloc((size_t) kGemmT * max_pools);
             q4x::k_idx_score<<<dim3((unsigned) ((max_pools + 63) / 64), (unsigned) T), 256, 0, st>>>(
-                iqn, nullptr, sc_dec, max_pools, dpos, Hh, m->idx_blk, m->idx_ntop, 1.0f / sqrtf((float) D), 0, d_rcell, pt,
-                d_rslot);
-            q4x::k_idx_select<<<T, 512, 0, st>>>(iqn, nullptr, selm, sel_words, dpos, Hh, m->idx_blk, m->idx_ntop,
-                                                1.0f / sqrtf((float) D), 0, sc_dec, max_pools, true, d_rcell, pt, d_rslot);
+                iqn, ikp[li], nullptr, sc_dec, max_pools, dpos, Hh, m->idx_blk, m->idx_ntop, 1.0f / sqrtf((float) D), 0,
+                d_rcell, rs.pgs, d_rslot);
+            q4x::k_idx_select<<<T, 512, 0, st>>>(iqn, ikp[li], nullptr, selm, sel_words, dpos, Hh, m->idx_blk, m->idx_ntop,
+                                                1.0f / sqrtf((float) D), 0, sc_dec, max_pools, true, d_rcell, rs.pgs,
+                                                d_rslot);
             rs.sel = selm;
             rs.sel_words = sel_words;
             return;
         }
-        q4x::k_idx_store<<<T, D, 0, st>>>(ik, ikr[li], dpos);
+        const int32_t* pg = rs.pg;
+        q4x::k_idx_store<<<T, D, 0, st>>>(ik, ikr[li], dpos, pg);
         q4x::k_idx_pool<<<(T + m->idx_blk - 1) / m->idx_blk + 1, D, 0, st>>>(ikr[li], ikp[li], L.idx_kn, dpos, T,
-                                                                             m->idx_blk, m->n_rot, m->rope_base, m->eps);
+                                                                             m->idx_blk, m->n_rot, m->rope_base, m->eps, pg);
         q4x::k_idx_q<<<dim3(T, Hh), D, 0, st>>>(iq, L.idx_qn, iqn, dpos, m->n_rot, m->rope_base, m->eps);
         const int max_pools = ctx / m->idx_blk + 1;
         if (sel_mb && sc_dec != nullptr && T <= kGemmT) {   // decode: the scores over the whole GPU, then the select
             q4x::k_idx_score<<<dim3((unsigned) ((max_pools + 63) / 64), (unsigned) T), 256, 0, st>>>(
-                iqn, ikp[li], sc_dec, max_pools, dpos, Hh, m->idx_blk, m->idx_ntop, 1.0f / sqrtf((float) D));
-            q4x::k_idx_select<<<T, 512, 0, st>>>(iqn, ikp[li], selm, sel_words, dpos, Hh, m->idx_blk, m->idx_ntop,
+                iqn, ikp[li], pg, sc_dec, max_pools, dpos, Hh, m->idx_blk, m->idx_ntop, 1.0f / sqrtf((float) D));
+            q4x::k_idx_select<<<T, 512, 0, st>>>(iqn, ikp[li], pg, selm, sel_words, dpos, Hh, m->idx_blk, m->idx_ntop,
                                                 1.0f / sqrtf((float) D), 0, sc_dec, max_pools, true);
         } else if (sel_pg && sel_scratch != nullptr && T > kGemmT) {   // a prompt chunk: kSelRows rows' scores on the grid
             for (int t0 = 0; t0 < T; t0 += kSelRows) {
                 const int nr = std::min(kSelRows, T - t0);
                 q4x::k_idx_score<<<dim3((unsigned) ((max_pools + 63) / 64), (unsigned) nr), 256, 0, st>>>(
-                    iqn, ikp[li], sel_scratch, max_pools, dpos, Hh, m->idx_blk, m->idx_ntop, 1.0f / sqrtf((float) D), t0);
-                q4x::k_idx_select<<<nr, 512, 0, st>>>(iqn, ikp[li], selm, sel_words, dpos, Hh, m->idx_blk, m->idx_ntop,
+                    iqn, ikp[li], pg, sel_scratch, max_pools, dpos, Hh, m->idx_blk, m->idx_ntop, 1.0f / sqrtf((float) D),
+                    t0);
+                q4x::k_idx_select<<<nr, 512, 0, st>>>(iqn, ikp[li], pg, selm, sel_words, dpos, Hh, m->idx_blk, m->idx_ntop,
                                                      1.0f / sqrtf((float) D), t0, sel_scratch, max_pools, true);
             }
         } else if (sel_scratch == nullptr) {   // the scores in shared memory
-            q4x::k_idx_select<<<T, 512, (size_t) max_pools * sizeof(float), st>>>(iqn, ikp[li], selm, sel_words, dpos, Hh,
-                                                                               m->idx_blk, m->idx_ntop, 1.0f / sqrtf((float) D));
+            q4x::k_idx_select<<<T, 512, (size_t) max_pools * sizeof(float), st>>>(iqn, ikp[li], pg, selm, sel_words, dpos,
+                                                                               Hh, m->idx_blk, m->idx_ntop,
+                                                                               1.0f / sqrtf((float) D));
         } else {   // long contexts: a global scratch row each, kSelRows rows a launch
             for (int t0 = 0; t0 < T; t0 += kSelRows)
-                q4x::k_idx_select<<<std::min(kSelRows, T - t0), 512, 0, st>>>(iqn, ikp[li], selm, sel_words, dpos, Hh,
+                q4x::k_idx_select<<<std::min(kSelRows, T - t0), 512, 0, st>>>(iqn, ikp[li], pg, selm, sel_words, dpos, Hh,
                                                                               m->idx_blk, m->idx_ntop, 1.0f / sqrtf((float) D),
                                                                               t0, sel_scratch, max_pools);
         }
@@ -2960,24 +3121,26 @@ struct Engine {
             apply(L.wq, xq, qg, T);
             apply(L.wk, xq, kx, T);
             apply(L.wv, xq, vx, T);
+            // the K / V pools (kc / vc), each session's cells through its page table: the current session's (a constant
+            // address per session: its graphs keep it), or by row (batch rows)
             RowSel rs;
+            rs.pg = pg_cur();
             if (rows_mode) {
                 rs.cell = d_rcell;
                 rs.slot = d_rslot;
                 rs.delta = d_rdelta;
-                rs.kc = d_kc_tab + li * n_sess;
-                rs.vc = d_vc_tab + li * n_sess;
+                rs.pgs = d_pgtab;
             }
-            k_attn_prep<<<dim3(H + HKV, T), kThreads, 0, st>>>(qg, kx, vx, L.q_norm, L.k_norm, q, gate, rows_mode ? nullptr : kc[li],
-                                                              rows_mode ? nullptr : vc[li], H, HKV, HD, m->n_rot, dpos, ctx,
-                                                              m->rope_base, m->eps, d_delta, mtab_now, rs, m->kv_q8);
-            if (m->qsa && !ikr.empty() && ikr[li] != nullptr && (!rows_mode || d_ikr_tab != nullptr)) qsa_select(L, li, T, dpos, rs);
+            k_attn_prep<<<dim3(H + HKV, T), kThreads, 0, st>>>(qg, kx, vx, L.q_norm, L.k_norm, q, gate, kc[li], vc[li], H, HKV,
+                                                              HD, m->n_rot, dpos, pool_cells, m->rope_base, m->eps, d_delta,
+                                                              mtab_now, rs, m->kv_q8);
+            if (m->qsa && !ikr.empty() && ikr[li] != nullptr) qsa_select(L, li, T, dpos, rs);
             if (T > kGemmT) {
                 // a prompt chunk: flash attention on the tensor cores (q36_attn.cuh), the output gated
                 const int G = H / HKV, tt = q36a::kRows / G;
                 kFaPrompt[m->kv_q8][G - 1]<<<dim3((T + tt - 1) / tt, HKV), 256, fa_smem(), st>>>(
-                    q, kc[li], vc[li], gate, att, T, H, ctx, (int) p0, 1.0f / sqrtf((float) HD), rs.sel, rs.sel_words,
-                    fa_skip && rs.sel != nullptr);
+                    q, kc[li], vc[li], gate, att, T, H, pool_cells, (int) p0, 1.0f / sqrtf((float) HD), rs.pg, rs.sel,
+                    rs.sel_words, fa_skip && rs.sel != nullptr);
             } else {
                 // flash-decoding over 256-cell chunks (k_attn_dec); the chunk grid covers every cell a row can see
                 // (graph mode: the whole context, past-the-end chunks return at once)
@@ -2988,8 +3151,7 @@ struct Engine {
                                               : (int) std::min<int64_t>(n_chunk, (p0 + t0 + nt + kChunkCells - 1) / kChunkCells);
                     const int nr = rows_mode ? 1 : nt, G = H / HKV;
                     kAttnDec[m->kv_q8][nr - 1]<<<dim3(nc, HKV, rows_mode ? nt : 1), 32 * G, attn_dec_smem(G, nr), st>>>(
-                        q, rows_mode ? nullptr : kc[li], rows_mode ? nullptr : vc[li], dpos, t0, H, ctx,
-                        1.0f / sqrtf((float) HD), n_chunk, pacc, pm, pl, rs);
+                        q, kc[li], vc[li], dpos, t0, H, pool_cells, 1.0f / sqrtf((float) HD), n_chunk, pacc, pm, pl, rs);
                     k_attn_merge<<<nt * H, HD, 0, st>>>(pacc, pm, pl, gate, dpos, t0, H, n_chunk, att, rs);
                 }
             }
@@ -3603,6 +3765,7 @@ struct Engine {
         };
         Engine& L = *lst;   // the head, the MTP block and hlast are the last stage's
         auto g1 = [](Engine& e) -> cudaGraphExec_t& { return e.gs().g1; };
+        need(cur, pos + n);   // the cells this writes, on pages of the pool (before any chunk: the stages overlap)
         if (n == 1) {
             sync_all();   // the pinned staging is free again
             hpin[0] = toks[0];
@@ -3705,6 +3868,13 @@ struct Engine {
     void run_rows(const Group* gr, int G, bool verify) {
         sess[(size_t) cur].pos = pos;
         CK(cudaStreamSynchronize(st));   // the pinned staging is free again
+        {   // the cells the rows write, on pages of the pool (no session of the window evicted for another); the sessions
+            // are touched now (the eviction's LRU order)
+            std::vector<int> keep;
+            for (int g = 0; g < G; ++g) keep.push_back(gr[g].slot);
+            for (int g = 0; g < G; ++g) need(gr[g].slot, sess[(size_t) gr[g].slot].pos + gr[g].n, keep);
+            for (int g = 0; g < G; ++g) sess[(size_t) gr[g].slot].touched = ++touch_clock;
+        }
         int64_t pmax = 0;
         int T = 0;
         for (int g = 0; g < G; ++g) {
@@ -3805,6 +3975,11 @@ struct Engine {
         }
         sess[(size_t) cur].pos = pos;
         CK(cudaStreamSynchronize(st));
+        {   // the cells the rows write (the MTP block's K / V), on pages of the pool
+            std::vector<int> keep;
+            for (int r = 0; r < T; ++r) keep.push_back(rows[r].slot);
+            for (int r = 0; r < T; ++r) need(rows[r].slot, rows[r].cell + 1, keep);
+        }
         int64_t pmax = 0;
         for (int r = 0; r < T; ++r) {
             hrow[r] = rows[r].tok;
@@ -3851,10 +4026,17 @@ struct Engine {
         CK(cudaStreamSynchronize(st));
     }
 
-    /// Session dst takes session src's state: the recurrent state, the cache's first src.pos cells, the position, the
-    /// pictures' offset (for a conversation read in one session that continues in another).
-    void copy_session(int src, int dst) {
+    /// Session dst takes session src's state: the recurrent state, the cache's first src.pos cells (copied into pages of
+    /// its own), the position, the pictures' offset (for a conversation read in one session that continues in another).
+    /// false (nothing changed): the pool has no room for dst's copy (src and dst are never evicted for it).
+    bool copy_session(int src, int dst) {
+        if (src == dst) return true;
+        const int64_t n = sess_pos(src);
+        if (pages_of(n) > pool_room(dst, {src})) return false;
+        release(dst);   // dst's own cells go: it takes src's
+        if (!reserve(dst, n, {src})) return false;
         for_each([&](Engine& e) { e.copy_session_own(src, dst); });
+        return true;
     }
     void copy_session_own(int src, int dst) {
         if (src == dst) return;
@@ -3863,25 +4045,33 @@ struct Engine {
         const Sess& a = sess[(size_t) src];
         Sess& b = sess[(size_t) dst];
         const size_t C = (size_t) g.ssm_conv_channels;
-        const size_t row = (size_t) ctx * m->kv_row(), used = (size_t) a.pos * m->kv_row();   // a KV head's cells
+        const int np = pages_of(a.pos);   // src's pages in use: copied whole, into dst's pages (reserve gave them)
         for (size_t l = 0; l < a.conv.size(); ++l) {
             if (a.conv[l]) {
                 CK(cudaMemcpyAsync(b.conv[l], a.conv[l], C * (g.ssm_d_conv - 1) * 4, cudaMemcpyDeviceToDevice, st));
                 CK(cudaMemcpyAsync(b.S[l], a.S[l], (size_t) g.ssm_v_heads * g.ssm_state_size * g.ssm_state_size * 4,
                                    cudaMemcpyDeviceToDevice, st));
             }
-            if (a.kc[l] && a.pos > 0) {
-                CK(cudaMemcpy2DAsync(b.kc[l], row, a.kc[l], row, used, (size_t) g.n_head_kv, cudaMemcpyDeviceToDevice, st));
-                CK(cudaMemcpy2DAsync(b.vc[l], row, a.vc[l], row, used, (size_t) g.n_head_kv, cudaMemcpyDeviceToDevice, st));
-            }
+        }
+        if (np > 0) {
+            const size_t row = m->kv_row(), HKV = (size_t) g.n_head_kv;
+            for (size_t l = 0; l < kc.size(); ++l)
+                if (kc[l])
+                    for (__half* p : {kc[l], vc[l]})
+                        k_copy_pages<<<dim3((unsigned) np, (unsigned) HKV), 256, 0, st>>>(
+                            reinterpret_cast<uint8_t*>(p), (size_t) pool_cells * row, (size_t) kPage * row, pg_of(src),
+                            pg_of(dst));
+            for (size_t l = 0; l < ikr.size(); ++l)
+                if (ikr[l]) {
+                    const size_t kb = (size_t) q4x::kIdxDim * sizeof(__half);
+                    k_copy_pages<<<dim3((unsigned) np, 1), 256, 0, st>>>(reinterpret_cast<uint8_t*>(ikr[l]), 0,
+                                                                         (size_t) kPage * kb, pg_of(src), pg_of(dst));
+                    k_copy_pages<<<dim3((unsigned) np, 1), 256, 0, st>>>(reinterpret_cast<uint8_t*>(ikp[l]), 0,
+                                                                         (size_t) (kPage / m->idx_blk) * kb, pg_of(src),
+                                                                         pg_of(dst));
+                }
         }
         CK(cudaMemcpyAsync(b.hlast, a.hlast, (size_t) m->res_width() * 4, cudaMemcpyDeviceToDevice, st));
-        for (size_t l = 0; l < a.ikr.size() && l < b.ikr.size(); ++l)
-            if (a.ikr[l] && b.ikr[l] && a.pos > 0) {
-                CK(cudaMemcpyAsync(b.ikr[l], a.ikr[l], (size_t) a.pos * q4x::kIdxDim * 2, cudaMemcpyDeviceToDevice, st));
-                CK(cudaMemcpyAsync(b.ikp[l], a.ikp[l], (size_t) (a.pos / m->idx_blk + 1) * q4x::kIdxDim * 2,
-                                   cudaMemcpyDeviceToDevice, st));
-            }
         if (a.ple_hist && b.ple_hist) {
             CK(cudaMemcpyAsync(b.ple_hist, a.ple_hist, (size_t) q4x::kPleHist * q4x::kHc * g.n_embd * 4,
                                cudaMemcpyDeviceToDevice, st));
@@ -3911,6 +4101,7 @@ struct Engine {
         Engine& L = *lst;   // the MTP block, the picks and hlast are the last stage's
         if (main_hybrid) D = std::min<int>(D, (int) (kRebalanceEvery - pos % kRebalanceEvery) - 1);
         const int T0 = (int) fix.size() + 1;   // the redo rows and the row of x
+        need(cur, pos + D + 1);   // the cells the drafts and the verify window write, on pages of the pool
         sync_all();
         L.on();
         // rows of the first MTP call: (hmain row i, fix[i]) at positions pos - fix.size() + i, then (hlast, x) at pos
@@ -3999,8 +4190,10 @@ struct Engine {
         const auto t0 = Clock::now();
         for_each([](Engine& e) { e.warming = true; });   // every stage (the layer dumps skip the warm-up)
         const int32_t filler = 198;   // a newline: any token works
-        // one prompt chunk (shorter when the context is: Qwen4's dense-exact cap), a GEMM chunk and a decode step
-        std::vector<int32_t> toks((size_t) std::max<int64_t>(kGemmT + 1, std::min<int64_t>(tmax, ctx - kGemmT - 4)), filler);
+        // one prompt chunk (shorter when the context is: Qwen4's dense-exact cap), a GEMM chunk and a decode step (and a
+        // speculative step: every cell of them within the context, so on the pooled cache's pages of one session)
+        std::vector<int32_t> toks(
+            (size_t) std::max<int64_t>(kGemmT + 1, std::min<int64_t>(tmax, ctx - 2 * kGemmT - kVerify - 4)), filler);
         process(toks.data(), (int64_t) toks.size(), [](int64_t) {});
         if (tmax > kGemmT + 1) process(toks.data(), kGemmT + 1, [](int64_t) {});   // the smallest GEMM chunk too
         process(&filler, 1, [](int64_t) {});
@@ -4521,7 +4714,8 @@ struct Serve {
         int nc = 0;
         for (int k = 0; k < S && nc < room; ++k) {
             const int i = (mtp_turn + k) % S;
-            if (!slots[(size_t) act[(size_t) i]].smp.needs_logits()) { cand[(size_t) i] = 1; ++nc; }
+            const int b = act[(size_t) i];   // (a proposal's row writes the cell after the next: on a page of the pool)
+            if (!slots[(size_t) b].smp.needs_logits() && E.reserve(b, E.sess_pos(b) + 2)) { cand[(size_t) i] = 1; ++nc; }
         }
         ++mtp_turn;
         // a candidate without a proposal gets its first one from the state its last row left
@@ -4624,6 +4818,7 @@ struct Serve {
             sl.draft_ready = false;
             if (!alive[(size_t) i] || !cand[(size_t) i]) continue;
             const int64_t p_new = ss.pos;   // commit_rows moved it: the cell of the token the next window feeds
+            if (!E.reserve(b, p_new + 1)) continue;   // (the proposal's rows write up to p_new: no page, no proposal)
             if (keep[(size_t) i] == 2) {
                 nx.push_back({b, sl.draft, p_new - 1, E.hmain + (size_t) r0 * N});
                 nx.push_back({b, last[(size_t) i], p_new, E.hmain + (size_t) (r0 + 1) * N});
@@ -4650,9 +4845,28 @@ struct Serve {
         }
     }
 
+    /// The pooled K / V cache: every decoding slot's next cell on a page.  A slot that cannot have one (the pool's pages
+    /// all held by decoding slots and the request being read, no idle session left to evict) ends here, as at the end of
+    /// its context ("length"; its session keeps what it holds), the first in slot order; its pages may then go to the next.
+    void pool_slots() {
+        for (int b = 0; b < E.n_sess; ++b) {
+            Slot& sl = slots[(size_t) b];
+            if (!sl.active || E.reserve(b, E.sess_pos(b) + 1)) continue;
+            std::fprintf(stderr, "lamina batch: slot %d: the K/V pool is full (%d cells: no free page, no idle session to "
+                         "evict): the answer ends at %lld tokens (%lld cells)\n", b, E.pool_cells, (long long) sl.produced,
+                         (long long) E.sess_pos(b));
+            serve_print("BDONE %d %lld length %.1f\n", b, (long long) sl.produced, ms_since(sl.t0));
+            sl.active = false;
+            E.sess[(size_t) b].active = false;
+            --n_active;
+        }
+    }
+
     /// One decode window over every active slot: one token each.
     void window() {
         poll_control();
+        pool_slots();
+        if (n_active == 0) return;
         if (E.bmtp && E.mtp_d > 0) {   // proposals need a row to spare and a slot that decodes greedily
             int act = 0, greedy = 0;
             for (const Slot& sl : slots)
@@ -4819,6 +5033,23 @@ struct Serve {
             return;
         }
         Engine::Sess& ss = E.sess[(size_t) s];
+        // the request's session is its own while it runs here: its pages are never evicted for another session's
+        struct HoldGuard {
+            Engine::Sess& x;
+            ~HoldGuard() { x.hold = false; }
+        } hold_guard{ss};
+        ss.hold = true;
+        // the pooled K / V cache: the prompt's cells must fit on the session's own pages, the free ones and those of idle
+        // sessions it may evict (not the decoding slots'), else the request is refused before anything changes
+        const int pg_need = Engine::pages_of((int64_t) ids.size()), pg_room = E.pool_room(s);
+        if (pg_need > pg_room) {
+            std::fprintf(stderr, "lamina serve: session %d: the K/V pool has no room for a prompt of %zu tokens (%d pages; %d "
+                         "free or idle of %d): refused\n", s, ids.size(), pg_need, pg_room, E.pool_pages);
+            serve_print("ERR the K/V pool has no room for this prompt (%zu tokens): %d of its %d cells are free or idle, the "
+                        "decoding slots hold the rest (--kv-pool-cells)\n", ids.size(), pg_room * Engine::kPage,
+                        E.pool_cells);
+            return;
+        }
         size_t reuse = match_len(ss, ids, ir.imgs);
         if (adm) {   // another session holding more of this prompt (the conversation was read alone): copy its state
             int src = -1;
@@ -4829,8 +5060,9 @@ struct Serve {
                 if (l > best) { best = l; src = i; }
             }
             if (src >= 0) {
-                E.copy_session(src, s);
-                reuse = best;
+                if (E.copy_session(src, s)) reuse = best;
+                else std::fprintf(stderr, "lamina batch: slot %d: no room in the K/V pool to copy session %d's conversation: "
+                                  "the prompt is read in its own session\n", s, src);
             }
         }
         E.select(s);
@@ -4838,6 +5070,12 @@ struct Serve {
             E.reset();
             ss.live.clear();
             ss.imgs.clear();
+        }
+        if (!E.reserve(s, (int64_t) ids.size())) {   // (the room was there above: not expected)
+            ss.live.clear();
+            ss.imgs.clear();
+            serve_print("ERR the K/V pool has no room for this prompt (%zu tokens) (--kv-pool-cells)\n", ids.size());
+            return;
         }
         if (geni) E.set_images(ir.rows, ir.cell_row, ir.mrope, (int64_t) ids.size(), ir.delta);
         else E.clear_images();
@@ -4953,7 +5191,9 @@ struct Serve {
             };
             if (!emit(nx)) break;
             if (n_active > 0) window();
-            if (spec && n_active == 0 && E.pos + E.mtp_d + 1 <= E.ctx) {
+            // (the pooled K / V cache: a speculative step writes up to mtp_d cells past x, a plain step x's; the request
+            // ends as at its context's end when the pool has no page for x)
+            if (spec && n_active == 0 && E.pos + E.mtp_d + 1 <= E.ctx && E.reserve(s, E.pos + E.mtp_d + 1)) {
                 const int a = E.spec_step(nx, fix, E.mtp_d, drafts, picks, &stop, decide ? &decide : nullptr);
                 offered += (long long) drafts.size();   // the drafts made (--spec-min-p can end them early)
                 accepted += a;
@@ -4973,6 +5213,12 @@ struct Serve {
                 continue;
             }
             if (E.pos + 1 > E.ctx) break;
+            if (!E.reserve(s, E.pos + 1)) {
+                std::fprintf(stderr, "lamina serve: session %d: the K/V pool is full (%d cells: no free page, no idle session "
+                             "to evict): the answer ends at %lld tokens (%lld cells)\n", s, E.pool_cells, produced,
+                             (long long) E.pos);
+                break;   // finish: "length"
+            }
             const int32_t one = nx;
             E.process(&one, 1, [](int64_t) {});
             ss.live.push_back(nx);
@@ -5061,6 +5307,7 @@ static int run_engine(int argc, char** argv) {
     double expert_vram = -1.0;
     bool warm = true;
     int expert_slots = 0, batch = 0, draft_vocab = -1;
+    int64_t kv_pool = 0;   // --kv-pool-cells: the pooled K / V cache's cells (0: every session at the full context)
     float spec_min_p = 0.f;
     bool mtp_sampled = false;
     std::vector<int> stage_gpus, layer_split;   // the layer split: the GPUs (the first the main one) and their layer counts
@@ -5123,6 +5370,7 @@ static int run_engine(int argc, char** argv) {
         else if (a == "--spec-min-p") spec_min_p = (float) std::atof(next().c_str());   // drafts while this sure (0: --mtp of them)
         else if (a == "--vision") vision = true;                                  // pictures (GENI): the encoder is lamina-vision's
         else if (a == "--batch" || a == "--slots") batch = std::atoi(next().c_str());   // sessions decoding together
+        else if (a == "--kv-pool-cells") kv_pool = std::atoll(next().c_str());           // the sessions' shared K / V cells
         else if (a == "--batch-mtp") batch_mtp = true;                                  // ... each verifying an MTP proposal
         else if (a == "--expert-vram") expert_vram = std::atof(next().c_str());   // GiB for the routed experts
         else if (a == "--cpu-threads") cpu_threads = std::atoi(next().c_str());
@@ -5142,7 +5390,8 @@ static int run_engine(int argc, char** argv) {
             if (val) ++i;
         } else {
             std::fprintf(stderr,
-                         "usage: lamina-q36 --model GGUF [--max-context 32768] [--chunk 512] [--no-graph]\n"
+                         "usage: lamina-q36 --model GGUF [--max-context 32768] [--chunk 512] [--no-graph] "
+                         "[--batch N] [--kv-pool-cells N]\n"
                          "       (--serve | --tokens IDS [--n 64] [--force IDS] [--dump-full-logits F] | --bench-pp N "
                          "--bench-tg N)\n");
             return 2;
@@ -5168,6 +5417,10 @@ static int run_engine(int argc, char** argv) {
     }
     if (kv != "fp16" && kv != "q8_0") {
         std::fprintf(stderr, "lamina: --kv takes fp16 or q8_0 on this path\n");
+        return 2;
+    }
+    if (kv_pool < 0) {
+        std::fprintf(stderr, "lamina: --kv-pool-cells takes a number of cells (0: every session at the full context)\n");
         return 2;
     }
     Model m;
@@ -5244,7 +5497,10 @@ static int run_engine(int argc, char** argv) {
         int kv_layers = m.has_mtp ? 1 : 0;   // the attention layers' K / V and the MTP block's
         for (const Layer& L : m.layers) kv_layers += L.attn ? 1 : 0;
         const double kv_one = (double) kv_layers * (double) m.g.n_head_kv * (double) m.kv_row() * 2.0, kv_shared = 512.0;
-        const double sess_extra = std::max(0.0, (double) ctx * (kv_one * ns + kv_shared) - 8192.0 * (kv_one + kv_shared));
+        // (the sessions' K / V: the pooled cache's cells, --kv-pool-cells or every session at the full context)
+        const double kv_cells = (double) Engine::pool_pages_for(kv_pool, ctx, std::min(ns, (int) Engine::kVerify)) *
+                                Engine::kPage;
+        const double sess_extra = std::max(0.0, kv_cells * kv_one + (double) ctx * kv_shared - 8192.0 * (kv_one + kv_shared));
         const double want = (double) experts + 1.1 * GiB + sess_extra;
         const bool fits = expert_slots <= 0 && (expert_vram < 0 ? want <= (double) fr
                                                                : (double) experts <= expert_vram * GiB);
@@ -5274,6 +5530,7 @@ static int run_engine(int argc, char** argv) {
                          fr / 1073741824.0, experts / 1073741824.0, chunk);
     }
     for (auto& S : stages) {
+        S->kv_pool_want = kv_pool;
         S->init(m, ctx, chunk, batch, vision);
         if (!place_experts(m, *S, expert_vram, cpu_threads, hybrid_rows, expert_slots, serve_mode, err)) {
             std::fprintf(stderr, "lamina: %s\n", err.c_str());
@@ -5374,6 +5631,7 @@ static int run_engine(int argc, char** argv) {
         }
         std::vector<float> rl;
         const auto r0 = Clock::now();
+        for (int k = 0; k < K; ++k) E.sess[(size_t) k].hold = true;   // (the pooled K / V cache: none evicted for another)
         for (int k = 0; k < K; ++k) {   // each prompt alone, its first row's logits
             E.select(k);
             E.reset();

@@ -87,3 +87,33 @@ workstation, a 32K context. Temperature 0, two short prompts, up to 512 output t
 - Set up for the full 262,144-cell context (both GPUs, no drafts), Lomina decodes 99.8 tok/s, about even with llama.cpp.
 - Sampled decode is about even: the drafts run at temperature 0 only.
 - The RTX 3060 alone reached 84 C in our case under long runs; two of its runs stopped at that limit.
+
+## Pooled K/V cache
+
+The batch slots of one GPU share one K/V cache pool, so each session can grow to `--max-context` cells while the card
+reserves less than slots x context (the rest of VRAM goes to routed experts).
+
+- **Flag:** `--kv-pool-cells N` (a server config passes it through its `args`): the pool's cells, rounded up to whole
+  pages of 256 cells. Default: `--batch` x `--max-context`, the memory of before, so every session reaches the full
+  context and nothing is ever evicted. The pool holds at least one session's full context and at most every session's;
+  with one session (and on both GPUs, where `--batch` is not allowed) it is that session's context.
+- **Layout:** every attention layer of a stage (and the MTP block) has one pool for K and one for V,
+  `[KV head][pool cells][row]` in the `--kv` format, and Qwen4 QSA one pool of raw indexer keys and one of pooled keys
+  (64 blocks a page). A session's page table (one per session, the same page in every pool) maps its logical page
+  `cell / 256` to a physical page; the kernels address cell `c` at `table[c / 256] * 256 + c % 256`. A 32-cell prompt
+  tile, a 256-cell decode chunk and a 4-cell QSA block never cross a page, so only addresses change: the logits are the
+  same bits as before for any pool size (arithmetic and launch shapes unchanged). The tables have fixed device addresses
+  per session, so the decode graphs stay valid. `LAMINA_Q36_KV_PAGES=reverse` or `shuffle` hands pages out in another
+  order (a check that every kernel reads through the table).
+- **Growth:** a session takes pages when it grows, before a forward writes its cells: a prompt all at once, a decode
+  step or batch window at a page boundary, a speculative step its drafts' cells. A conversation handed to another slot
+  (`copy_session`) is copied into pages of its own; a session that continues its live prefix keeps its pages.
+- **Eviction:** pages come from the free list, then from idle sessions (a cached conversation that no slot decodes and
+  no request is reading), least recently used first; the evicted session's held tokens are dropped and a later request
+  reads them again. A decoding slot or the request being read is never evicted. A session gives its pages back when it
+  is reset (a request that does not continue it).
+- **Limits:** a prompt that does not fit in the session's own, free and idle pages is refused before anything changes
+  (`ERR the K/V pool has no room for this prompt ...`). A decoding session that finds no page (the pool held by decoding
+  slots and the request being read) ends as at the end of its context (`length`, with a `K/V pool is full` line on
+  stderr); its pages become idle and the next slot that needs one may evict it. A request alone ends the same way; a
+  speculative step without room for its drafts falls back to a plain step.
