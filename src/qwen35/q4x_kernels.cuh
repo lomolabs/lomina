@@ -633,4 +633,334 @@ __global__ void __launch_bounds__(512) k_idx_select(const float* qn, const __hal
     if (tid == 0 && kBlk * nv <= P) set_cells(kBlk * nv, P - kBlk * nv + 1);
 }
 
+
+// ---- The decode selection on the whole GPU (a port of the main engine's qsa_select.cu: multi-row scores,
+// multi-block top-k, the attention's page list).  Each kernel gives the bits of the path it replaces (the parity tool
+// tools/qwen35/qsa_mb_parity.cu; full logits byte-compared): L1 k_idx_score_mr (LAMINA_Q4X_SEL_MR), L2 k_idx_topk_mb
+// (LAMINA_Q4X_SEL_TOPK), L3 k_sel_pages (LAMINA_Q4X_ATT_PLIST).  docs/QWEN4.md "QSA decode selection".
+constexpr int kSelMaxRows = 8;   // the rows of a decode step or window (the engine's kGemmT)
+
+/// L1: k_idx_score for every row of a decode step or window in one launch.  Grid: a fixed wave (the host's occupancy)
+/// going round over the key blocks, 256 threads.  A warp takes a block b at a time: lane j loads the pooled key's dims
+/// j, j + 32, j + 64, j + 96 once, and every later row on the same physical block (the rows of one session) reuses them;
+/// each row's score is k_idx_score's expression - the same FMA sequence (pinned with __fmaf_rn), xor tree and head
+/// order - so the same bits.  sc_g[t * max_pools + b] for every b < nv of row t; rows with nv <= n_top get none (they
+/// select every cell).  T <= kSelMaxRows, H <= 4.  Batch rows: row t on its session's keys (rcell / rpg / rslot).
+__global__ void __launch_bounds__(256) k_idx_score_mr(const float* qn, const __half* pooled, const int32_t* pg,
+                                                      float* sc_g, int max_pools, const int32_t* pos0, int T, int H,
+                                                      int kBlk, int n_top, float wscale, const int32_t* rcell = nullptr,
+                                                      const int32_t* const* rpg = nullptr,
+                                                      const int32_t* rslot = nullptr) {
+    __shared__ float qs[kSelMaxRows * 4 * kIdxDim];
+    __shared__ int s_nv[kSelMaxRows];
+    __shared__ const int32_t* s_pg[kSelMaxRows];
+    if ((int) threadIdx.x < T) {
+        const int t = threadIdx.x, P = rcell ? rcell[t] : *pos0 + t, nv = (P + 1) / kBlk;
+        s_nv[t] = nv > n_top ? nv : 0;
+        s_pg[t] = rcell ? rpg[rslot[t]] : pg;
+    }
+    __syncthreads();
+    const int nwb = (int) blockDim.x >> 5, warp = (int) threadIdx.x >> 5, lane = (int) threadIdx.x & 31;
+    int nv_max = 0;
+    for (int t = 0; t < T; ++t) nv_max = max(nv_max, s_nv[t]);
+    if ((int) blockIdx.x * nwb >= nv_max) return;
+    for (int i = threadIdx.x; i < T * H * kIdxDim; i += blockDim.x) qs[i] = qn[i];
+    __syncthreads();
+    for (int b = (int) blockIdx.x * nwb + warp; b < nv_max; b += (int) gridDim.x * nwb) {
+        const __half* kp_prev = nullptr;
+        float kv[kIdxDim / 32];
+        for (int t = 0; t < T; ++t) {
+            if (b >= s_nv[t]) continue;
+            const __half* kp = pooled + idx_block(s_pg[t], b, kBlk) * kIdxDim;
+            if (kp != kp_prev) {
+#pragma unroll
+                for (int j = 0; j < kIdxDim / 32; ++j) kv[j] = __half2float(kp[lane + 32 * j]);
+                kp_prev = kp;
+            }
+            const float* q = qs + (size_t) t * H * kIdxDim;
+            float acc = 0.f;
+            for (int h = 0; h < H; ++h) {
+                float d = 0.f;
+#pragma unroll
+                for (int j = 0; j < kIdxDim / 32; ++j) d = __fmaf_rn(q[h * kIdxDim + lane + 32 * j], kv[j], d);
+                for (int o = 16; o > 0; o >>= 1) d += __shfl_xor_sync(0xffffffffu, d, o);
+                acc = __fmaf_rn(fmaxf(d, 0.f), wscale, acc);
+            }
+            if (lane == 0) sc_g[(size_t) t * max_pools + b] = acc;
+        }
+    }
+}
+
+/// L2's per-row barrier state (device memory, zeroed at allocation; the last thread block out zeroes it again).  One
+/// set per engine: its selections run on its one stream, one at a time (the grid needs every block resident).
+constexpr int kTopkT = 256;                 // threads a block, one a histogram bin
+constexpr int kTopkRegRows = 8;             // rows of kTopkT blocks a thread keeps in registers
+constexpr int kTopkMinGroups = 32;          // 64-block groups a thread block takes at least (2,048 blocks)
+constexpr int kTopkMaxCh = 32;              // thread blocks a row
+struct TopkSync {
+    unsigned hist[4][256];
+    int eq[kTopkMaxCh];                     // a chunk's blocks equal to the cut
+    unsigned arrived, left;
+};
+__device__ __forceinline__ unsigned topk_ld_acquire(const unsigned* p) {
+    unsigned v;
+    asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+    return v;
+}
+/// until the row's A thread blocks have arrived `target` times in all
+__device__ __forceinline__ void topk_barrier(unsigned* arrived, unsigned target) {
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        __threadfence();
+        atomicAdd(arrived, 1u);
+        while (topk_ld_acquire(arrived) < target) __nanosleep(32);
+    }
+    __syncthreads();
+}
+/// The bits of word w for the cells [lo, P]
+__device__ __forceinline__ uint32_t sel_word(int w, int lo, int P) {
+    const int c0 = w << 5, a = max(lo, c0), b = min(P, c0 + 31);
+    if (a > b) return 0u;
+    const uint32_t hi = b - c0 == 31 ? 0xffffffffu : ((1u << (b - c0 + 1)) - 1u);
+    return hi & ~((1u << (a - c0)) - 1u);
+}
+
+/// L2: k_idx_select's mask from prescored rows (sc_g, as k_idx_score / k_idx_score_mr write it), each row's blocks
+/// split over up to kTopkMaxCh thread blocks: grid (A, T), kTopkT threads, A * T resident at once (the host sizes A).
+/// The rule is k_idx_select's: the n_top largest scores' blocks (keys: the raw bits, scores are >= +0), ties at the cut
+/// to the lower index, the incomplete tail block always; nv <= n_top: every cell up to P.  A row's chunks are whole
+/// 64-block groups (kBlk == 4: a group is one 256-cell page, 8 mask words), so each thread block writes whole words of
+/// its own; the 4 radix passes and the tie counts meet at device-memory barriers (topk_barrier).  Every one of the row's
+/// `words` is written, so the mask is k_idx_select's word for word.
+__global__ void __launch_bounds__(kTopkT) k_idx_topk_mb(const float* sc_g, int max_pools, uint32_t* mask, int words,
+                                                        const int32_t* pos0, int n_top, TopkSync* sync,
+                                                        const int32_t* rcell = nullptr) {
+    constexpr int W = kTopkT / 32;
+    __shared__ unsigned whist[W][256];
+    __shared__ unsigned hist[256];
+    __shared__ int s_e[W];
+    __shared__ int s_digit, s_need, s_e0, s_last;
+    const int t = blockIdx.y, c = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int P = rcell ? rcell[t] : *pos0 + t, nv = (P + 1) / 4;
+    uint32_t* row = mask + (size_t) t * words;
+    const int nthr = (int) gridDim.x * kTopkT;
+    if (nv <= n_top) {   // every cell up to P
+        for (int w = c * kTopkT + tid; w < words; w += nthr) row[w] = sel_word(w, 0, P);
+        return;
+    }
+    const int n64 = (nv + 63) >> 6;
+    const int A = min((int) gridDim.x, (n64 + kTopkMinGroups - 1) / kTopkMinGroups);
+    // the words past the groups (cells from 256 n64): the tail's cells, else 0
+    for (int w = 8 * n64 + c * kTopkT + tid; w < words; w += nthr) row[w] = sel_word(w, 4 * nv, P);
+    if (c >= A) return;
+    TopkSync& sy = sync[t];
+    const int g0 = (int) ((int64_t) n64 * c / A), g1 = (int) ((int64_t) n64 * (c + 1) / A);
+    const int b0 = g0 << 6, bend = g1 << 6, e1 = min(nv, bend);   // the chunk's blocks [b0, e1), its words [b0/8, bend/8)
+    const int nrows = (bend - b0 + kTopkT - 1) / kTopkT;
+    const float* sc = sc_g + (size_t) t * max_pools;
+    uint32_t key[kTopkRegRows];
+#pragma unroll
+    for (int i = 0; i < kTopkRegRows; ++i) {
+        const int b = b0 + i * kTopkT + tid;
+        key[i] = b < e1 ? __float_as_uint(sc[b]) : 0u;
+    }
+    // ---- radix select, k_idx_select's: the n_top-th largest key `thr`, and `need` of the keys equal to it are taken
+    unsigned prefix = 0u;
+    int need = n_top;
+    for (int p = 0; p < 4; ++p) {
+        const int shift = 24 - 8 * p;
+        const unsigned hm = p == 0 ? 0u : (0xffffffffu << (shift + 8));
+        for (int i = lane; i < 256; i += 32) whist[warp][i] = 0u;
+        __syncwarp();
+        int cd = -1;
+        unsigned cc = 0;   // a run of one digit is added at once
+        auto count = [&](uint32_t k) {
+            if ((k & hm) != prefix) return;
+            const int d = (int) ((k >> shift) & 255u);
+            if (d != cd) {
+                if (cc != 0) atomicAdd(&whist[warp][cd], cc);
+                cd = d;
+                cc = 0;
+            }
+            ++cc;
+        };
+#pragma unroll
+        for (int i = 0; i < kTopkRegRows; ++i)
+            if (b0 + i * kTopkT + tid < e1) count(key[i]);
+        for (int i = kTopkRegRows; i < nrows; ++i) {
+            const int b = b0 + i * kTopkT + tid;
+            if (b < e1) count(__float_as_uint(sc[b]));
+        }
+        if (cc != 0) atomicAdd(&whist[warp][cd], cc);
+        __syncthreads();
+        unsigned s = 0;
+#pragma unroll
+        for (int w = 0; w < W; ++w) s += whist[w][tid];
+        if (A > 1) {
+            if (s != 0) atomicAdd(&sy.hist[p][tid], s);
+            topk_barrier(&sy.arrived, (unsigned) A * (unsigned) (p + 1));
+            s = __ldcg(&sy.hist[p][tid]);
+        }
+        hist[tid] = s;
+        __syncthreads();
+        if (warp == 0) {
+            // the largest digit d with (keys with a digit >= d) >= need; lane l holds the bins 255 - 8l down to 248 - 8l
+            unsigned v[8], sum = 0;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                v[i] = hist[255 - (lane * 8 + i)];
+                sum += v[i];
+            }
+            unsigned incl = sum;
+#pragma unroll
+            for (int o = 1; o < 32; o <<= 1) {
+                const unsigned y = __shfl_up_sync(0xffffffffu, incl, o);
+                if (lane >= o) incl += y;
+            }
+            unsigned run = incl - sum;
+            int below = 0;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                run += v[i];
+                if (run < (unsigned) need) ++below;
+            }
+            for (int o = 16; o > 0; o >>= 1) below += __shfl_xor_sync(0xffffffffu, below, o);
+            const int digit = 255 - below;
+            unsigned gt = 0;
+#pragma unroll
+            for (int i = 0; i < 8; ++i)
+                if (255 - (lane * 8 + i) > digit) gt += v[i];
+            for (int o = 16; o > 0; o >>= 1) gt += __shfl_xor_sync(0xffffffffu, gt, o);
+            if (lane == 0) {
+                s_digit = digit;
+                s_need = need - (int) gt;
+            }
+        }
+        __syncthreads();
+        prefix |= (unsigned) s_digit << shift;
+        need = s_need;
+    }
+    const unsigned thr = prefix;
+    // ---- the chunk's keys equal to thr; the chunks' before it (the ties go to the lower index)
+    int eq = 0;
+#pragma unroll
+    for (int i = 0; i < kTopkRegRows; ++i)
+        if (b0 + i * kTopkT + tid < e1) eq += key[i] == thr;
+    for (int i = kTopkRegRows; i < nrows; ++i) {
+        const int b = b0 + i * kTopkT + tid;
+        if (b < e1) eq += __float_as_uint(sc[b]) == thr;
+    }
+    for (int o = 16; o > 0; o >>= 1) eq += __shfl_xor_sync(0xffffffffu, eq, o);
+    if (lane == 0) s_e[warp] = eq;
+    __syncthreads();
+    if (A > 1) {
+        if (tid == 0) {
+            int e = 0;
+            for (int w = 0; w < W; ++w) e += s_e[w];
+            sy.eq[c] = e;
+        }
+        topk_barrier(&sy.arrived, (unsigned) A * 5u);
+        if (tid == 0) {
+            int e0 = 0;
+            for (int k = 0; k < c; ++k) e0 += __ldcg(&sy.eq[k]);
+            s_e0 = e0;
+            s_last = atomicAdd(&sy.left, 1u) == (unsigned) A - 1;   // every thread block is past the last barrier
+        }
+        __syncthreads();
+        if (s_last) {   // the state back to zero for the next call
+            for (int i = tid; i < 4 * 256; i += kTopkT) (&sy.hist[0][0])[i] = 0u;
+            if (tid == 0) {
+                sy.arrived = 0u;
+                sy.left = 0u;
+            }
+        }
+    } else if (tid == 0) {
+        s_e0 = 0;
+    }
+    __syncthreads();
+    // ---- the chunk's words, a row of kTopkT blocks at a time: a warp's 32 blocks are 4 words (4 cells a block)
+    int e_run = s_e0;
+    const unsigned lt = (1u << lane) - 1u;
+    for (int i = 0; i < nrows; ++i) {
+        const int b = b0 + i * kTopkT + tid;
+        const bool in = b < e1;
+        uint32_t k = 0u;
+#pragma unroll
+        for (int r = 0; r < kTopkRegRows; ++r)
+            if (r == i) k = key[r];
+        if (i >= kTopkRegRows && in) k = __float_as_uint(sc[b]);
+        const bool g = in && k > thr, e = in && k == thr;
+        const unsigned me = __ballot_sync(0xffffffffu, e);
+        if (lane == 0) s_e[warp] = __popc(me);
+        __syncthreads();
+        int eb = e_run, re = 0;
+#pragma unroll
+        for (int w = 0; w < W; ++w) {
+            if (w < warp) eb += s_e[w];
+            re += s_e[w];
+        }
+        __syncthreads();   // s_e is the next row's
+        eb += __popc(me & lt);
+        const unsigned ms = __ballot_sync(0xffffffffu, g || (e && eb < need));
+        const int bw = b0 + i * kTopkT + warp * 32;   // the warp's first block
+        if (lane < 4 && bw < bend) {
+            const int w = (bw >> 3) + lane;   // its blocks 8 lane .. 8 lane + 7: cells 32 w .. 32 w + 31
+            if (w < words) {
+                const unsigned by = (ms >> (8 * lane)) & 255u;
+                uint32_t bits = 0u;
+#pragma unroll
+                for (int j = 0; j < 8; ++j)
+                    if ((by >> j) & 1u) bits |= 0xfu << (4 * j);
+                row[w] = bits | sel_word(w, 4 * nv, P);
+            }
+        }
+        e_run += re;
+    }
+}
+
+/// L3: the attention's page list - the ascending pages (kPoolPage cells) where some row selects a cell at or before
+/// its position: one list for a window's rows (grid 1), or a list a row (batch rows, rcell: grid T).  1024 threads.
+/// list[li * stride + i], count[li].  A page off the list has no selected cell for any of the rows, so k_attn_dec's
+/// walk over it skips every tile (m = -inf, l = 0, acc = +0) and k_attn_merge adds only +0 for it.  A row selects at
+/// most n_top blocks and the tail (each within one page), so a list holds at most rows (n_top + 1) pages: `cap`, which
+/// sizes k_attn_dec's grid; past it the kernel stops the run (__trap) rather than drop a page.
+__global__ void __launch_bounds__(1024) k_sel_pages(const uint32_t* sel, int words, const int32_t* pos0, int T,
+                                                    const int32_t* rcell, int n_pages, int cap, int32_t* list,
+                                                    int32_t* count, int stride) {
+    __shared__ int ws[32];
+    __shared__ int s_run;
+    const int li = blockIdx.x, r0 = rcell ? li : 0, r1 = rcell ? li + 1 : T;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nw = blockDim.x >> 5;
+    if (threadIdx.x == 0) s_run = 0;
+    __syncthreads();
+    for (int q0 = 0; q0 < n_pages; q0 += blockDim.x) {
+        const int p = q0 + threadIdx.x;
+        bool on = false;
+        if (p < n_pages)
+            for (int t = r0; t < r1 && !on; ++t) {
+                const int P = rcell ? rcell[t] : *pos0 + t;
+                if (p * kPoolPage > P) continue;
+                const uint32_t* wr = sel + (size_t) t * words;
+                for (int k = p * (kPoolPage / 32); k < min(words, (p + 1) * (kPoolPage / 32)) && !on; ++k) on = wr[k] != 0u;
+            }
+        const unsigned bal = __ballot_sync(0xffffffffu, on);
+        if (lane == 0) ws[warp] = __popc(bal);
+        __syncthreads();
+        int before = 0, tot = 0;
+        for (int w = 0; w < nw; ++w) {
+            if (w < warp) before += ws[w];
+            tot += ws[w];
+        }
+        const int idx = s_run + before + __popc(bal & ((1u << lane) - 1u));
+        if (on && idx < cap) list[(size_t) li * stride + idx] = p;
+        __syncthreads();
+        if (threadIdx.x == 0) s_run += tot;
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) {
+        if (s_run > cap) __trap();
+        count[li] = s_run;
+    }
+}
+
 }  // namespace q4x

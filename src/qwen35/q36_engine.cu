@@ -339,6 +339,11 @@ struct RowSel {
     // attends to cell c; null: every cell up to the row's position
     const uint32_t* sel = nullptr;
     int sel_words = 0;
+    // LAMINA_Q4X_ATT_PLIST: the decode attention's page list (q4x::k_sel_pages), one for the window's rows (cell
+    // null) or one a row: pages plist[li * plist_stride + i], i < pcount[li]; null: every page up to the position
+    const int32_t* plist = nullptr;
+    const int32_t* pcount = nullptr;
+    int plist_stride = 0;
 };
 /// Row t's page table
 __device__ __forceinline__ const int32_t* row_pages(const RowSel& rs, int t) { return rs.pgs ? rs.pgs[rs.slot[t]] : rs.pg; }
@@ -435,8 +440,12 @@ __global__ void __launch_bounds__(256) k_attn_dec(const float* q, const __half* 
     constexpr int HD = 256;
     extern __shared__ float smem[];
     const int G = (int) blockDim.x / 32, w = (int) threadIdx.x / 32, lane = (int) threadIdx.x % 32;
-    const int c = blockIdx.x, kvh = blockIdx.y, h = kvh * G + w;
     const int r0 = t0 + (int) blockIdx.z;   // the block's first row (rows_mode: its only one)
+    // with a page list (rs.plist) block x takes the list's x-th page, its partials at slot x; past the count it returns
+    const int li = rs.cell ? r0 : 0;
+    if (rs.plist && (int) blockIdx.x >= rs.pcount[li]) return;
+    const int c = rs.plist ? rs.plist[(size_t) li * rs.plist_stride + blockIdx.x] : (int) blockIdx.x;
+    const int kvh = blockIdx.y, h = kvh * G + w;
     int pos[NR];
 #pragma unroll
     for (int r = 0; r < NR; ++r) pos[r] = rs.cell ? rs.cell[r0 + r] : *pos0 + r0 + r;
@@ -551,7 +560,7 @@ __global__ void __launch_bounds__(256) k_attn_dec(const float* q, const __half* 
 #pragma unroll
     for (int r = 0; r < NR; ++r) {
         if (p0 > pos[r]) continue;
-        const size_t o = (size_t) ((r0 - t0 + r) * H + h) * n_chunk + c;
+        const size_t o = (size_t) ((r0 - t0 + r) * H + h) * n_chunk + blockIdx.x;   // (no list: blockIdx.x == c)
         float4* dst = reinterpret_cast<float4*>(pacc + o * HD) + lane * 2;
         dst[0] = make_float4(acc[r][0], acc[r][1], acc[r][2], acc[r][3]);
         dst[1] = make_float4(acc[r][4], acc[r][5], acc[r][6], acc[r][7]);
@@ -584,6 +593,37 @@ __global__ void k_attn_merge(const float* pacc, const float* pm, const float* pl
     const int row = blockIdx.x, t = t0 + row / H, h = row % H, d = threadIdx.x;
     const int npos = (rs.cell ? rs.cell[t] : *pos0 + t) + 1;
     const int nc = (npos + kChunkCells - 1) / kChunkCells;
+    if (rs.plist) {   // the listed pages (slot j: page lst[j]), ascending, those before the row's end
+        // A page between them (no row of the window selects a cell there) had m = -inf, l = 0, acc = +0: weight
+        // expf(-inf - M) = +0, so in the loop below it added +0 to num and den - a no-op except that it turns a -0 into +0.
+        // That +0 is added once for each gap (twice or more is the same), so the sums keep their bits.
+        const int li = rs.cell ? t : 0, n = rs.pcount[li];
+        const int32_t* lst = rs.plist + (size_t) li * rs.plist_stride;
+        float M = -INFINITY;
+        for (int j = 0; j < n && lst[j] < nc; ++j) M = fmaxf(M, pm[(size_t) row * n_chunk + j]);
+        float num = 0.f, den = 0.f;
+        int prev = -1;
+        for (int j = 0; j < n; ++j) {
+            const int c = lst[j];
+            if (c >= nc) break;
+            if (c > prev + 1) {
+                num = __fadd_rn(num, 0.f);
+                den = __fadd_rn(den, 0.f);
+            }
+            const size_t o = (size_t) row * n_chunk + j;
+            const float w = expf(pm[o] - M);
+            num += w * pacc[o * HD + d];
+            den += w * pl[o];
+            prev = c;
+        }
+        if (prev < nc - 1) {
+            num = __fadd_rn(num, 0.f);
+            den = __fadd_rn(den, 0.f);
+        }
+        const size_t gi = ((size_t) t * H + h) * HD + d;
+        out[gi] = num / den * sigm(gate[gi]);
+        return;
+    }
     float M = -INFINITY;
     for (int c = 0; c < nc; ++c) M = fmaxf(M, pm[(size_t) row * n_chunk + c]);
     float num = 0.f, den = 0.f;
@@ -2391,6 +2431,17 @@ struct Engine {
                 if (pools * sizeof(float) > (size_t) 88 * 1024 || (sel_pg && T > kGemmT))
                     sel_scratch = dalloc((size_t) kSelRows * pools);   // long contexts, or the prompt rows' grid scores
                 if (sel_mb || n_sess > 1) sc_dec = dalloc((size_t) kGemmT * pools);   // (batch rows score on the grid too)   // LAMINA_Q4X_SEL_MB: the decode rows' scores
+                if (sel_mr || sel_topk) {   // the grids from what the GPU holds at once (k_idx_topk_mb's barriers)
+                    int dev = 0, sms = 0, per = 0;
+                    CK(cudaGetDevice(&dev));
+                    CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
+                    CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, q4x::k_idx_score_mr, 256, 0));
+                    mr_grid = sms * std::max(per, 1);
+                    CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, q4x::k_idx_topk_mb, q4x::kTopkT, 0));
+                    topk_resident = sms * per;
+                    if (sel_topk && m->idx_blk == 4 && topk_resident >= kGemmT)
+                        topk_sync = dalloc_t<q4x::TopkSync>(kGemmT);   // zeroed
+                }
             }
             if (m->ple_layer >= 0 && (size_t) m->ple_layer >= l0 && (size_t) m->ple_layer < l1) {
                 pemb = dalloc(T * N); pkey = dalloc(T * HD_); pval = dalloc(T * N);
@@ -2513,6 +2564,10 @@ struct Engine {
         pacc = dalloc((size_t) att_rows * n_chunk * g.head_dim);
         pm = dalloc((size_t) att_rows * n_chunk);
         pl = dalloc((size_t) att_rows * n_chunk);
+        if (m->qsa && att_plist) {   // the decode attention's page lists
+            plist = dalloc_t<int32_t>((size_t) kGemmT * n_chunk);
+            pcount = dalloc_t<int32_t>(kGemmT);
+        }
         for (size_t l = 0; l < m->layers.size(); ++l) {   // the verify windows' GDN inputs (one set, whichever session runs)
             const Layer& L = m->layers[l];
             if (L.attn || l < l0 || l >= l1) {
@@ -2832,6 +2887,20 @@ struct Engine {
     const bool fuse_q = env_on("LAMINA_Q4X_FUSE_Q");
     void *hcn_q = nullptr, *hlo_q = nullptr;   // the q8_1 images of hcn and hlo (fuse_q), kGemmT rows
     const bool sel_mb = env_on("LAMINA_Q4X_SEL_MB");
+    // the decode selection on the whole GPU, each the same bits as the path it replaces (q4x_kernels.cuh;
+    // tools/qwen35/qsa_mb_parity.cu): sel_mr scores the window's rows in one launch (k_idx_score_mr), sel_topk takes the
+    // top-k on up to 32 blocks a row (k_idx_topk_mb, block size 4), att_plist walks the decode attention over the pages
+    // some row selects (k_sel_pages).  LAMINA_Q4X_<NAME>=0: off.
+    const bool sel_mr = env_on("LAMINA_Q4X_SEL_MR");
+    const bool sel_topk = env_on("LAMINA_Q4X_SEL_TOPK");
+    const bool att_plist = env_on("LAMINA_Q4X_ATT_PLIST");
+    q4x::TopkSync* topk_sync = nullptr;              // sel_topk: the rows' barrier state (null: k_idx_select)
+    int topk_resident = 0, mr_grid = 0;              // k_idx_topk_mb blocks the GPU holds at once; k_idx_score_mr's wave
+    int32_t *plist = nullptr, *pcount = nullptr;     // att_plist: the page lists [kGemmT][n_chunk] and counts [kGemmT]
+    int topk_grid(int T, int max_pools) const {     // a row's thread blocks: what its blocks need, all resident
+        const int want = ((max_pools + 63) / 64 + q4x::kTopkMinGroups - 1) / q4x::kTopkMinGroups;
+        return std::max(1, std::min({q4x::kTopkMaxCh, want, topk_resident / T}));
+    }
     // fa_skip: a prompt chunk's QSA attention walks only the tiles its tokens select (q36_attn.cuh k_fa_prompt; the same
     // bits: a tile no row sees changes nothing).  LAMINA_Q4X_FA_SKIP=0: every causal tile, masked.
     const bool fa_skip = env_on("LAMINA_Q4X_FA_SKIP");
@@ -3139,9 +3208,18 @@ struct Engine {
                                                    m->rope_base, m->eps);
             q4x::k_idx_q<<<dim3(T, Hh), D, 0, st>>>(iq, L.idx_qn, iqn, dpos, m->n_rot, m->rope_base, m->eps, d_rcell);
             if (sc_dec == nullptr) sc_dec = dalloc((size_t) kGemmT * max_pools);
+            if (sel_mr && mr_grid > 0 && T <= q4x::kSelMaxRows)   // every row in one launch
+                q4x::k_idx_score_mr<<<mr_grid, 256, 0, st>>>(iqn, ikp[li], nullptr, sc_dec, max_pools, dpos, T, Hh,
+                                                             m->idx_blk, m->idx_ntop, 1.0f / sqrtf((float) D), d_rcell,
+                                                             rs.pgs, d_rslot);
+            else
             q4x::k_idx_score<<<dim3((unsigned) ((max_pools + 63) / 64), (unsigned) T), 256, 0, st>>>(
                 iqn, ikp[li], nullptr, sc_dec, max_pools, dpos, Hh, m->idx_blk, m->idx_ntop, 1.0f / sqrtf((float) D), 0,
                 d_rcell, rs.pgs, d_rslot);
+            if (topk_sync != nullptr && T <= kGemmT)   // the top-k on up to 32 blocks a row
+                q4x::k_idx_topk_mb<<<dim3((unsigned) topk_grid(T, max_pools), (unsigned) T), q4x::kTopkT, 0, st>>>(
+                    sc_dec, max_pools, selm, sel_words, dpos, m->idx_ntop, topk_sync, d_rcell);
+            else
             q4x::k_idx_select<<<T, 512, 0, st>>>(iqn, ikp[li], nullptr, selm, sel_words, dpos, Hh, m->idx_blk, m->idx_ntop,
                                                 1.0f / sqrtf((float) D), 0, sc_dec, max_pools, true, d_rcell, rs.pgs,
                                                 d_rslot);
@@ -3156,8 +3234,16 @@ struct Engine {
         q4x::k_idx_q<<<dim3(T, Hh), D, 0, st>>>(iq, L.idx_qn, iqn, dpos, m->n_rot, m->rope_base, m->eps);
         const int max_pools = ctx / m->idx_blk + 1;
         if (sel_mb && sc_dec != nullptr && T <= kGemmT) {   // decode: the scores over the whole GPU, then the select
+            if (sel_mr && mr_grid > 0 && T <= q4x::kSelMaxRows)   // every row in one launch
+                q4x::k_idx_score_mr<<<mr_grid, 256, 0, st>>>(iqn, ikp[li], pg, sc_dec, max_pools, dpos, T, Hh, m->idx_blk,
+                                                             m->idx_ntop, 1.0f / sqrtf((float) D));
+            else
             q4x::k_idx_score<<<dim3((unsigned) ((max_pools + 63) / 64), (unsigned) T), 256, 0, st>>>(
                 iqn, ikp[li], pg, sc_dec, max_pools, dpos, Hh, m->idx_blk, m->idx_ntop, 1.0f / sqrtf((float) D));
+            if (topk_sync != nullptr)   // the top-k on up to 32 blocks a row
+                q4x::k_idx_topk_mb<<<dim3((unsigned) topk_grid(T, max_pools), (unsigned) T), q4x::kTopkT, 0, st>>>(
+                    sc_dec, max_pools, selm, sel_words, dpos, m->idx_ntop, topk_sync);
+            else
             q4x::k_idx_select<<<T, 512, 0, st>>>(iqn, ikp[li], pg, selm, sel_words, dpos, Hh, m->idx_blk, m->idx_ntop,
                                                 1.0f / sqrtf((float) D), 0, sc_dec, max_pools, true);
         } else if (sel_pg && sel_scratch != nullptr && T > kGemmT) {   // a prompt chunk: kSelRows rows' scores on the grid
@@ -3347,10 +3433,20 @@ struct Engine {
                 // flash-decoding over 256-cell chunks (k_attn_dec); the chunk grid covers every cell a row can see
                 // (graph mode: the whole context, past-the-end chunks return at once)
                 const int rows_per = att_rows / H;
+                int cap = n_chunk;   // with a selection, only the pages some row selects (k_sel_pages)
+                if (plist != nullptr && rs.sel != nullptr && T <= kGemmT) {
+                    cap = (int) std::min<int64_t>(n_chunk, (int64_t) (rows_mode ? 1 : T) * (m->idx_ntop + 1));
+                    q4x::k_sel_pages<<<rows_mode ? T : 1, 1024, 0, st>>>(rs.sel, rs.sel_words, dpos, T,
+                                                                         rows_mode ? d_rcell : nullptr, n_chunk, cap, plist,
+                                                                         pcount, n_chunk);
+                    rs.plist = plist;
+                    rs.pcount = pcount;
+                    rs.plist_stride = n_chunk;
+                }
                 for (int t0 = 0; t0 < T; t0 += rows_per) {
                     const int nt = std::min(rows_per, T - t0);
-                    const int nc = graph_mode ? n_chunk
-                                              : (int) std::min<int64_t>(n_chunk, (p0 + t0 + nt + kChunkCells - 1) / kChunkCells);
+                    const int nc = std::min(cap, graph_mode ? n_chunk
+                                                            : (int) std::min<int64_t>(n_chunk, (p0 + t0 + nt + kChunkCells - 1) / kChunkCells));
                     const int nr = rows_mode ? 1 : nt, G = H / HKV;
                     kAttnDec[m->kv_q8][nr - 1]<<<dim3(nc, HKV, rows_mode ? nt : 1), 32 * G, attn_dec_smem(G, nr), st>>>(
                         q, kc[li], vc[li], dpos, t0, H, pool_cells, 1.0f / sqrtf((float) HD), n_chunk, pacc, pm, pl, rs);

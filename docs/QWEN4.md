@@ -74,6 +74,59 @@ on timing). On both GPUs every expert is in VRAM and repeated temperature-0 answ
 
 ## Speed
 
+### Release numbers
+
+Measured with every change in this branch up to and including "QSA decode selection on the whole GPU" below, against
+llama.cpp 59b716523 with two small patches of ours (a server fix for a full K/V cache with MTP drafts, and AVX-512BW
+dot kernels for Q4_K, Q5_K and Q6_K experts; not part of Lomina). Same host for both. One GPU per server; the experts
+that do not fit in VRAM run on the CPU. Median of 3, tok/s. The first number is what the client sees, prompt reading
+and latency included; the engine's own decode rate is in parentheses.
+
+| Engine, GPU | First request, T0 | 1 stream, T0 | 1 stream, sampled | 34K prompt | Quote, T0 | 2 streams, T0 (total) | 2 streams, sampled (total) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Lomina, RTX 3090 | 122.5 (131.0) | 143.2 (148.3) | 119.3 (122.7) | 2,908.8 | 180.4 (214.5) | 187.7 or 200.4 (see below) | 162.6 |
+| Lomina, RTX 3060 | 62.3 (64.9) | 66.0 (67.8) | 58.9 (60.3) | 1,105.0 | 85.4 (100.7) | 82.5 | 74.9 |
+| llama.cpp, RTX 3090 | 46.8 (59.0) | 58.7 (61.8) | 61.1 (64.3) | 1,481.3 | 60.9 (70.3) | 79.5 | 79.2 |
+| llama.cpp, RTX 3060 | 29.1 (34.6) | 32.7 (34.8) | 33.5 (35.7) | 741.5 | 31.7 (37.3) | 44.3 | 43.3 |
+
+On the RTX 3090, Lomina decodes one stream at T0 2.4x faster than llama.cpp and reads the 34K prompt 2.0x faster.
+The gap is larger than in "First measurements of the port" below, where the RTX 3090 alone gave 153.8 against
+102.4 tok/s (1.5x). The conditions differ: that table is one stream at a 32K context with the GPU at 320 W; this
+one is a 2-slot server with a 262,144-cell pool and the GPU at 280 W. Most of the difference is llama.cpp's 1-stream T0 rate
+in this setup (102.4 there, 58.7 here); the cause was not measured.
+
+The first 2-stream rep is always the slowest, and how much depends on what ran before it. RTX 3090, 2 streams at T0:
+in the order of the table (after the sampled, prompt and quote steps) the reps were 141.4, 187.7 and 199.0, median
+187.7; a rerun 40 minutes later gave 143.8, 187.8 and 199.5. Right after the 1-stream steps, the order the per-change
+tests used, the reps were 185.5, 200.4 and 203.9, median 200.4 (prompt reading in that run: 2,894.1).
+
+Conditions:
+
+- Model: Unsloth's Qwen4-35B-A3B UD-Q4_K_XL. RTX 3090 at 280 W, RTX 3060 at 100 W.
+- CPU: 16 cores (0-7 and 20-27) of a two-socket Xeon Gold 6138, memory interleaved over both nodes.
+- 2 streams, each up to 262,144 tokens, sharing one 262,144-cell q8_0 K/V pool.
+- Lomina: `lamina-server` with `"parallel": 2` in its config and the arguments `--max-context 262144
+  --kv-pool-cells 262144 --kv q8_0 --hybrid-rows 128 --cpu-threads 16 --draft-vocab 65536 --mtp-sampled --batch-mtp
+  --prompt-group 8192 --spec-lookup 16`, the default prompt chunk of 2048, and the environment
+  `LAMINA_Q36_IL=exact LAMINA_QUEUE_FIFO=1`. RTX 3090: `--mtp 2 --expert-profile
+  data/qwen4-35b-a3b-ud-q4kxl-mixed19.strp`. RTX 3060: `--mtp 1`, `LAMINA_POOL_FUSED=1 LAMINA_ARENA_NUMA_SPLIT=1`.
+- Each server ran alone, with no other GPU job and no compiler running. The GPU cooled to 63 C or below before each
+  step; the peak was 72-76 C.
+- Steps per server: one first request on a fresh server (512 tokens), then 3 reps each of 1 stream T0, 1 stream
+  sampled, the 34K prompt (34,353 tokens, 1 output token), the quote, 2 streams T0 and 2 streams sampled.
+- Quote: a code edit that returns a 4,012-token file, 1,536 output tokens, reasoning off. Every Lomina run gave the
+  same answer. llama.cpp gave a different answer of the same length.
+- This summary does not give the sampling parameters of the sampled columns or the output length of the stream steps.
+- Exactness of this build: with the three QSA selection switches off it gives the same full logits as the build
+  before them (a 6,878-token prompt with 256 steps and a 64K prompt with 64 steps, both GPUs, fixed expert slots), and
+  with them on the same again. `--spec-lookup 16` gives the same served tokens as no lookup on both GPUs.
+
+The numbers in each commit message are A/B runs on the build at that commit, unless the message says otherwise. They
+show what each change does alone.
+The table above is what they give together.
+
+### First measurements of the port
+
 One stream, the same file, the same 16 CPU cores and GPU power caps (RTX 3090 at 320 W, RTX 3060 at 140 W), one
 workstation, a 32K context. Temperature 0, two short prompts, up to 512 output tokens, median tok/s:
 
@@ -490,3 +543,67 @@ the tokens that followed them there are the drafts, and one verify window checks
   - Sampled windows copy every row's logits to the host for `spec_decide` (as `--mtp-sampled` does).
   - Through lamina-server with the expert placement live, two-stream outputs depend on timing (batch windows rebalance
     by window count), with and without lookup; compare runs with `LAMINA_Q36_FIXED_SLOTS=1 --expert-slots S`.
+
+## QSA decode selection on the whole GPU
+
+At long context the decode step's cost grows with the position. The QSA indexer scores each 4-cell key block, picks the
+512 best blocks plus the incomplete tail, and attention reads only the selected cells. Before this change, three parts of
+a decode step still scaled with the context:
+
+- the block scores of each row in its own launch, so a verify window read every pooled key once per row;
+- the top-k (`k_idx_select`) on **one SM per row**: 4 radix passes over all scores (65,536 blocks at 262K);
+- the decode attention launched a block for every 256-cell page up to the position, and `k_attn_merge` walked every
+  page's partial, although at most 513 pages per row hold a selected cell.
+
+This change ports the main engine's `qsa_select.cu` structure. Each part has its own switch, and each one gives the same
+bits as the path it replaces:
+
+- **Multi-row scores (`LAMINA_Q4X_SEL_MR`, on; `=0` off):** `k_idx_score_mr` scores every row of a step or window in one
+  launch, on a fixed one-wave grid. A warp loads a pooled key block once and scores it for each row of the same session.
+  Each score uses `k_idx_score`'s expression: the same FMA order (pinned with `__fmaf_rn`), the same xor tree and the
+  same head order.
+- **Multi-block top-k (`LAMINA_Q4X_SEL_TOPK`, on; `=0` off):** `k_idx_topk_mb` splits each row's blocks over up to 32
+  thread blocks, with whole 64-block groups per thread block (one 256-cell page, 8 mask words). It runs
+  `k_idx_select`'s 4 radix passes, and the thread blocks meet at barriers in device memory.
+  - The rule is unchanged: the 512 largest scores, ties at the cut to the lower index, the tail always taken, dense rows
+    (512 blocks or fewer) take every cell.
+  - Every word of the row's mask is written, so the mask is the same word for word.
+  - The barrier needs every thread block resident. The grid is sized from the kernel's occupancy (at most 32 blocks a
+    row, at most what the GPU holds for the window's rows), and the barrier state belongs to the engine (one stream).
+- **Page list (`LAMINA_Q4X_ATT_PLIST`, on; `=0` off):** `k_sel_pages` lists, from the masks, the pages where some row of
+  the window selects a cell (batch rows: one list per row). `k_attn_dec` takes one listed page per block, and its grid
+  is capped at rows x 513 pages. `k_attn_merge` sums only the listed pages, in the same ascending order.
+  - A page off the list had m = -inf, l = 0 and acc = +0, so its terms in the merge are +0. The merge adds that +0 once
+    for each gap. Without it, a sum that is exactly -0 would come out as +0 under the old code and -0 here.
+  - A list longer than its cap stops the run (`__trap`) instead of dropping a page. A row selects at most 513 pages, so
+    this cannot happen.
+
+**Exactness:**
+
+- **Parity tool:** `tools/qwen35/qsa_mb_parity.cu` passed on the RTX 3090 and the RTX 3060, 4,240 cases each.
+  - L1 scores are identical byte for byte to `k_idx_score`'s, which nvcc already contracts to FFMA. Inputs: random FP16
+    keys and queries with zeros, -0, negatives and denormals; T = 1-8, H = 1-4, nv up to 65,536; shuffled pages; batch
+    rows.
+  - L2 masks are identical word for word to `k_idx_select`'s. Inputs: all scores equal, all zero, ties across the cut,
+    low-byte-only differences, denormals, +inf, nv = 513, nv around the 2,048-block chunk bounds, 262K, dense rows beside
+    selected ones, and 1 to 32 blocks per row. The barrier state is zero again after every launch.
+  - L3 lists equal a host walk of the masks.
+- **End to end:** full logits are byte-identical to the build before prompt lookup drafts (which are off by default)
+  with fixed slots on both GPUs, at 262K q8_0:
+  - a 64K prompt and 321 steps, with `--mtp` 0, 1 and 2 (the RTX 3090 only for 2);
+  - every switch off;
+  - a 1,900-token prompt whose decode crosses from dense to selected;
+  - 2 sessions in batch rows (`--batch-mtp`, `LAMINA_Q36_IL=exact`);
+  - a 250K prompt on the RTX 3090 and a 200K prompt on the RTX 3060.
+  The greedy server answers at 16K, 64K and 128K are identical too.
+
+**Speed** (one stream, 262K q8_0, `--mtp 1`, fixed slots, T0 decode of 256 tokens right after one long prompt, mean of
+2 reps; the build before is the mean of a run before and a run after the new build):
+
+| Context | RTX 3090 before | RTX 3090 after | RTX 3060 before | RTX 3060 after |
+|---|---:|---:|---:|---:|
+| 16K | 94.4 | 93.6 (-0.8%) | 56.5 | 56.6 (+0.1%) |
+| 64K | 89.2 | 89.5 (+0.4%) | 50.8 | 53.6 (+5.4%) |
+| 128K | 83.0 | 87.0 (+4.8%) | 47.6 | 50.5 (+6.1%) |
+
+The gain grows with the context. At 16K the change is within run-to-run spread. Prefill is unchanged.
