@@ -505,11 +505,15 @@ if(LAMINA_NATIVE_EXPERTS)
   target_include_directories(lamina_kernels_cpu PRIVATE third_party/ggml third_party/ggml-tq)
   if(LAMINA_CPU_X86)
     target_sources(lamina_kernels_cpu PRIVATE src/kernels/cpu/iq_avx512.cpp src/kernels/cpu/iq_avx2.cpp
-                                             src/kernels/cpu/kq_avx2.cpp src/kernels/cpu/q2_avx1.cpp
+                                             src/kernels/cpu/kq_avx2.cpp src/kernels/cpu/kq_avx512.cpp
+                                             src/kernels/cpu/q2_avx1.cpp
                                              src/kernels/cpu/iq_avx1.cpp src/kernels/cpu/tq_avx2.cpp
                                              src/kernels/cpu/tq_avx512.cpp)
+    # kq_avx512.cpp: AVX-512 F/BW/DQ/VL only (Skylake-SP has no VNNI or VBMI), reached behind cpu_avx512bw_ok().
+    # -ffp-contract=off: its float steps are ggml's, written out (FMAs explicit), and must stay as written.
     if(MSVC)
       set_source_files_properties(src/kernels/cpu/iq_avx512.cpp src/kernels/cpu/tq_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
+      set_source_files_properties(src/kernels/cpu/kq_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
       set_source_files_properties(src/kernels/cpu/iq_avx2.cpp src/kernels/cpu/tq_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
       set_source_files_properties(src/kernels/cpu/kq_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
       # older CPUs' kernels (AVX1, called behind cpu_avx1_ok() && !cpu_avx2_ok()): no FMA, no 256-bit integer ops
@@ -519,6 +523,8 @@ if(LAMINA_NATIVE_EXPERTS)
                                   "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx512vbmi;-mf16c;-mfma")
       set_source_files_properties(src/kernels/cpu/iq_avx2.cpp src/kernels/cpu/tq_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
       set_source_files_properties(src/kernels/cpu/kq_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
+      set_source_files_properties(src/kernels/cpu/kq_avx512.cpp PROPERTIES COMPILE_OPTIONS
+                                  "-mavx512f;-mavx512bw;-mavx512dq;-mavx512vl;-mfma;-mf16c;-ffp-contract=off")
       set_source_files_properties(src/kernels/cpu/q2_avx1.cpp src/kernels/cpu/iq_avx1.cpp PROPERTIES COMPILE_OPTIONS
                                   "-msse4.2;-mavx;-mno-avx2;-mno-fma;-mno-f16c")
     endif()
@@ -551,6 +557,13 @@ if(LAMINA_NATIVE_EXPERTS)
     add_executable(kq_parity src/kernels/cpu/kq_parity.cpp)
     target_link_libraries(kq_parity PRIVATE lamina_kernels_cpu)
     add_test(NAME kq_parity COMMAND kq_parity)
+    # kq_avx512.cpp's rows (Q4_K/Q5_K/Q6_K, both widths, 1-8 tokens, prefetch off and on) against ggml-cpu's vec_dot, bit
+    # for bit, on random blocks; --model GGUF: a model's own expert rows (read-only); --bench: the pool's row ranges
+    # streamed from DRAM, per thread and on several threads.  CPU only; skips (77) without AVX-512BW.
+    add_executable(kq512_parity src/kernels/cpu/kq512_parity.cpp)
+    target_link_libraries(kq512_parity PRIVATE lamina_kernels_cpu)
+    add_test(NAME kq512_parity COMMAND kq512_parity)
+    set_tests_properties(kq512_parity PROPERTIES SKIP_RETURN_CODE 77)
     # LAMINA_ARENA_NUMA_SPLIT: node ranges, page binding on a two-node host, and the fused layer's two node queues
     # against the single queue, bit for bit
     add_executable(numa_test src/kernels/cpu/numa_test.cpp)

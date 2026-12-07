@@ -177,3 +177,50 @@ tokens in one window.
     to 175 tok/s total). Proposal acceptance and the CUDA graphs of the new windows were not measured on their own. The
     graphs only run where no main layer has experts on the CPU, and the MTP rows' graph only with the whole MTP block
     in VRAM (on one RTX 3090 part of its experts stay on the CPU, so its rows run without a graph).
+
+## CPU experts on AVX-512 without VBMI
+
+With one GPU, the routed experts that are not in VRAM run in the CPU pool. On a CPU with AVX-512 but without VBMI
+(Skylake-SP Xeons such as the Xeon Gold 6138 here, which lack VNNI too, and Cascade Lake Xeons, which have VNNI) every one of their rows ran on ggml-cpu's 256-bit
+dot, one token at a time: the engine's AVX-512 expert kernel needs VNNI and VBMI.
+
+- **What changed:** `src/kernels/cpu/kq_avx512.cpp` computes this model's expert rows (Q4_K and Q5_K gate/up, Q5_K and
+  Q6_K down) with AVX-512 F/BW/DQ/VL, for 1 to 8 tokens at once. Each weight block is decoded once for all tokens of a
+  group, and the rows are prefetched 4 KiB ahead.
+- **Dispatch:** `native_gu_rows` and `native_down_rows` take it for Q4_K, Q5_K and Q6_K rows when `cpu_avx512bw_ok()`:
+  AVX-512 F, DQ, BW and VL, and the OS saves the AVX-512 state. Only that file is compiled for AVX-512, so the binary
+  still runs on AVX2-only CPUs. The i-quant AVX-512 kernel still needs VNNI and VBMI; nothing changed there.
+- **Exact:** every token's row is ggml-cpu's `vec_dot` to the bit, at any group size. The integer sums run in 512-bit
+  registers and fold back to ggml's eight lanes; every float step is ggml's, in ggml's order. For Q5_K, the kernel
+  rounds `summs += dmin * total` the way the build's ggml does (one FMA or not, `ggml_q5_K_mins_rounding()`); if that
+  cannot be told, Q5_K stays on ggml-cpu. `kq512_parity` checks it: random blocks (ggml-quantized and raw bytes), and
+  three experts of each of the 41 layers of this model's file (1, 3 and 8 tokens, both widths): all bit-exact. So the
+  output does not change and there is no quality switch.
+- **Switches** (read at first use):
+  - `LAMINA_NO_KQ512` set to any value, `0` included: ggml-cpu's dot, as before.
+  - `LAMINA_KQ512_WIDTH=256`: the integer sums in 256-bit registers (AVX-512VL forms). Same bits; it avoids the lower
+    AVX-512 clock of Skylake-SP. The default is 512.
+  - `LAMINA_KQ_PREFETCH` set to anything but `1` (for example `0`): no prefetch; `LAMINA_KQ_PREFETCH_BYTES=N`: another distance (64 to 65536).
+- **Kernel speed** (not the engine): Xeon Gold 6138, one token, the pool's row ranges (75 gate/up rows, 300 down rows)
+  of random experts in a 2 GiB buffer interleaved over both sockets, best of three; weight GB/s read:
+
+  | Rows | ggml-cpu, 1 core | AVX-512, 1 core | ggml-cpu, 4 cores | AVX-512, 4 cores |
+  | --- | ---: | ---: | ---: | ---: |
+  | Q4_K gate/up | 6.3 | 9.4 (1.47x) | 23.9 | 34.8 (1.46x) |
+  | Q5_K gate/up | 6.0 | 9.0 (1.49x) | 23.5 | 34.6 (1.47x) |
+  | Q6_K down | 5.2 | 8.9 (1.72x) | 19.5 | 33.1 (1.70x) |
+  | Q5_K down | 4.7 | 8.5 (1.81x) | 17.7 | 31.4 (1.77x) |
+
+  - Most of this is the prefetch: without it the kernel reads the rows only 1.00-1.07x faster than ggml-cpu. With two
+    tokens per expert, 1.58-2.03x.
+  - 256-bit registers with the same prefetch: 2-6% slower than 512-bit at one token, 7-19% at two. The 512-bit arms
+    showed a lower clock in some runs (cycles over wall time, up to 0.5 GHz less) and were still faster.
+  - On rows already in cache, one token: 0.98-1.32x ggml-cpu. The pool is bound by memory, not by the arithmetic.
+- **Limits:**
+  - In the engine (one GPU, experts on the CPU): full logits identical in 13 of 13 GPU checks; CPU pool time -26% with
+    the RTX 3060 (72.3 to 53.2 s) and -18% with the RTX 3090; RTX 3060 one-stream decode 38.3 to 45.7 tok/s at
+    temperature 0 and 35.9 to 42.6 sampled. Power caps and context of these runs were not recorded.
+  - Four cores of one socket cannot show the clock of 16 busy cores on two sockets, so the width is a switch.
+  - Only Q4_K, Q5_K and Q6_K rows (this model's). UD-Q6_K_XL's Q8_0 and Q5_1 rows keep their paths.
+  - CPUs with VNNI (Cascade Lake, Ice Lake and newer, Zen 4 and 5) take the same kernel for these rows; not measured
+    there.

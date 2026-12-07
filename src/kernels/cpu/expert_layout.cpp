@@ -140,6 +140,35 @@ bool cpu_avx2_ok() {
     return ok;
 }
 
+// kq_avx512.cpp's floor: AVX-512 F, DQ, BW, VL (Skylake-SP and newer; no VNNI or VBMI asked), the OS saving the
+// AVX-512 state, and the AVX2 floor (the file is also compiled with FMA and F16C).  LAMINA_FORCE_AVX2=1 and
+// LAMINA_FORCE_ISA answer no, as for cpu_avx512_ok().
+bool cpu_avx512bw_ok() {
+    static const bool ok = [] {
+        if (const char* f = std::getenv("LAMINA_FORCE_AVX2"); f != nullptr && f[0] == '1') return false;
+        if (cpu_isa_cap() < 3 || !cpu_avx2_ok()) return false;   // cpu_avx2_ok: leaf 7 exists and OSXSAVE is set
+#if defined(_MSC_VER)
+        const unsigned long long xcr0 = _xgetbv(0);
+#else
+        unsigned lo = 0, hi = 0;
+        __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
+        const unsigned long long xcr0 = ((unsigned long long) hi << 32) | lo;
+#endif
+        if ((xcr0 & 0xE6) != 0xE6) return false;          // XMM, YMM, opmask, ZMM_Hi256, Hi16_ZMM
+        unsigned r[4] = {0, 0, 0, 0};
+#if defined(_MSC_VER)
+        int x[4];
+        __cpuidex(x, 7, 0);
+        for (int i = 0; i < 4; ++i) r[i] = (unsigned) x[i];
+#else
+        __cpuid_count(7, 0, r[0], r[1], r[2], r[3]);
+#endif
+        const unsigned ebx = r[1];
+        return ((ebx >> 16) & 1u) && ((ebx >> 17) & 1u) && ((ebx >> 30) & 1u) && ((ebx >> 31) & 1u);   // F DQ BW VL
+    }();
+    return ok;
+}
+
 bool cpu_avx1_ok() {
     // AVX (Sandy Bridge, 2011): AVX + OSXSAVE with the OS saving the YMM state; FMA, F16C and AVX2 not needed.
     // From the Strata_Dirigo fork (rwkeyes).
@@ -308,6 +337,7 @@ void act_quant_any(const float* x, int n, ActQ& a) {
 // arm64: none of the x86 kernels exist, so every probe answers no and the experts run on ggml-cpu's dot products
 // (native_expert.cpp) or the scalar references (tq_cpu.cpp)
 bool cpu_avx512_ok() { return false; }
+bool cpu_avx512bw_ok() { return false; }
 bool cpu_avx2_ok() { return false; }
 bool cpu_avx1_ok() { return false; }
 bool cpu_gather_fast() { return false; }

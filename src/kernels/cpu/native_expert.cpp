@@ -7,6 +7,7 @@
 #include "lamina/kernels/cpu/iq_avx2.hpp"
 #include "lamina/kernels/cpu/iq_avx1.hpp"
 #include "lamina/kernels/cpu/kq_avx2.hpp"
+#include "lamina/kernels/cpu/kq_avx512.hpp"
 #include "lamina/kernels/cpu/expert_layout.hpp"
 #include "lamina/kernels/cpu/hadamard.hpp"
 #include "lamina/kernels/cpu/tq_cpu.hpp"
@@ -46,6 +47,8 @@ bool iq512_supported(int type) noexcept {
 bool iq256_supported(int type) noexcept {
     return type == 16 || type == 17 || type == 18 || type == 21 || type == 22 || type == 23;
 }
+
+bool kq512_supported(int type) noexcept { return type == 12 || type == 13 || type == 14; }
 
 bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt& f, std::string& err) {
     init_once();
@@ -133,6 +136,42 @@ bool q8k_avx2(int type) {
 bool q8k_avx1(int type) {
     static const bool on = !cpu_avx2_ok() && cpu_avx1_ok() && std::getenv("LAMINA_NO_Q8K_AVX1") == nullptr;
     return on && type == (int) GGML_TYPE_Q8_K;
+}
+
+// The AVX-512BW K-quant rows (kq_avx512.cpp): Q4_K / Q5_K / Q6_K gate/up and down rows on a CPU with AVX-512 F/BW/DQ/VL,
+// VNNI and VBMI not needed (Skylake-SP and Cascade Lake Xeons run them; cpu_avx512_ok() is false there).  Every token's
+// row is ggml-cpu's vec_dot to the bit, at any group size, so they take one token too and no output changes.  Read on
+// first use (lamina-server applies its config's "env" after start):
+//   LAMINA_NO_KQ512 (set): ggml-cpu's dot as before (or kq_avx2.cpp's with LAMINA_KQ256 / LAMINA_KQ_PREFETCH);
+//   LAMINA_KQ512_WIDTH=256: the integer chain in ymm (AVX-512VL forms), else zmm; the same bits either way;
+//   the rows are prefetched 4096 bytes ahead BY DEFAULT on this path (kq_avx2.cpp's prefetch, opt-in there): on a Xeon
+//   Gold 6138 it took the pool's 75-row gate/up and 300-row down ranges from DRAM 1.45-1.8x faster at one token, on
+//   one thread and on four (kq512_parity --bench), and a prefetch never changes a result.  LAMINA_KQ_PREFETCH set to
+//   anything but 1 (e.g. 0) turns it off; LAMINA_KQ_PREFETCH_BYTES sets the distance (64..65536).
+// Q5_K only where ggml_q5_K_mins_rounding() tells how this build's ggml rounds its mins (else ggml-cpu's dot).
+struct Kq512Use {
+    bool on = false, q5k = false;
+    Kq512Mode mode;
+};
+const Kq512Use& kq512_use() {
+    static const Kq512Use u = [] {
+        Kq512Use v;
+        v.on = cpu_avx512bw_ok() && std::getenv("LAMINA_NO_KQ512") == nullptr;
+        if (!v.on) return v;
+        const char* w = std::getenv("LAMINA_KQ512_WIDTH");
+        v.mode.width = w != nullptr && std::atoi(w) == 256 ? 256 : 512;
+        const int q5 = ggml_q5_K_mins_rounding();
+        v.q5k = q5 >= 0;
+        v.mode.q5k_fma = q5 > 0 ? 1 : 0;
+        const char* pf = std::getenv("LAMINA_KQ_PREFETCH");
+        v.mode.prefetch = kq256_prefetch_from(pf == nullptr ? "1" : pf, std::getenv("LAMINA_KQ_PREFETCH_BYTES"));
+        return v;
+    }();
+    return u;
+}
+bool kq512_takes(int type) {
+    const Kq512Use& u = kq512_use();
+    return u.on && kq512_supported(type) && (type != (int) GGML_TYPE_Q5_K || u.q5k);
 }
 #endif
 
@@ -264,6 +303,11 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
     // LAMINA_KQ_PREFETCH=1: the same kernels prefetch the rows ahead (kq_avx2.cpp), which is what the CPU pool is bound
     // by, so they take every group size, one token included, and UD-Q6_K_XL's Q6_K and Q8_0 gate/up too.
     static const bool kq_pf = cpu_avx2_ok() && kq256_prefetch() > 0;
+    // Q4_K / Q5_K / Q6_K on an AVX-512BW CPU: kq_avx512.cpp, the same bits as every path below for these formats
+    if (kq512_takes(f.gu_type)) {
+        kq512_gu_rows(f.gu_type, kq512_use().mode, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
+        return;
+    }
     if (kq_pf && kq256_supported(f.gu_type)) {
         kq256_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
         return;
@@ -323,6 +367,11 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
     // rows above, where `avx512` tested cpu_avx512_ok() and `avx2` did not.
     // with LAMINA_KQ_PREFETCH=1 one token too: the prefetch is the gain there (kq_avx2.cpp)
     static const bool kq_pf = cpu_avx2_ok() && kq256_prefetch() > 0;
+    // Q4_K / Q5_K / Q6_K down rows on an AVX-512BW CPU (kq_avx512.cpp; ggml's dot to the bit, any group size)
+    if (kq512_takes(f.d_type)) {
+        kq512_rows(f.d_type, kq512_use().mode, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
+        return;
+    }
     if (cpu_avx2_ok() && ((kq && nt >= 2) || kq_pf) && (f.d_type == 7 || f.d_type == 8)) {   // Q5_1 / Q8_0 down: bit-exact, any group size
         kq256_rows(f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
         return;
