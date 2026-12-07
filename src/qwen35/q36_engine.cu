@@ -19,6 +19,7 @@
 // Modes: --serve (lamina-server's engine protocol: READY / GEN / T / DONE / STOP / PP), --tokens IDS or --tokens-file F
 // [--n N] [--force IDS] [--dump-full-logits F] (tools/qwen35/kl.py's reference interface), --bench-pp N / --bench-tg N.
 #include "lamina/artifact/gguf_reader.hpp"
+#include "lamina/core/expert_cache.hpp"   // the STRP profile reader / writer
 #include "lamina/core/cuda_host.hpp"
 #include "lamina/core/family_layout.hpp"
 #include "lamina/kernels/fused_gdn.hpp"
@@ -2024,6 +2025,12 @@ struct Engine {
     struct Hy {
         std::vector<int> slot_of, exp_in_slot;
         std::vector<double> score;   // routing counts, halved at each rebalance
+        // the prompt's counts until its end (scaled to rb_prompt there), the undecayed counts for
+        // --expert-profile-save (kept rows as counted, each prompt scaled), and the placement counters: hybrid entries
+        // on the GPU / CPU (all, and decode / verify rows only), slot replacements, rebalances that decayed this layer
+        std::vector<double> pscore, heat;
+        long long st_gpu = 0, st_cpu = 0, st_dgpu = 0, st_dcpu = 0, st_swaps = 0, st_decays = 0;
+        long long rq_dgpu = 0, rq_dcpu = 0, rq_swaps = 0;   // the counters at the last per-request line
         int32_t* slot_of_d = nullptr;
 #if defined(LAMINA_Q36_CPU_POOL)
         lamina::kernels::cpu::NativeFmt fmt;
@@ -2072,6 +2079,137 @@ struct Engine {
     bool mtp_in_seq = false;       // forward_mtp: the group's stream holds the MTP block's layer (no stream of its own)
     long long hy_cpu = 0, hy_gpu = 0, hy_swaps = 0;   // entries computed on the CPU / GPU, slot replacements
     double hy_cpu_ms = 0;
+    // ---- expert placement.  rb_mode 0: the rebalance as before (the default); 1: ranked
+    // (LAMINA_Q36_REBALANCE=ranked): one list of moves over all layers sorted by gain, a candidate needs a count of
+    // rb_min and a gain of rb_gain over the slot's resident, every layer decayed by rb_decay each call, each prompt's
+    // counts scaled to rb_prompt a layer at its end, rb_swaps moves a decode call.  Synchronous at the same fixed
+    // positions as before, so the placement stays a function of the kept-token history.  The counters
+    // (LAMINA_Q36_HY_STATS=1) and the profile's heat never change what runs.  Defaults tuned from the counters
+    // (2026-12-05, RTX 3090 and RTX 3060 at 262K): 32 moves a call and a decay of 0.875 (a memory of about 256 tokens);
+    // decay 0.5 forgot too fast (lower hit rates than the default rebalance), 0.97 adapted slower on new topics.  The
+    // prompt total defaults to a layer's settled decode counts: top_k x 32 / (1 - decay), 2,048 for Qwen4.
+    int rb_mode = 0, rb_swaps = 32;
+    double rb_min = 2.0, rb_gain = 1.5, rb_decay = 0.875, rb_prompt = 2048.0;
+    bool hy_stats_on = false;
+    bool in_prompt = false;   // process(): a prompt's chunks run (their counts go to pscore until after_prompt)
+    long long rb_calls = 0;   // rebalances since the warm-up
+    std::string prof_save;    // --expert-profile-save (written at exit)
+    std::vector<std::pair<int32_t, int32_t>> prof_ranked;   // --expert-profile's ranking (the save's prior)
+    void rb_init() {
+        const char* v = std::getenv("LAMINA_Q36_REBALANCE");
+        rb_mode = v != nullptr && std::string(v) == "ranked" ? 1 : 0;
+        auto num = [](const char* name, double def) {
+            const char* s = std::getenv(name);
+            return s != nullptr && *s ? std::strtod(s, nullptr) : def;
+        };
+        rb_swaps = std::max(1, (int) num("LAMINA_Q36_RB_SWAPS", 32));
+        rb_min = num("LAMINA_Q36_RB_MIN", 2.0);
+        rb_gain = num("LAMINA_Q36_RB_GAIN", 1.5);
+        rb_decay = std::min(0.999, std::max(0.0, num("LAMINA_Q36_RB_DECAY", 0.875)));
+        rb_prompt = num("LAMINA_Q36_RB_PROMPT", (double) m->top_k * kRebalanceEvery / (1.0 - rb_decay));
+        const char* hs = std::getenv("LAMINA_Q36_HY_STATS");
+        hy_stats_on = hs != nullptr && *hs && std::string(hs) != "0";
+        if (m->hybrid && rb_mode == 1)
+            std::fprintf(stderr, "lamina: ranked rebalance (LAMINA_Q36_REBALANCE=ranked): %d moves a decode call (every %d "
+                         "positions), %d after a prompt, candidate count >= %g, gain >= %g, decay %g a call, each "
+                         "prompt's counts scaled to %g a layer\n", rb_swaps, kRebalanceEvery, hybrid_swaps_after_prompt,
+                         rb_min, rb_gain, rb_decay, rb_prompt);
+    }
+    /// One routed entry's count (n entries of expert ex): during a prompt into pscore (and, as before, into score
+    /// unless ranked); otherwise into score and heat.
+    void add_count(Hy& H, int ex, double c) {
+        if (in_prompt) {
+            if (rb_mode == 0) H.score[(size_t) ex] += c;
+            H.pscore[(size_t) ex] += c;
+        } else {
+            H.score[(size_t) ex] += c;
+            H.heat[(size_t) ex] += c;
+        }
+    }
+    /// A prompt's end: its counts, scaled to rb_prompt a layer, into heat (and into score when ranked), then the
+    /// post-prompt rebalance as before.
+    void after_prompt() {
+        in_prompt = false;
+        if (!m->hybrid) return;
+        for (Hy& H : hy) {
+            if (H.pscore.empty()) continue;
+            double t = 0;
+            for (const double v : H.pscore) t += v;
+            if (t > 0) {
+                const double f = rb_prompt / t;
+                for (size_t e = 0; e < H.pscore.size(); ++e) {
+                    const double v = H.pscore[e] * f;
+                    H.heat[e] += v;
+                    if (rb_mode == 1) H.score[e] += v;
+                }
+            }
+            std::fill(H.pscore.begin(), H.pscore.end(), 0.0);
+        }
+        rebalance(hybrid_swaps_after_prompt);
+    }
+    void rebalance_decode() { rebalance(rb_mode == 1 ? rb_swaps : 8); }
+    /// LAMINA_Q36_HY_STATS=1: per layer, the decode / verify rows' GPU hit rate (percent, -1: none) and the slot
+    /// replacements since the last such line, on one line (`what`: the request that ended).
+    void hy_stats_line(const char* what) {
+        if (!hy_stats_on || !m->hybrid) return;
+        std::string hit, sw;
+        long long tg = 0, tc = 0, ts = 0;
+        for (Hy& H : hy) {
+            const long long g = H.st_dgpu - H.rq_dgpu, c = H.st_dcpu - H.rq_dcpu, s = H.st_swaps - H.rq_swaps;
+            char b[32];
+            std::snprintf(b, sizeof b, "%s%.1f", hit.empty() ? "" : " ", g + c ? 100.0 * (double) g / (double) (g + c) : -1.0);
+            hit += b;
+            std::snprintf(b, sizeof b, "%s%lld", sw.empty() ? "" : " ", s);
+            sw += b;
+            tg += g;
+            tc += c;
+            ts += s;
+            H.rq_dgpu = H.st_dgpu;
+            H.rq_dcpu = H.st_dcpu;
+            H.rq_swaps = H.st_swaps;
+        }
+        std::fprintf(stderr, "lamina: hy-stats %s: decode entries %lld, GPU hit %.2f%%, swaps %lld; hit%% by layer [%s]; "
+                     "swaps by layer [%s]\n", what, tg + tc, tg + tc ? 100.0 * (double) tg / (double) (tg + tc) : 0.0, ts,
+                     hit.c_str(), sw.c_str());
+    }
+    /// The run's per-layer table (at exit, LAMINA_Q36_HY_STATS=1).
+    void hy_stats_table() {
+        if (!hy_stats_on || !m->hybrid) return;
+        std::fprintf(stderr, "lamina: hy-stats: %lld rebalances (mode %s); per layer: entries GPU / CPU (hit%%), decode "
+                     "rows GPU / CPU (hit%%), swaps, rebalances that decayed it\n", rb_calls, rb_mode ? "ranked" : "default");
+        for (size_t li = 0; li < hy.size(); ++li) {
+            const Hy& H = hy[li];
+            const long long a = H.st_gpu + H.st_cpu, d = H.st_dgpu + H.st_dcpu;
+            std::fprintf(stderr, "lamina: hy-stats layer %2zu%s: %lld / %lld (%.1f%%), decode %lld / %lld (%.1f%%), swaps %lld, "
+                         "decayed %lld\n", li, li >= m->layers.size() ? " (MTP)" : "", H.st_gpu, H.st_cpu,
+                         a ? 100.0 * (double) H.st_gpu / (double) a : 0.0, H.st_dgpu, H.st_dcpu,
+                         d ? 100.0 * (double) H.st_dgpu / (double) d : 0.0, H.st_swaps, H.st_decays);
+        }
+    }
+    /// --expert-profile-save: the heat of every state index (the MTP block as layer n_layers) blended with the starting
+    /// profile (blend_learned_profile), written in the STRP format at n_layers + 1.
+    bool save_profile(std::string& err) {
+        const int64_t nl = (int64_t) m->layers.size() + 1, ne = m->g.n_expert;
+        std::vector<double> heat((size_t) (nl * ne), 0.0);
+        double total = 0;
+        for (size_t li = 0; li < hy.size(); ++li) {
+            const int64_t pl = li < l1 - l0 ? (int64_t) (l0 + li) : nl - 1;
+            for (int64_t e = 0; e < ne && e < (int64_t) hy[li].heat.size(); ++e) {
+                heat[(size_t) (pl * ne + e)] = hy[li].heat[(size_t) e];
+                total += hy[li].heat[(size_t) e];
+            }
+        }
+        if (total <= 0) {   // nothing counted (an early exit): keep whatever the file holds
+            err = "no routing counted: " + prof_save + " not written";
+            return false;
+        }
+        const auto ranked = lamina::core::blend_learned_profile(nl, ne, heat, prof_ranked, 1.0);
+        if (!lamina::core::write_expert_profile(prof_save, nl, ne, ranked, err)) return false;
+        std::fprintf(stderr, "lamina: expert profile saved to %s (%lld x %lld, %zu pairs, heat %.0f%s)\n", prof_save.c_str(),
+                     (long long) nl, (long long) ne, ranked.size(), total,
+                     prof_ranked.empty() ? "" : ", blended with the starting profile");
+        return true;
+    }
     // decode / verify rows: their routing is counted once the rows are kept (commit), so a verify window's rejected
     // drafts never move the slots; the slots follow the counts at every kRebalanceEvery-th position exactly (a
     // window never steps over one), so plain and speculative decoding see the same slot tables at every position
@@ -2082,14 +2220,18 @@ struct Engine {
         const int Kp = (int) m->top_k;
         for (size_t li = 0; li < row_ids.size() && li < hy.size(); ++li)
             if (!row_ids[li].empty())
-                for (int e = 0; e < n * Kp; ++e) hy[li].score[(size_t) row_ids[li][(size_t) e]] += 1.0;
+                for (int e = 0; e < n * Kp; ++e) {
+                    const size_t x = (size_t) row_ids[li][(size_t) e];
+                    hy[li].score[x] += 1.0;
+                    hy[li].heat[x] += 1.0;
+                }
     }
     void after_rows(int n) {   // a decode step / verify window kept n rows: count them, rebalance at the boundary
         if (!m->hybrid) return;
         count_rows(n);
         if (pos % kRebalanceEvery == 0) {
             CK(cudaStreamSynchronize(st));
-            rebalance(8);
+            rebalance_decode();
         }
     }
 
@@ -3275,7 +3417,7 @@ struct Engine {
             if (lhy(li)) CK(cudaMemcpyAsync(h_cnt + li * g.n_expert, rcnt, (size_t) ne * 4, cudaMemcpyDeviceToHost, st));
             CK(cudaStreamSynchronize(st));
             if (lhy(li))
-                for (int e = 0; e < ne; ++e) hy[li].score[(size_t) e] += h_cnt[li * g.n_expert + e];
+                for (int e = 0; e < ne; ++e) add_count(hy[li], e, (double) h_cnt[li * g.n_expert + e]);
             const int64_t maxr = hpin[10];
             const uint8_t* wbase = lhy(li) ? stream_take((int) li) : L.blobs;
             MMQ::quantize(h, ent_tok, mq_x, L.L.gu_type, N, N, n_ent, st);
@@ -3638,7 +3780,7 @@ struct Engine {
         }
         for (int e = 0; e < n_ent; ++e) {
             const int ex = h_ids[e];
-            if (!defer) H.score[(size_t) ex] += 1.0;
+            if (!defer) add_count(H, ex, 1.0);
             h_miss[e] = H.slot_of[(size_t) ex] < 0;
             if (!h_miss[e]) continue;
             ++n_miss;
@@ -3661,6 +3803,12 @@ struct Engine {
         }
         hy_cpu += n_miss;
         hy_gpu += n_ent - n_miss;
+        H.st_cpu += n_miss;
+        H.st_gpu += n_ent - n_miss;
+        if (!in_prompt) {   // decode: steps, verify windows (drafts included), MTP drafts, batch windows
+            H.st_dcpu += n_miss;
+            H.st_dgpu += n_ent - n_miss;
+        }
         if (n_miss == 0) return;
         // LAMINA_POOL_FUSED=1: one phase (gate/up parts, then down parts, no barrier or host quantization between them;
         // above kMaxSplitMulti experts it runs the two phases).  The same rows with the same kernel and the same h: the
@@ -3677,11 +3825,80 @@ struct Engine {
 #endif
     }
 
+    /// LAMINA_Q36_REBALANCE=ranked: per layer the candidates (not resident, count >= rb_min, highest first) paired
+    /// with the residents (lowest first) while the gain is >= rb_gain; every layer's moves in one list sorted by gain
+    /// (then layer, then expert), the first max_swaps applied; then every layer's counts decayed.  The order is a
+    /// function of the counts alone (every tie broken by index), so a fresh process repeats it.
+    void rebalance_ranked(int max_swaps) {
+        const int64_t ne = m->g.n_expert;
+        struct Mv {
+            double gain;
+            int li, ex, s;
+        };
+        std::vector<Mv> mv;
+        std::vector<int> cand, vict;
+        for (size_t li = 0; li < hy.size(); ++li) {
+            Hy& H = hy[li];
+            const int n_slots = layer_at((int) li).n_slots;
+            if (n_slots <= 0 || n_slots >= ne) continue;
+            auto sc = [&](int ex) { return H.score[(size_t) ex]; };
+            cand.clear();
+            vict.clear();
+            for (int ex = 0; ex < ne; ++ex)
+                if (H.slot_of[(size_t) ex] < 0 && sc(ex) >= rb_min) cand.push_back(ex);
+            for (int s = 0; s < n_slots; ++s) vict.push_back(s);
+            std::sort(cand.begin(), cand.end(), [&](int a, int b) { return sc(a) != sc(b) ? sc(a) > sc(b) : a < b; });
+            std::sort(vict.begin(), vict.end(), [&](int a, int b) {
+                const double x = sc(H.exp_in_slot[(size_t) a]), y = sc(H.exp_in_slot[(size_t) b]);
+                return x != y ? x < y : a < b;
+            });
+            const size_t n = std::min(cand.size(), vict.size());
+            for (size_t i = 0; i < n; ++i) {
+                const double gain = sc(cand[i]) - sc(H.exp_in_slot[(size_t) vict[i]]);
+                if (gain < rb_gain) break;
+                mv.push_back({gain, (int) li, cand[i], vict[i]});
+            }
+        }
+        std::sort(mv.begin(), mv.end(), [](const Mv& a, const Mv& b) {
+            if (a.gain != b.gain) return a.gain > b.gain;
+            if (a.li != b.li) return a.li < b.li;
+            return a.ex < b.ex;
+        });
+        if ((int) mv.size() > max_swaps) mv.resize((size_t) max_swaps);
+        std::vector<char> changed(hy.size(), 0);
+        for (const Mv& v : mv) {
+            Hy& H = hy[(size_t) v.li];
+            const Layer& L = layer_at(v.li);
+            H.slot_of[(size_t) H.exp_in_slot[(size_t) v.s]] = -1;
+            H.slot_of[(size_t) v.ex] = v.s;
+            H.exp_in_slot[(size_t) v.s] = v.ex;
+            CK(cudaMemcpyAsync(L.blobs + (size_t) v.s * L.stride, L.hblobs + (size_t) v.ex * L.stride, L.L.bytes,
+                               cudaMemcpyHostToDevice, st));
+            ++hy_swaps;
+            ++H.st_swaps;
+            changed[(size_t) v.li] = 1;
+        }
+        for (size_t li = 0; li < hy.size(); ++li) {
+            Hy& H = hy[li];
+            if (changed[li])
+                CK(cudaMemcpyAsync(H.slot_of_d, H.slot_of.data(), (size_t) ne * 4, cudaMemcpyHostToDevice, st));
+            if (H.score.empty()) continue;
+            for (double& v : H.score) v *= rb_decay;
+            ++H.st_decays;
+        }
+        CK(cudaStreamSynchronize(st));   // slot_of's host copies are pageable: the uploads are done before they change
+    }
+
     /// The slots to the experts the routing used most (the counts halved each time): at most max_swaps replacements
     /// over all layers, between forwards (the copies are on the engine's stream).
     void rebalance(int max_swaps) {
         static const bool off = std::getenv("LAMINA_Q36_FIXED_SLOTS") != nullptr;   // the slots as placed (tests)
         if (!m->hybrid || off || warming) return;
+        ++rb_calls;
+        if (rb_mode == 1) {
+            rebalance_ranked(max_swaps);
+            return;
+        }
         const int64_t ne = m->g.n_expert;
         int left = max_swaps;
         for (size_t li = 0; li < hy.size() && left > 0; ++li) {
@@ -3716,6 +3933,7 @@ struct Engine {
                                        cudaMemcpyHostToDevice, st));
                     --left;
                     ++hy_swaps;
+                    ++H.st_swaps;
                     changed = true;
                     break;
                 }
@@ -3724,6 +3942,7 @@ struct Engine {
             if (changed)
                 CK(cudaMemcpyAsync(H.slot_of_d, H.slot_of.data(), (size_t) ne * 4, cudaMemcpyHostToDevice, st));
             for (double& v : H.score) v *= 0.5;
+            ++H.st_decays;
         }
         CK(cudaStreamSynchronize(st));   // slot_of's host copy is pageable: the upload is done before it changes
     }
@@ -3814,6 +4033,13 @@ struct Engine {
     template <class F> int64_t process(const int32_t* toks, int64_t n, F on_chunk_) {
         const int N = (int) m->res_width();   // (the hidden rows: Qwen4 keeps the residual's width)
         auto on_chunk = [&](int64_t done) -> bool {   // a callback returning void never cancels
+            // the windows the server runs between a read's chunks count as decode, not as this prompt
+            struct Off {
+                bool& f;
+                bool was;
+                ~Off() { f = was; }
+            } off{in_prompt, in_prompt};
+            in_prompt = false;
             if constexpr (std::is_void_v<decltype(on_chunk_(done))>) {
                 on_chunk_(done);
                 return true;
@@ -3876,6 +4102,7 @@ struct Engine {
         }
         // with --prompt-group, groups of the chunks that stream (group_step); a short last chunk (<= hybrid_t
         // rows), and every chunk while other slots decode (group_yield: their windows go on between chunks), as before
+        in_prompt = m->hybrid;   // the chunks' counts go to pscore until after_prompt
         const bool grouped = group_n > 1 && n > tmax && !img_active;
         int64_t n_groups_ = 0, n_alone = 0;
         std::string sizes;
@@ -3888,7 +4115,7 @@ struct Engine {
                 i += done;
                 if (!on_chunk(i)) {
                     group_said_prompt(n, i, n_groups_, n_alone, sizes);
-                    if (m->hybrid) rebalance(hybrid_swaps_after_prompt);
+                    after_prompt();
                     state_digest(i);
                     return i;
                 }
@@ -3918,14 +4145,14 @@ struct Engine {
             pictures_off();
             if (!on_chunk(i + T)) {
                 if (grouped) group_said_prompt(n, i + T, n_groups_, n_alone, sizes);
-                if (m->hybrid) rebalance(hybrid_swaps_after_prompt);
+                after_prompt();
                 state_digest(i + T);
                 return i + T;
             }
             i += T;
         }
         if (grouped) group_said_prompt(n, n, n_groups_, n_alone, sizes);
-        if (m->hybrid) rebalance(hybrid_swaps_after_prompt);
+        after_prompt();
         state_digest(n);
         return n;
     }
@@ -4166,7 +4393,7 @@ struct Engine {
         // (Qwen4: a verify window's routing is counted at commit_rows, its kept rows only; Qwen3.6 counts every row here)
         if (m->hybrid && (!verify || !m->q4x)) {
             count_rows(T);
-            if (++win_count % kRebalanceEvery == 0) rebalance(8);
+            if (++win_count % kRebalanceEvery == 0) rebalance_decode();
         }
     }
     /// One window for the next token of each of the rows' sessions (no proposals): the greedy picks in rows_pick.
@@ -4211,9 +4438,13 @@ struct Engine {
             for (size_t li = 0; li < row_ids.size() && li < hy.size(); ++li) {
                 if (row_ids[li].empty()) continue;
                 for (int i = 0, r0 = 0; i < G; r0 += gr[i].n, ++i)
-                    for (int e = r0 * Kp; e < (r0 + keep[i]) * Kp; ++e) hy[li].score[(size_t) row_ids[li][(size_t) e]] += 1.0;
+                    for (int e = r0 * Kp; e < (r0 + keep[i]) * Kp; ++e) {
+                        const size_t x = (size_t) row_ids[li][(size_t) e];
+                        hy[li].score[x] += 1.0;
+                        hy[li].heat[x] += 1.0;
+                    }
             }
-            if (++win_count % kRebalanceEvery == 0) rebalance(8);
+            if (++win_count % kRebalanceEvery == 0) rebalance_decode();
         }
     }
 
@@ -4512,7 +4743,14 @@ struct Engine {
         }
         sync_all();
         for_each([](Engine& e) { e.warming = false; });
-        for (Hy& H : hy) std::fill(H.score.begin(), H.score.end(), 0.0);
+        for (Hy& H : hy) {
+            std::fill(H.score.begin(), H.score.end(), 0.0);
+            std::fill(H.pscore.begin(), H.pscore.end(), 0.0);   // the warm-up's counts and counters go
+            std::fill(H.heat.begin(), H.heat.end(), 0.0);
+            H.st_gpu = H.st_cpu = H.st_dgpu = H.st_dcpu = H.st_swaps = H.st_decays = 0;
+            H.rq_dgpu = H.rq_dcpu = H.rq_swaps = 0;
+        }
+        rb_calls = 0;
         hy_cpu = hy_gpu = hy_swaps = 0;
         hy_cpu_ms = 0;
 #if defined(LAMINA_Q36_CPU_POOL)
@@ -4892,6 +5130,7 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
     if (!host_arena(m, hyl, ne, host, arena, err)) return false;
     const bool pinned = arena.pinned;
     size_t hi = 0;   // the next hybrid layer's block
+    long long prof_hits = 0;   // slots filled from --expert-profile's ranking
     E.hy.resize(all.size());
     for (size_t li = 0; li < all.size(); ++li) {
         Layer& L = *all[li];
@@ -4908,19 +5147,45 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
         }
         L.hblobs = arena.base[hi++];   // filled by host_arena
         L.n_slots = S;
+        // --expert-profile: the layer's S highest-ranked experts (the MTP block is the profile's layer n_layers),
+        // then the lowest ids not ranked; in slots by id.  Without one: experts 0 .. S-1, as before.
+        std::vector<int> pick;
+        if (!E.prof_ranked.empty() && S > 0) {
+            const int32_t pl = &L == &m.mtp ? (int32_t) m.layers.size() : (int32_t) (E.l0 + li);
+            std::vector<char> taken((size_t) ne, 0);
+            for (const auto& [l, e] : E.prof_ranked)
+                if (l == pl && (int) pick.size() < S && !taken[(size_t) e]) {
+                    taken[(size_t) e] = 1;
+                    pick.push_back(e);
+                }
+            prof_hits += (long long) pick.size();
+            for (int e = 0; e < ne && (int) pick.size() < S; ++e)
+                if (!taken[(size_t) e]) {
+                    taken[(size_t) e] = 1;
+                    pick.push_back(e);
+                }
+            std::sort(pick.begin(), pick.end());
+        }
         if (S > 0) {
             CK(dmalloc(&L.blobs, L.stride * (size_t) S + kMmqTail));
             CK(cudaMemset(L.blobs, 0, L.stride * (size_t) S + kMmqTail));
-            CK(cudaMemcpy(L.blobs, L.hblobs, L.stride * (size_t) S, cudaMemcpyHostToDevice));
+            if (pick.empty()) CK(cudaMemcpy(L.blobs, L.hblobs, L.stride * (size_t) S, cudaMemcpyHostToDevice));
+            else
+                for (int s = 0; s < S; ++s)
+                    CK(cudaMemcpy(L.blobs + (size_t) s * L.stride, L.hblobs + (size_t) pick[(size_t) s] * L.stride,
+                                  L.L.bytes, cudaMemcpyHostToDevice));
         }
         Engine::Hy& H = E.hy[li];
         H.slot_of.assign((size_t) ne, -1);
         H.exp_in_slot.assign((size_t) S, 0);
         for (int s = 0; s < S; ++s) {
-            H.slot_of[(size_t) s] = s;
-            H.exp_in_slot[(size_t) s] = s;
+            const int ex = pick.empty() ? s : pick[(size_t) s];
+            H.slot_of[(size_t) ex] = s;
+            H.exp_in_slot[(size_t) s] = ex;
         }
         H.score.assign((size_t) ne, 0.0);
+        H.pscore.assign((size_t) ne, 0.0);
+        H.heat.assign((size_t) ne, 0.0);
         CK(dmalloc(&H.slot_of_d, (size_t) ne * 4));
         CK(cudaMemcpy(H.slot_of_d, H.slot_of.data(), (size_t) ne * 4, cudaMemcpyHostToDevice));
         if (!C::native_fmt(L.L.gu_type, L.L.d_type, g.n_embd, g.n_ff, H.fmt, err)) return false;
@@ -5001,6 +5266,9 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
                  "staging); %.1f s\n", S, (long long) ne, (double) S * per_slot / (1 << 30), (double) host / (1 << 30),
                  pinned ? "pinned" : "pageable", E.hybrid_t, E.pool->workers() + (E.pool->host_works() ? 1 : 0),
                  (double) staging / (1 << 30), ms_since(t0) / 1000.0);
+    if (!E.prof_ranked.empty())
+        std::fprintf(stderr, "lamina: expert profile: %lld of %lld slots from its ranking, the rest by id\n", prof_hits,
+                     (long long) S * (long long) all.size());
     return true;
 #endif
 }
@@ -5273,6 +5541,11 @@ struct Serve {
             std::fprintf(stderr, "lamina batch: slot %d: %lld tokens in %.0f ms (%.1f tok/s), MTP proposals accepted %lld of "
                          "%lld (%s)\n", b, (long long) sl.produced, ms, ms > 0 ? 1000.0 * (double) sl.produced / ms : 0.0,
                          sl.accepted, sl.offered, fin);
+        {   // LAMINA_Q36_HY_STATS=1 (the window's rows since the last line: every slot's)
+            char what[48];
+            std::snprintf(what, sizeof what, "slot %d request", b);
+            E.hy_stats_line(what);
+        }
         sl.active = false;
         E.sess[(size_t) b].active = false;
         --n_active;
@@ -5833,6 +6106,7 @@ struct Serve {
                      "%lld generated in %.0f ms (%.1f tok/s), drafts accepted %lld of %lld (%s)\n", s, ids.size(), reuse,
                      (long long) fresh, prompt_ms, prompt_ms > 0 ? 1000.0 * (double) fresh / prompt_ms : 0.0, produced,
                      decode_ms, decode_ms > 0 ? 1000.0 * (double) produced / decode_ms : 0.0, accepted, offered, finish);
+        E.hy_stats_line("request");   // LAMINA_Q36_HY_STATS=1
     }
 
     int run() {
@@ -5904,6 +6178,7 @@ static int run_engine(int argc, char** argv) {
     double expert_vram = -1.0;
     bool warm = true;
     int expert_slots = 0, batch = 0, draft_vocab = -1, prompt_group = -1;
+    std::string expert_profile, expert_profile_save;
     int64_t kv_pool = 0;   // --kv-pool-cells: the pooled K / V cache's cells (0: every session at the full context)
     float spec_min_p = 0.f;
     bool mtp_sampled = false;
@@ -5976,6 +6251,8 @@ static int run_engine(int argc, char** argv) {
         else if (a == "--layer-split") layer_split = int_list(next());   // a layer count per GPU (default: fill the first)
         else if (a == "--hybrid-rows") hybrid_rows = std::atoi(next().c_str());
         else if (a == "--prompt-group") prompt_group = std::atoi(next().c_str());   // layer-major prompt groups (tokens)
+        else if (a == "--expert-profile") expert_profile = next();             // the slots' starting experts (STRP)
+        else if (a == "--expert-profile-save") expert_profile_save = next();   // the run's routing as a profile, at exit
         else if (a.rfind("--control-vector", 0) == 0 || a.rfind("--cvec-", 0) == 0) {   // not a skip: it steers
             std::fprintf(stderr, "lamina: %s: control vectors run on Qwen3.8-Flash-Next's engine only\n", a.c_str());
             return 2;
@@ -6128,20 +6405,37 @@ static int run_engine(int argc, char** argv) {
         const char* pgv = std::getenv("LAMINA_Q36_PROMPT_GROUP");
         prompt_group = pgv != nullptr ? std::max(0, std::atoi(pgv)) : 0;
     }
+    // --expert-profile: tools/make_profile.py's STRP format at n_layers + 1 (the MTP block as the last layer)
+    std::vector<std::pair<int32_t, int32_t>> prof_ranked;
+    if (!expert_profile.empty() && m.moe) {
+        int64_t prof_slots = 0;
+        if (!lamina::core::read_expert_profile(expert_profile, (int64_t) m.layers.size() + 1, m.g.n_expert, prof_ranked,
+                                               prof_slots, err)) {
+            std::fprintf(stderr, "lamina: --expert-profile: %s\n", err.c_str());
+            return 2;
+        }
+        std::fprintf(stderr, "lamina: expert profile %s: %zu ranked (layer, expert) pairs, %zu x %lld\n",
+                     expert_profile.c_str(), prof_ranked.size(), m.layers.size() + 1, (long long) m.g.n_expert);
+    }
     for (auto& S : stages) {
         S->kv_pool_want = kv_pool;
         S->group_tokens = prompt_group;
         S->init(m, ctx, chunk, batch, vision);
+        S->prof_ranked = prof_ranked;
         if (!place_experts(m, *S, expert_vram, cpu_threads, hybrid_rows, expert_slots, serve_mode, err)) {
             std::fprintf(stderr, "lamina: %s\n", err.c_str());
             return 1;
         }
+        S->rb_init();
+        S->prof_save = m.hybrid ? expert_profile_save : std::string();
         if (E.split && m.hybrid) {
             std::fprintf(stderr, "lamina: the layers of GPU %d do not fit its VRAM beside their K / V: --layer-split moves "
                          "layers, a shorter --max-context frees VRAM\n", S->dev);
             return 1;
         }
     }
+    if (!m.hybrid && (!expert_profile.empty() || !expert_profile_save.empty()))
+        std::fprintf(stderr, "lamina: --expert-profile / --expert-profile-save ignored: every routed expert in VRAM\n");
     if (prompt_group > 0 && !E.group_said)
         std::fprintf(stderr, "lamina: --prompt-group %d ignored: every routed expert in VRAM (no streamed prompt path)\n",
                      prompt_group);
@@ -6159,6 +6453,11 @@ static int run_engine(int argc, char** argv) {
                 for (const auto& kv : E.v_by)
                     std::fprintf(stderr, "lamina-q36 VERIFY   %s: %lld mismatches\n", kv.first.c_str(), kv.second);
             if (!E.m->hybrid) return;
+            E.hy_stats_table();   // LAMINA_Q36_HY_STATS=1
+            if (!E.prof_save.empty()) {   // --expert-profile-save, at QUIT / the run's end
+                std::string perr;
+                if (!E.save_profile(perr)) std::fprintf(stderr, "lamina: --expert-profile-save: %s\n", perr.c_str());
+            }
             const long long n = E.hy_cpu + E.hy_gpu;
             std::fprintf(stderr, "lamina: hybrid experts: %lld of %lld batch entries on the GPU (%.1f%%), %lld on the "
                          "CPU pool in %.0f ms, %lld slot replacements\n", E.hy_gpu, n, n ? 100.0 * E.hy_gpu / n : 0.0,

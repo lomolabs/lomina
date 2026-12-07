@@ -65,9 +65,12 @@ llama.cpp CUDA over all 248,320 tokens. llama.cpp's own CPU-against-CUDA value i
 Both GPUs, `--layer-split 5,35`. With MTP drafts the greedy output equals the output without them, token for token,
 on the same layer split. A different split changes the bits (kernels tuned per card add in another order), so keep
 the split fixed when comparing outputs. With experts on the CPU (one GPU), the hottest experts move into VRAM as
-requests run and a near-tie can round differently on the CPU and the GPU, so temperature-0 output is not reproducible
-run to run there (with or without drafts); KL against llama.cpp stays near its floor (0.51-1.15x). On both GPUs every
-expert is in VRAM and repeated temperature-0 answers are byte-identical.
+requests run and a near-tie can round differently on the CPU and the GPU, so a repeated temperature-0 request can get
+another output there (with or without drafts); KL against llama.cpp stays near its floor
+(0.51-1.15x at the port; worst item 1.40x with the options of "Expert placement", gate 1.5x). The placement
+depends only on the requests before: two fresh processes given the same requests one at a time give the same bits, and
+`LAMINA_Q36_FIXED_SLOTS=1 --expert-slots S` keeps it fixed (see "Expert placement" below; two requests at once depend
+on timing). On both GPUs every expert is in VRAM and repeated temperature-0 answers are byte-identical.
 
 ## Speed
 
@@ -347,3 +350,76 @@ first); the next layer runs its own norm, `LAMINA_Q4X_FUSE_HC=0`'s kernels, whic
   tokens, serve tokens with `--mtp 1` and 2 (same drafts accepted and offered), tails of 5 and 100 tokens past the
   groups, 2 sessions in batch rows with `--batch-mtp`, and a cancelled then resumed read: identical on the RTX 3090 for
   4K, 8K and 16K groups and on the RTX 3060 for 4K and 8K; the state digests equal the read without groups.
+
+## Expert placement: counters, ranked rebalance, starting profile
+
+With one GPU, each layer keeps some of its 256 experts in VRAM slots, and the CPU pool computes the rest. A decode
+step, a verify window and a prompt of 128 rows or fewer split each layer's routed entries: an expert with a slot runs on
+the GPU, the others on the CPU. GPU and CPU expert arithmetic round differently (the GPU quantizes activations to
+q8_1, the CPU uses ggml's `vec_dot` types), so **which experts hold slots changes the low bits of the logits**. Every
+switch in this part that moves experts is opt-in for that reason, and each one passed the KL gate below. Prompt chunks
+of more than 128 rows stream every expert of a layer through the staging buffers, so their arithmetic does not depend on
+the slots.
+
+The slots follow the routing: counts per expert, a rebalance after each prompt (up to 2,048 replacements) and one every
+32 kept positions (8 replacements). Both run synchronously at fixed positions, so the placement is a function of the
+kept-token history: two fresh processes given the same requests place the same experts and give the same bits.
+
+- **Counters (`LAMINA_Q36_HY_STATS=1`; no output change):** per layer, the routed entries computed on the GPU and on the
+  CPU (all of them, and those outside a prompt), slot replacements, and the rebalances that reached the layer. stderr
+  gets one line per request (`hy-stats request: decode entries N, GPU hit X%, swaps S; hit% by layer [...]; swaps by
+  layer [...]`; with 2 slots, `slot B request` covers every slot's rows since the last line) and a table per layer at
+  exit.
+- **Ranked rebalance (`LAMINA_Q36_REBALANCE=ranked`, opt-in):** the default rebalance walks the layers from layer 0 and
+  stops when its budget is spent, halving only the layers it reached. With 8 replacements a call, layer 0 takes all 8 in
+  decode, and layers 1-40 neither move nor decay until the next prompt. The ranked mode:
+  - pairs each layer's candidates (not resident, count at least `LAMINA_Q36_RB_MIN`, default 2) with its residents,
+    lowest count first, while the gain is at least `LAMINA_Q36_RB_GAIN` (default 1.5);
+  - sorts every layer's moves into one list by gain (ties by layer, then expert) and applies the first
+    `LAMINA_Q36_RB_SWAPS` (default 32) at a decode call, or 2,048 after a prompt;
+  - decays every layer's counts each call (`LAMINA_Q36_RB_DECAY`, default 0.875: a memory of about 256 tokens);
+  - scales each prompt's counts to `LAMINA_Q36_RB_PROMPT` a layer (default top_k x 32 / (1 - decay) = 2,048, a
+    layer's settled decode counts), so a long prompt does not outweigh the answer's own routing for hundreds of tokens.
+  It runs at the same fixed positions and breaks every tie by index, so it stays a function of the history. The
+  defaults come from the counters: decay 0.5 forgot too fast (lower hit rates than the default rebalance once a prompt
+  repeats), 0.97 adapted too slowly to new topics.
+- **Starting profile (`--expert-profile FILE`, opt-in):** `FILE` is the STRP format of `tools/make_profile.py` and the
+  main engine's `--expert-profile-save`, at 41 layers x 256 experts (the MTP block is layer 40). Each layer's slots start
+  with its highest-ranked experts instead of experts 0 .. S-1. With `LAMINA_Q36_FIXED_SLOTS=1` the placement is static:
+  the same experts for every request, whatever the history.
+- **Profile save (`--expert-profile-save FILE`):** at exit (QUIT, or the server's stop), the run's undecayed routing
+  counts (kept rows, and each prompt scaled to `LAMINA_Q36_RB_PROMPT`, 2,048 by default, in either rebalance mode) are
+  blended with the starting profile, if any, and written atomically. Nothing is written when nothing was counted.
+- **A Qwen4 profile:** `data/qwen4-35b-a3b-ud-q4kxl-mixed19.strp` (UD-Q4_K_XL, 41 x 256, 83,992 bytes, sha256
+  `560d10a17410959e4fa39c410b2f35e2f227e9823163a01cdb0c9c44398a293f`). It was written by `--expert-profile-save` at the
+  stop of lamina-server with this change's switches at their defaults (2 slots, 262,144 cells, q8_0 K/V, chunk 2048,
+  `--mtp 1 --batch-mtp`, 16 CPU threads), on the RTX 3090 at 280 W, with no starting profile. Its counts come from 19
+  mixed requests (16 short prompts of different kinds and three long technical documents, 384 tokens each, at
+  temperature 0), with each prompt weighted 512 (the default before the ranked defaults were tuned). The held-out
+  requests, the speed prompts and the KL items below were not among them.
+
+Measured at 262,144 cells, q8_0 K/V, `--cpu-threads 16` on cores 0-7 and 20-27:
+
+- **Default (no switch):** full logits byte-identical to the build before this part, with the rebalance live, on both
+  GPUs (a 6,878-token prompt with 256 forced steps; a 61-token prompt with 512; on the RTX 3090 two sessions in batch
+  rows with MTP proposals), with the counters on and off. Through lamina-server, nine requests in a row gave the same
+  answers as the build before.
+- **Determinism:** each switch (ranked, profile, profile with fixed slots, profile with ranked) gave byte-identical
+  logits in two fresh processes, and lamina-server gave identical answers to the same nine-request sequence in two runs.
+- **KL** (6 items, against llama.cpp CUDA, gate 1.5x llama.cpp's own CPU-vs-CUDA floor per item):
+  RTX 3090 worst item: default 1.13x, ranked 1.15x, profile 1.08x, profile with fixed slots 1.32x, profile with ranked
+  1.40x (1.01x with 2 sessions in batch rows). RTX 3060: default 1.22x, the switches 1.06-1.12x. All pass.
+- **Hits** (decode entries on the GPU), RTX 3090: the default reaches 75% on a first answer and 97% once its prompt
+  repeats. On nine held-out requests of mixed topics it reaches 86.6%; the profile 88.4%; ranked 91.9%; profile with
+  ranked 93.0%; the profile with fixed slots (static) 88.6%. On the RTX 3060 (6 slots) ranked doubles the mixed-topic
+  share (8.8% to 17.4%), but the GPU computes only 9-18% of the entries there.
+- **Speed**, RTX 3090 280 W, 2 slots, `--mtp 1 --batch-mtp`, temperature 0, one stream:
+  - First request: 104 tok/s by default, 118 with the profile, 125 with profile and ranked.
+  - Later requests and the 2-stream total (198-203 tok/s): within run-to-run noise for every switch.
+  - Mixed topics, one stream: 131.9 tok/s by default, 136.7 with ranked and 136.1 with profile and ranked (+3-4%, one
+    run each).
+  - RTX 3060 100 W: every switch within noise.
+- **Recommended setting:**
+  - RTX 3090: `--expert-profile data/qwen4-35b-a3b-ud-q4kxl-mixed19.strp`. Add `LAMINA_Q36_REBALANCE=ranked` once a
+    run of the full serving setup with mixed topics confirms its gain.
+  - RTX 3060: no switch.
