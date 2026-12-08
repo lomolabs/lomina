@@ -24,6 +24,8 @@ https://github.com/ggml-org/llama.cpp/blob/5bc3f57a4c96b5dc1e3537404643a969db190
 
 ## llama.cpp tests
 
+All suite results for this patch, on 5bc3f57a4 and on llama.cpp master aa16847d7 (master as of 8 December 2026): [TEST-RESULTS.md#l01](TEST-RESULTS.md#l01).
+
 Two new tests in `test_speculative.py`. They use the existing draft-model setup (stories15M MoE with a q4_0 draft model, `draft-simple`), 2 slots and a 256-token unified cache (the model's training context, the largest the server allows here); each request fits alone, two do not fit together.
 
 - `test_kv_full_with_drafts_ends_one_slot`: two prompts of about 60 tokens ask for 150 tokens each with drafts, so the cache fills during generation. Expected: one HTTP 200 with all 150 tokens and drafts used, one "Context size has been exceeded.", and a later request is served.

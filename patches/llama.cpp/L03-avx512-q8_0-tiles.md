@@ -10,17 +10,19 @@ When `--fit` keeps whole layers on the CPU, their Q8_0 dense weights run in llam
 
 ## What it does
 
-- An AVX-512 F/BW/DQ/VL path (no VNNI needed) for `gemm4xN` with Q8_0 weights and Q8_0 activations. A 4-row tile runs as two zmm registers: rows i and i+1 share one register, row i in lanes 0-7 and row i+1 in lanes 8-15. The tile's weight rows are prefetched 4 KiB ahead. Width 256 is the stock ymm code plus the prefetch.
+- An AVX-512 F/BW/DQ/VL path for builds without VNNI (Skylake-SP) for `gemm4xN` with Q8_0 weights and Q8_0 activations. A 4-row tile runs as two zmm registers: rows i and i+1 share one register, row i in lanes 0-7 and row i+1 in lanes 8-15. The tile's weight rows are prefetched 4 KiB ahead. Width 256 is the stock ymm code plus the prefetch.
 - Each output keeps the stock chain: per 32-value block the same byte pairs go into `vpmaddubsw` and `vpmaddwd` (8 int32 lanes per row), then one FMA per lane with the single-precision `d_a * d_b`, blocks in order, then the stock horizontal sum of the 8 lanes. AVX-512 has no `vpsignb` for zmm, so the kernel feeds `vpmaddubsw` with |a| (`vpabsb`) and with b negated where a < 0 (a masked `0 - b`). That gives the same products as `vpsignb`, also for -128.
 - `gemm4xNsel<RN>` in the tinyBLAS class picks the path for Q8_0 x Q8_0 only. Other types and the remainder rows (`gemm<RM, RN>`) are unchanged.
 - At start, `llamafile_q8sg_set()` runs a self-check of the chosen width against the stock tiles (10 rows, 1-8 columns, all byte classes including -128 and 0, normal and subnormal fp16 scales) and leaves the path off if anything differs.
 - `llamafile_sgemm` declines a single token (n = 1), so single-token decode goes to the normal `vec_dot` path, which L03 does not touch. Every n of 2 or more can use it. x86 has no Q8_0 repack, so a CPU-only run also uses L03 for prompt reading.
-- Build requirements: `GGML_LLAMAFILE` (on by default), and AVX-512 F/BW/DQ/VL, AVX2, F16C and FMA at compile time (`GGML_NATIVE=ON` on such a CPU, or the `skylakex` and newer variants). MSVC was not built or tested. Other builds compile nothing new.
+- Build requirements: `GGML_LLAMAFILE` (on by default), and AVX-512 F/BW/DQ/VL, AVX2, F16C and FMA at compile time without AVX-512 VNNI or AVX-VNNI (`GGML_NATIVE=ON` on a Skylake-SP class CPU, or the `skylakex` variant). On VNNI builds (Cascade Lake and newer) the stock tiles already use `vpdpbusd`, so L03 compiles nothing there; it was never measured against VNNI. MSVC was not built or tested. Other builds compile nothing new.
 - Switches: `GGML_CPU_Q8SG=0` keeps the stock tiles, `GGML_CPU_Q8SG_WIDTH=512|256` (default 512), `GGML_CPU_Q8SG_PREFETCH=N` bytes (default 4096, 0 = off).
 
 How to see it is active: `perf record` on the server shows `gemm4xN_q8sg512` in place of `tinyBLAS_Q0_AVX<...>::gemm4xN<3>` (1 stream), `<4>` and `<2>` (2 streams).
 
 ## llama.cpp tests
+
+All suite results for this patch, on 5bc3f57a4 and on llama.cpp master aa16847d7 (master as of 8 December 2026): [TEST-RESULTS.md#l03](TEST-RESULTS.md#l03).
 
 - `test-backend-ops -o MUL_MAT -b CPU`: 3074/3074 passed, the same as stock. The CPU reference loop skips llamafile sgemm, so this compares L03's tiles with `vec_dot` (within the test's error tolerance).
 

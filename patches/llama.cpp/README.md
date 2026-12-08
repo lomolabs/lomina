@@ -24,6 +24,8 @@ llama.cpp's own test suites, on CPU-only builds of 5bc3f57a4, each build against
 
 The same 10 server tests are skipped on every build, by the tests themselves: Windows-only, slow-marked, or needing docker or podman on the machine. The extra 12 backend cases and 2 server tests are the patches' own new tests. The suites found one real problem on the way, in our first L01 version; it is fixed, and the [L01 notes](L01-server-kv-full-with-drafts.md) explain it.
 
+On llama.cpp master [aa16847d7](https://github.com/ggml-org/llama.cpp/commit/aa16847d7c49c1094d076dc8e1cdd2413b485a98) (master as of 8 December 2026) the three patches apply unchanged with `git am` and pass the same suites, and L01's new tests fail on stock master 5 of 5. All results, one section per patch to link to: [TEST-RESULTS.md](TEST-RESULTS.md) ([L01](TEST-RESULTS.md#l01), [L02](TEST-RESULTS.md#l02), [L03](TEST-RESULTS.md#l03)).
+
 ## Apply
 
 ```sh

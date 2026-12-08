@@ -1,12 +1,12 @@
-From 95a5bc3384de45977e23852ce634e2557d745d2a Mon Sep 17 00:00:00 2001
+From 570da381f49f1efe0d4ba1d6c24fd27d801fab6e Mon Sep 17 00:00:00 2001
 From: "lomo.dev" <14312984+lomolabs@users.noreply.github.com>
 Date: Mon, 7 Dec 2026 17:32:22 +0100
 Subject: [PATCH] ggml-cpu : AVX-512BW Q8_0 x Q8_0 tiles in llamafile sgemm
 
-An AVX-512 F/BW/DQ/VL path (no VNNI needed) for the tinyBLAS gemm4xN
-tiles with Q8_0 weights and Q8_0 activations, used for 2 or more tokens.
-Results are bit-identical to the stock tiles. GGML_CPU_Q8SG=0 keeps the
-stock code.
+An AVX-512 F/BW/DQ/VL path for the tinyBLAS gemm4xN tiles with Q8_0
+weights and Q8_0 activations, used for 2 or more tokens, on builds
+without VNNI (VNNI builds keep the stock vpdpbusd tiles). Results are
+bit-identical to the stock tiles. GGML_CPU_Q8SG=0 keeps the stock code.
 ---
  ggml/src/ggml-cpu/ggml-cpu.c          |   4 +
  ggml/src/ggml-cpu/llamafile/sgemm.cpp | 256 +++++++++++++++++++++++++-
@@ -29,7 +29,7 @@ index adfa7aa0e..2b4ff2ca3 100644
      }
  
 diff --git a/ggml/src/ggml-cpu/llamafile/sgemm.cpp b/ggml/src/ggml-cpu/llamafile/sgemm.cpp
-index 256ffa451..2c6271478 100644
+index 256ffa451..04e42f73c 100644
 --- a/ggml/src/ggml-cpu/llamafile/sgemm.cpp
 +++ b/ggml/src/ggml-cpu/llamafile/sgemm.cpp
 @@ -55,6 +55,8 @@
@@ -46,8 +46,8 @@ index 256ffa451..2c6271478 100644
  #endif // __ARM_FEATURE_DOTPROD
  
 +#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512DQ__) && defined(__AVX512VL__) && \
-+    defined(__AVX2__) && defined(__F16C__) && defined(__FMA__)
-+// Q8_0 x Q8_0 tinyBLAS 4xN tiles on AVX-512 F/BW/DQ/VL without VNNI (Skylake-SP / Cascade Lake).
++    defined(__AVX2__) && defined(__F16C__) && defined(__FMA__) && !defined(__AVX512VNNI__) && !defined(__AVXVNNI__)
++// Q8_0 x Q8_0 tinyBLAS 4xN tiles on AVX-512 F/BW/DQ/VL without VNNI (Skylake-SP); VNNI builds keep the stock vpdpbusd tiles.
 +// Width 512 runs two rows of a tile in one zmm (row i in lanes 0-7, row i+1 in lanes 8-15); width 256 is the stock ymm
 +// code plus a software prefetch of the tile's rows.  Every output keeps gemm4xN's chain: per 32-value block the same
 +// byte pairs into vpmaddubsw and vpmaddwd (8 int32 lanes), one FMA per lane with the single-precision d_a * d_b,
