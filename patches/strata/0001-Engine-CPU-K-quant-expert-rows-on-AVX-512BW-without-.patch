@@ -1,0 +1,1291 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "lomo.dev" <14312984+lomolabs@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 01:26:10 +0100
+Subject: [PATCH] [Engine] CPU K-quant expert rows on AVX-512BW without VNNI
+ (Skylake-SP), opt-in
+
+Without AVX-512 VNNI the quant layer has no zmm dots, so a Skylake-SP /
+Skylake-X Xeon runs every Q4_K / Q5_K / Q6_K expert row on the 256-bit
+dots, one token per call. kq_avx512bw.cpp runs them on AVX-512
+F/BW/DQ/VL: the weights are decoded once per block for up to 8 tokens,
+the rows are prefetched 4 KiB ahead, and every token's result is the
+Avx2 contract's dot bit for bit (integer chain in zmm, float steps at
+the contract's width and order).
+
+Opt-in: STRATA_KQBW=1; with it unset nothing changes. On only without
+AVX-512 VNNI (a VNNI CPU keeps the quant layer's zmm dots), with the ISA
+cap at AVX-512, and in the default STRATA_OWN_CPU_QUANT build. Checked
+once per type on first use against this build's dot (1-13 tokens, n
+256-2560, SwiGLU included, both Q5_K mins roundings); a type that
+differs keeps the stock dot. STRATA_KQBW_WIDTH=256,
+STRATA_KQBW_PF=<bytes>, STRATA_KQBW_MIN=N. Builds without x86 get stubs
+in portable.cpp; the Metal build gets the same two in stubs.cpp, written
+in gen_stubs.py's format (not regenerated: no Mac link here).
+
+Tests:
+- kqbw_parity (ctest; 20 seeds x Q4_K/Q5_K/Q6_K x widths 512/256 x
+  prefetch 0/4096; exits 77 without AVX-512BW). --bench: one thread,
+  rows from DRAM against the one-row dot per token.
+- kqbw_realparity (tool): the engine's own native_gu_rows /
+  native_down_rows on real expert rows read from a pack's GGUF, every
+  float dumped; run with STRATA_KQBW unset and =1 and cmp the files.
+  Build it with the pack's STRATA_GEOMETRY.
+
+Measured on a Xeon Gold 6138 (no VNNI):
+- kqbw_parity, isa_guard_check: pass.
+- kqbw_realparity, Qwen4-35B-A3B UD-Q4_K_XL (Q4_K/Q5_K gate/up,
+  Q5_K/Q6_K down) and UD-Q6_K_XL (Q6_K gate/up and down), 40 layers x
+  5 experts x 1, 2, 3, 4, 5 and 8 tokens: byte-identical with
+  STRATA_KQBW unset and set, at widths 512 and 256 (4 comparisons of
+  47,104,000 bytes).
+- kqbw_parity --bench, one thread from DRAM: 1.28x to 1.80x at 1-4
+  tokens against the one-row dot.
+- Decode, Qwen4-35B-A3B UD-Q6_K_XL, 1 stream: RTX 3060 (about 35% of
+  the expert work on the CPU) +2.5% and +4.0% in two sessions; RTX 3090
+  (3%) no change; RTX 3090 with --expert-cache 1 --pcie-frac 0 (99.9%
+  on the CPU) +9.1%, and +5% to +7% at 2 streams. RTX 3060 with
+  STRATA_BATCH_MTP and Strata's batch switches on: +6.7% at 2 streams.
+
+Speed was measured with earlier revisions whose kq_avx512bw.cpp
+differs only in a static_assert message.
+---
+ engine/cmake/backends/cpu.cmake               |  18 +-
+ .../strata/kernels/cpu/kq_avx512bw.hpp        |  32 ++
+ engine/metal/src/engine/stubs.cpp             |   3 +
+ engine/src/kernels/cpu/kq_avx512bw.cpp        | 443 ++++++++++++++++++
+ engine/src/kernels/cpu/kqbw_parity.cpp        | 127 +++++
+ engine/src/kernels/cpu/kqbw_realparity.cpp    | 155 ++++++
+ engine/src/kernels/cpu/native_expert.cpp      | 138 ++++++
+ engine/src/kernels/cpu/portable.cpp           |   9 +-
+ engine/sycl/CMakeLists.txt                    |   4 +-
+ terminal/data/settings-register.json          | 112 +++++
+ tools/check_isa_guard.py                      |   3 +-
+ 11 files changed, 1040 insertions(+), 4 deletions(-)
+ create mode 100644 engine/include/strata/kernels/cpu/kq_avx512bw.hpp
+ create mode 100644 engine/src/kernels/cpu/kq_avx512bw.cpp
+ create mode 100644 engine/src/kernels/cpu/kqbw_parity.cpp
+ create mode 100644 engine/src/kernels/cpu/kqbw_realparity.cpp
+
+diff --git a/engine/cmake/backends/cpu.cmake b/engine/cmake/backends/cpu.cmake
+index b49ac45f..5302a2ed 100644
+--- a/engine/cmake/backends/cpu.cmake
++++ b/engine/cmake/backends/cpu.cmake
+@@ -323,7 +323,7 @@ macro(strata_cpu_native_experts)
+   target_sources(strata_kernels_cpu PRIVATE src/kernels/cpu/native_expert.cpp)
+   if(STRATA_CPU_X86)
+     target_sources(strata_kernels_cpu PRIVATE src/kernels/cpu/iq_avx512.cpp src/kernels/cpu/iq_avx2.cpp
+-                                             src/kernels/cpu/kq_avx2.cpp src/kernels/cpu/kq_dots_avx2.cpp src/kernels/cpu/kq_avx512.cpp src/kernels/cpu/kq_avx1.cpp src/kernels/cpu/q2_avx1.cpp
++                                             src/kernels/cpu/kq_avx2.cpp src/kernels/cpu/kq_dots_avx2.cpp src/kernels/cpu/kq_avx512.cpp src/kernels/cpu/kq_avx512bw.cpp src/kernels/cpu/kq_avx1.cpp src/kernels/cpu/q2_avx1.cpp
+                                              src/kernels/cpu/iq_avx1.cpp src/kernels/cpu/nvfp4_avx512.cpp src/kernels/cpu/nvfp4_avx2.cpp
+                                              src/kernels/cpu/tq_cpu.cpp src/kernels/cpu/tq_avx2.cpp src/kernels/cpu/tq_avx512.cpp)
+   else()
+@@ -338,6 +338,7 @@ macro(strata_cpu_native_experts)
+     set_source_files_properties(src/kernels/cpu/iq_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+     set_source_files_properties(src/kernels/cpu/kq_avx2.cpp src/kernels/cpu/kq_dots_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+     set_source_files_properties(src/kernels/cpu/kq_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
++    set_source_files_properties(src/kernels/cpu/kq_avx512bw.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512;/fp:precise")
+     set_source_files_properties(src/kernels/cpu/nvfp4_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+     set_source_files_properties(src/kernels/cpu/tq_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+     set_source_files_properties(src/kernels/cpu/tq_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
+@@ -356,6 +357,10 @@ macro(strata_cpu_native_experts)
+     set_source_files_properties(src/kernels/cpu/nvfp4_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
+     set_source_files_properties(src/kernels/cpu/kq_avx512.cpp PROPERTIES COMPILE_OPTIONS
+                                 "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx512vbmi;-mavx2;-mfma;-mf16c")
++    # the AVX-512BW K-quant rows: F/BW/VL/DQ only (no VNNI, no VBMI: Skylake-SP), reached behind cpu_avx512bw_ok(); contraction
++    # off so Q5_K's product-then-sum form stays two roundings (kq_avx512bw.cpp)
++    set_source_files_properties(src/kernels/cpu/kq_avx512bw.cpp PROPERTIES COMPILE_OPTIONS
++                                "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx2;-mfma;-mf16c;-ffp-contract=off")
+     # the trellis kernels: AVX2 + FMA, and AVX-512 F/BW/VL/VBMI/VNNI (exactly what cpu_avx512_ok() checks)
+     set_source_files_properties(src/kernels/cpu/tq_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
+     set_source_files_properties(src/kernels/cpu/tq_avx512.cpp PROPERTIES COMPILE_OPTIONS
+@@ -449,6 +454,17 @@ macro(strata_cpu_native_experts)
+       add_test(NAME kq512_parity COMMAND kq512_parity)
+       set_tests_properties(kq512_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+     endif()
++    # the AVX-512BW K-quant rows (kq_avx512bw.cpp, CPUs with AVX-512 F/BW/DQ/VL and no VNNI + VBMI) bit for bit against the quant
++    # layer's dot, both widths, with and without prefetch, 20 seeds; --bench: rows per second from DRAM against that dot
++    add_executable(kqbw_parity src/kernels/cpu/kqbw_parity.cpp)
++    target_link_libraries(kqbw_parity PRIVATE strata_kernels_cpu)
++    # the pool's native expert rows on real weights (a pack's native_experts.txt + its GGUF), dumped bit for bit: run with STRATA_KQBW unset and =1, cmp
++    add_executable(kqbw_realparity src/kernels/cpu/kqbw_realparity.cpp)
++    target_link_libraries(kqbw_realparity PRIVATE strata_kernels_cpu)
++    if(STRATA_BUILD_TESTS)
++      add_test(NAME kqbw_parity COMMAND kqbw_parity)
++      set_tests_properties(kqbw_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
++    endif()
+   endif()
+   if(TARGET ggml-cpu)   # (the programs below compare against ggml-cpu or read its headers: only in a build that has ggml, CMakeLists.txt)
+   # the AVX-2 expert kernels' variants (iq_avx2.cpp, q2_avx2.cpp) bit for bit against each other at 1..8 tokens and
+diff --git a/engine/include/strata/kernels/cpu/kq_avx512bw.hpp b/engine/include/strata/kernels/cpu/kq_avx512bw.hpp
+new file mode 100644
+index 00000000..7b7a22b6
+--- /dev/null
++++ b/engine/include/strata/kernels/cpu/kq_avx512bw.hpp
+@@ -0,0 +1,32 @@
++// include/strata/kernels/cpu/kq_avx512bw.hpp - Q4_K / Q5_K / Q6_K expert rows against Q8_K for several tokens at once on AVX-512
++// F/BW/DQ/VL WITHOUT VNNI or VBMI (Skylake-SP, Skylake-X), bit-exact against the quant layer's Avx2 contract (the dot an AVX-512
++// CPU without VNNI runs).  kq_avx512.cpp needs VNNI (cpu_avx512_ok); this file is what such a CPU runs instead of the per-token dot.
++// See src/kernels/cpu/kq_avx512bw.cpp.
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++
++namespace strata::kernels::cpu {
++
++/// `width` 512 (the integer chain in zmm) or 256 (ymm with the AVX-512VL forms: no 512-bit frequency licence on Skylake-SP);
++/// `q5k_fma` how the Avx2 contract rounds Q5_K's `summs += dmin * total` (1: one FMA, 0: a product then a sum; native_expert.cpp
++/// finds out against this build's dot); `prefetch` bytes ahead of the block being decoded (0: none).  Every choice gives the same bits.
++struct KqbwMode {
++    int width = 512;
++    int q5k_fma = 1;
++    size_t prefetch = 0;
++};
++
++/// ff[t][r] = silu(gate_r . a[t]) * (up_r . a[t]) for rows [r0, r1); gate rows at blob, up rows at blob + up_off (native_gu_rows' SwiGLU).
++void kqbw_gu_rows(int ggml_type, const KqbwMode& m, const uint8_t* blob, size_t gu_row, size_t up_off, int n,
++                  const void* const* act, int nt, float* const* ff, int r0, int r1);
++/// The parity check native_expert.cpp runs on first use, public for kqbw_parity: random blocks of `ggml_type` (n = 256 to 2560,
++/// 1 to 13 tokens, gate/up with the SwiGLU and plain rows) against this build's dot, bit for bit.  -1: they differ; else the Q5_K
++/// mins rounding that matched (1: one FMA, 0: a product then a sum; 1 for the other types).  Needs cpu_avx512bw_ok().
++int kqbw_check(int ggml_type, const KqbwMode& mode, uint32_t seed);
++/// out[t][r] = w_r . a[t] for rows [r0, r1).
++void kqbw_rows(int ggml_type, const KqbwMode& m, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt,
++               float* const* out, int r0, int r1);
++
++}  // namespace strata::kernels::cpu
+diff --git a/engine/metal/src/engine/stubs.cpp b/engine/metal/src/engine/stubs.cpp
+index f2c1c8ff..e9b2faba 100644
+--- a/engine/metal/src/engine/stubs.cpp
++++ b/engine/metal/src/engine/stubs.cpp
+@@ -58,6 +58,7 @@
+ #include "strata/kernels/cpu/iq_avx512.hpp"
+ #include "strata/kernels/cpu/kq_avx1.hpp"
+ #include "strata/kernels/cpu/kq_avx2.hpp"
++#include "strata/kernels/cpu/kq_avx512bw.hpp"
+ #include "strata/kernels/cpu/native_expert.hpp"
+ #include "strata/kernels/cpu/pool.hpp"
+ #include "strata/prefill/gemm.hpp"
+@@ -168,6 +169,8 @@ namespace strata::kernels::cpu { void kq256_gu_rows(int p0, const uint8_t * p1,
+ namespace strata::kernels::cpu { void kq256_rows(int p0, const uint8_t * p1, size_t p2, int p3, const void *const * p4, int p5, float *const * p6, int p7, int p8) { strata::metal_engine::missing("strata::kernels::cpu::kq256_rows"); } }
+ namespace strata::kernels::cpu { void kq512_gu_rows(int p0, const uint8_t * p1, size_t p2, size_t p3, int p4, const void *const * p5, int p6, float *const * p7, int p8, int p9, bool p10) { strata::metal_engine::missing("strata::kernels::cpu::kq512_gu_rows"); } }
+ namespace strata::kernels::cpu { void kq512_rows(int p0, const uint8_t * p1, size_t p2, int p3, const void *const * p4, int p5, float *const * p6, int p7, int p8, bool p9) { strata::metal_engine::missing("strata::kernels::cpu::kq512_rows"); } }
++namespace strata::kernels::cpu { void kqbw_gu_rows(int p0, const KqbwMode & p1, const uint8_t * p2, size_t p3, size_t p4, int p5, const void *const * p6, int p7, float *const * p8, int p9, int p10) { strata::metal_engine::missing("strata::kernels::cpu::kqbw_gu_rows"); } }
++namespace strata::kernels::cpu { void kqbw_rows(int p0, const KqbwMode & p1, const uint8_t * p2, size_t p3, int p4, const void *const * p5, int p6, float *const * p7, int p8, int p9) { strata::metal_engine::missing("strata::kernels::cpu::kqbw_rows"); } }
+ namespace strata::kernels::cpu { void q2_0_gguf_rows_multi(const uint8_t * p0, size_t p1, int p2, const ActQ *const * p3, int p4, float *const * p5, int p6, int p7) { strata::metal_engine::missing("strata::kernels::cpu::q2_0_gguf_rows_multi"); } }
+ namespace strata::kernels::cpu { void q2_0_gguf_rows_multi_avx1(const uint8_t * p0, size_t p1, int p2, const ActQ *const * p3, int p4, float *const * p5, int p6, int p7) { strata::metal_engine::missing("strata::kernels::cpu::q2_0_gguf_rows_multi_avx1"); } }
+ namespace strata::kernels::cpu { void q2_0_gguf_rows_multi_avx1_legacy(const uint8_t * p0, size_t p1, int p2, const ActQ *const * p3, int p4, float *const * p5, int p6, int p7) { strata::metal_engine::missing("strata::kernels::cpu::q2_0_gguf_rows_multi_avx1_legacy"); } }
+diff --git a/engine/src/kernels/cpu/kq_avx512bw.cpp b/engine/src/kernels/cpu/kq_avx512bw.cpp
+new file mode 100644
+index 00000000..e310a01d
+--- /dev/null
++++ b/engine/src/kernels/cpu/kq_avx512bw.cpp
+@@ -0,0 +1,443 @@
++// src/kernels/cpu/kq_avx512bw.cpp - the K-quant expert rows (Q4_K / Q5_K / Q6_K against Q8_K) on AVX-512 F/BW/DQ/VL, several tokens
++// at once, BIT-EXACT against the quant layer's Avx2 contract (src/quant/x86/x86_dots.inc: dot_q4_K_q8_K, dot_q5_K_q8_K, dot_q6_K_q8_K,
++// ggml-cpu's __AVX2__ branches).
++//
++// Why: kq_avx512.cpp and the quant layer's *_zmm dots need VNNI, so a Skylake-SP / Skylake-X CPU (AVX-512 F/BW/DQ/VL, no VNNI, no
++// VBMI: cpu_avx512_ok() and cpu_vnni_ok() false) computes every Q4_K / Q5_K / Q6_K expert row with the 256-bit dot, one token at a
++// time.  Unsloth's UD-Q4_K_XL Qwen4 experts are Q4_K / Q5_K gate/up and Q5_K / Q6_K down.
++//
++// How it stays exact.  The contract's chain per 256-value block is integer up to one 8-lane vector `sumi` (lane k holds the scaled
++// products of bytes 4k..4k+3 of every 32-byte group), then one FMA into an 8-lane float accumulator and a horizontal sum at the end:
++//   * the integer chain runs on two 32-byte groups at once: a zmm holds the weights of two sub-blocks against one 64-byte load of the
++//     activation, with the two sub-blocks' scales, so lanes 0-7 and 8-15 are the contract's p16l and p16h; adding the halves gives
++//     its `sumi` lane for lane (integer sums; the maddubs pairs are the same byte pairs, so even a saturating pair saturates alike);
++//   * every float step is the contract's, at its width and in its order: d = y.d * x.d, the 256-bit FMA per block, the 128-bit FMA
++//     of Q4_K's mins, hsum_float_8;
++//   * Q5_K's `summs += dmin * total` is C in the contract, so its compiler decides whether it is one FMA: the caller passes the form
++//     its first-use check found (KqbwMode::q5k_fma), and this file is compiled with -ffp-contract=off so the other form stays a
++//     product and a sum.
++// The weight side (nibbles, high bits, 6-bit scales) is decoded once per block for all the tokens.  native_expert.cpp checks every
++// type against this build's dot on first use (1 to 13 tokens) and runs the per-token dot instead on any difference.
++//
++// Two widths, both exact: 512 (zmm integer chain) and 256 (ymm with the AVX-512VL forms: masked adds for Q5_K's fifth bit).  On
++// Skylake-SP a 512-bit multiply drops the core to its AVX-512 frequency licence; the 256-bit form stays at the AVX2 one.
++//
++// Compiled with -mavx512f -mavx512bw -mavx512dq -mavx512vl -mavx2 -mfma -mf16c -ffp-contract=off (no VNNI, no VBMI), reached only
++// behind cpu_avx512bw_ok().  No static initialisers: the tables are constexpr.  Kernels only: no std:: container (#795).
++#include "strata/kernels/cpu/kq_avx512bw.hpp"
++
++#define GGML_COMMON_DECL_CPP
++#define GGML_COMMON_IMPL_CPP
++#include "ggml-common.h"
++
++#include <immintrin.h>
++
++#include <cmath>
++#include <cstdint>
++#include <cstring>
++
++namespace strata::kernels::cpu {
++namespace {
++
++constexpr int MAXT = 8;   // tokens per group
++
++inline float h2f(uint16_t u) { return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int) u))); }
++// the fp16 pair a block starts with ({d, dmin} for Q4_K / Q5_K)
++inline float half_at(const void* p, int i) {
++    uint16_t h;
++    std::memcpy(&h, (const uint8_t*) p + 2 * i, 2);
++    return h2f(h);
++}
++inline void prefetch_ahead(const void* block, size_t bytes, size_t pf) {
++    if (pf == 0) return;
++    const char* a = (const char*) block + pf;
++    for (size_t o = 0; o < bytes; o += 64) _mm_prefetch(a + o, _MM_HINT_T0);
++}
++
++// the contract's hsum_float_8 (ggml-cpu/arch/x86/quants.c), verbatim
++inline float hsum_float_8(const __m256 x) {
++    __m128 res = _mm256_extractf128_ps(x, 1);
++    res = _mm_add_ps(res, _mm256_castps256_ps128(x));
++    res = _mm_add_ps(res, _mm_movehl_ps(res, res));
++    res = _mm_add_ss(res, _mm_movehdup_ps(res));
++    return _mm_cvtss_f32(res);
++}
++// lanes 0-7 + lanes 8-15 of a 16-lane integer sum: ggml's 8-lane `sumi`
++inline __m256i fold(const __m512i s) { return _mm256_add_epi32(_mm512_castsi512_si256(s), _mm512_extracti64x4_epi64(s, 1)); }
++
++// ---- the tables (constexpr: no constructor runs on a CPU without AVX-512)
++struct Tables {
++    alignas(64) uint8_t sc4_512[4][64];   // Q4_K / Q5_K, zmm j: int16 scale 2j in bytes 0-31, scale 2j+1 in 32-63
++    alignas(64) uint8_t hb5_512[4][64];   // Q5_K, zmm j: the qh bit of sub-block 2j (bytes 0-31), 2j+1 (32-63)
++    alignas(32) uint8_t sc4_256[8][32];   // ggml's k_shuffle (get_scale_shuffle_k4): int16 scale i everywhere
++    alignas(32) uint8_t sc6_512[4][32];   // Q6_K, q: int8 scales 4q, 4q+1, 4q+2, 4q+3, eight bytes each
++    alignas(16) uint8_t sc6_256[8][16];   // ggml's k_shuffle6 (get_scale_shuffle): 2i x8, 2i+1 x8
++    constexpr Tables() : sc4_512{}, hb5_512{}, sc4_256{}, sc6_512{}, sc6_256{} {
++        for (int j = 0; j < 4; ++j)
++            for (int b = 0; b < 64; ++b) {
++                const int s = b < 32 ? 2 * j : 2 * j + 1;
++                sc4_512[j][b] = (uint8_t) (2 * s + (b & 1));
++                hb5_512[j][b] = (uint8_t) (1u << s);
++            }
++        for (int i = 0; i < 8; ++i)
++            for (int b = 0; b < 32; ++b) sc4_256[i][b] = (uint8_t) (2 * i + (b & 1));
++        for (int q = 0; q < 4; ++q)
++            for (int b = 0; b < 32; ++b) sc6_512[q][b] = (uint8_t) (4 * q + b / 8);
++        for (int i = 0; i < 8; ++i)
++            for (int b = 0; b < 16; ++b) sc6_256[i][b] = (uint8_t) (2 * i + b / 8);
++    }
++};
++constexpr Tables kT{};
++static_assert(kT.sc4_512[1][33] == 7 && kT.hb5_512[3][40] == 0x80 && kT.sc6_512[2][17] == 10 && kT.sc6_256[3][9] == 7,
++              "kq_avx512bw tables");
++
++// Q4_K / Q5_K: the 12 bytes of 6-bit scales and mins as ggml unpacks them (mins_and_scales: 8 scales, then 8 mins)
++inline __m256i unpack_scales_mins(const uint8_t* s12) {
++    static constexpr uint32_t kmask1 = 0x3f3f3f3f, kmask2 = 0x0f0f0f0f, kmask3 = 0x03030303;
++    uint32_t utmp[4];
++    std::memcpy(utmp, s12, 12);
++    utmp[3] = ((utmp[2] >> 4) & kmask2) | (((utmp[1] >> 6) & kmask3) << 4);
++    const uint32_t uaux = utmp[1] & kmask1;
++    utmp[1] = (utmp[2] & kmask2) | (((utmp[0] >> 6) & kmask3) << 4);
++    utmp[2] = uaux;
++    utmp[0] &= kmask1;
++    return _mm256_cvtepu8_epi16(_mm_set_epi32((int) utmp[3], (int) utmp[2], (int) utmp[1], (int) utmp[0]));
++}
++
++// ggml's mins term for Q4_K / Q5_K: 4 int32 lanes, mins x (pairs of bsums)
++inline __m128i mins_prod(const __m128i mins, const block_q8_K* y) {
++    const __m256i q8sums = _mm256_loadu_si256((const __m256i*) y->bsums);
++    const __m128i q8s = _mm_hadd_epi16(_mm256_castsi256_si128(q8sums), _mm256_extracti128_si256(q8sums, 1));
++    return _mm_madd_epi16(mins, q8s);
++}
++
++// The four 64-value groups of a Q4_K / Q5_K block's nibbles, sub-blocks (2j, 2j+1) in zmm j's halves.
++inline void nibbles_512(const uint8_t* qs, __m512i w[4]) {
++    const __m512i m4 = _mm512_set1_epi8(0xF);
++    const __m512i a = _mm512_loadu_si512((const void*) qs), b = _mm512_loadu_si512((const void*) (qs + 64));
++    const __m512i la = _mm512_and_si512(a, m4), ha = _mm512_and_si512(_mm512_srli_epi16(a, 4), m4);
++    const __m512i lb = _mm512_and_si512(b, m4), hb = _mm512_and_si512(_mm512_srli_epi16(b, 4), m4);
++    // la's 128-bit lanes are sub-block 0 (two lanes) and sub-block 2, ha's sub-blocks 1 and 3
++    w[0] = _mm512_shuffle_i64x2(la, ha, 0x44);
++    w[1] = _mm512_shuffle_i64x2(la, ha, 0xEE);
++    w[2] = _mm512_shuffle_i64x2(lb, hb, 0x44);
++    w[3] = _mm512_shuffle_i64x2(lb, hb, 0xEE);
++}
++
++// ======================================================================== Q4_K
++template <int W, int NT>
++void q4k_dot(const uint8_t* row, int nb, const void* const* act, float* res, size_t pf) {
++    const block_q4_K* x = (const block_q4_K*) row;
++    __m256 acc[NT];
++    __m128 acc_m[NT];
++    for (int t = 0; t < NT; ++t) { acc[t] = _mm256_setzero_ps(); acc_m[t] = _mm_setzero_ps(); }
++    for (int i = 0; i < nb; ++i) {
++        prefetch_ahead(&x[i], sizeof(block_q4_K), pf);
++        const float xd = half_at(&x[i], 0), xdmin = half_at(&x[i], 1);
++        const __m256i mins_and_scales = unpack_scales_mins(x[i].scales);
++        const __m128i mins = _mm256_extracti128_si256(mins_and_scales, 1);
++        const __m128i sc128 = _mm256_castsi256_si128(mins_and_scales);
++        if constexpr (W == 512) {
++            const __m512i sc4 = _mm512_broadcast_i32x4(sc128);
++            __m512i w[4], sc[4];
++            nibbles_512(x[i].qs, w);
++            for (int j = 0; j < 4; ++j) sc[j] = _mm512_shuffle_epi8(sc4, _mm512_load_si512((const void*) kT.sc4_512[j]));
++            for (int t = 0; t < NT; ++t) {
++                const block_q8_K* y = (const block_q8_K*) act[t] + i;
++                const float d = y->d * xd;
++                const float dmin = -y->d * xdmin;
++                acc_m[t] = _mm_fmadd_ps(_mm_set1_ps(dmin), _mm_cvtepi32_ps(mins_prod(mins, y)), acc_m[t]);
++                __m512i s = _mm512_setzero_si512();
++                for (int j = 0; j < 4; ++j) {
++                    const __m512i q8 = _mm512_loadu_si512((const void*) (y->qs + 64 * j));
++                    s = _mm512_add_epi32(s, _mm512_madd_epi16(sc[j], _mm512_maddubs_epi16(w[j], q8)));
++                }
++                acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(fold(s)), acc[t]);
++            }
++        } else {
++            const __m256i m4 = _mm256_set1_epi8(0xF);
++            const __m256i scales = _mm256_broadcastsi128_si256(sc128);
++            __m256i scale_l[4], scale_h[4], q4l[4], q4h[4];
++            for (int j = 0; j < 4; ++j) {
++                scale_l[j] = _mm256_shuffle_epi8(scales, _mm256_load_si256((const __m256i*) kT.sc4_256[2 * j]));
++                scale_h[j] = _mm256_shuffle_epi8(scales, _mm256_load_si256((const __m256i*) kT.sc4_256[2 * j + 1]));
++                const __m256i q4bits = _mm256_loadu_si256((const __m256i*) (x[i].qs + 32 * j));
++                q4l[j] = _mm256_and_si256(q4bits, m4);
++                q4h[j] = _mm256_and_si256(_mm256_srli_epi16(q4bits, 4), m4);
++            }
++            for (int t = 0; t < NT; ++t) {
++                const block_q8_K* y = (const block_q8_K*) act[t] + i;
++                const float d = y->d * xd;
++                const float dmin = -y->d * xdmin;
++                acc_m[t] = _mm_fmadd_ps(_mm_set1_ps(dmin), _mm_cvtepi32_ps(mins_prod(mins, y)), acc_m[t]);
++                __m256i sumi = _mm256_setzero_si256();
++                for (int j = 0; j < 4; ++j) {
++                    const __m256i q8l = _mm256_loadu_si256((const __m256i*) (y->qs + 64 * j));
++                    const __m256i q8h = _mm256_loadu_si256((const __m256i*) (y->qs + 64 * j + 32));
++                    const __m256i p16l = _mm256_madd_epi16(scale_l[j], _mm256_maddubs_epi16(q4l[j], q8l));
++                    const __m256i p16h = _mm256_madd_epi16(scale_h[j], _mm256_maddubs_epi16(q4h[j], q8h));
++                    sumi = _mm256_add_epi32(sumi, _mm256_add_epi32(p16l, p16h));
++                }
++                acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(sumi), acc[t]);
++            }
++        }
++    }
++    for (int t = 0; t < NT; ++t) {
++        __m128 m = acc_m[t];
++        m = _mm_add_ps(m, _mm_movehl_ps(m, m));
++        m = _mm_add_ss(m, _mm_movehdup_ps(m));
++        res[t] = hsum_float_8(acc[t]) + _mm_cvtss_f32(m);
++    }
++}
++
++// ======================================================================== Q5_K
++// FMA: ggml's `summs += dmin * total` as one FMA (true) or a product then a sum (false), per ggml_q5_K_mins_rounding
++template <int W, int NT, bool FMA>
++void q5k_dot(const uint8_t* row, int nb, const void* const* act, float* res, size_t pf) {
++    const block_q5_K* x = (const block_q5_K*) row;
++    __m256 acc[NT];
++    float summs[NT];
++    for (int t = 0; t < NT; ++t) { acc[t] = _mm256_setzero_ps(); summs[t] = 0.f; }
++    const __m128i mzero = _mm_setzero_si128();
++    for (int i = 0; i < nb; ++i) {
++        prefetch_ahead(&x[i], sizeof(block_q5_K), pf);
++        const float xd = half_at(&x[i], 0), xdmin = half_at(&x[i], 1);
++        const __m256i mins_and_scales = unpack_scales_mins(x[i].scales);
++        const __m128i mins = _mm256_extracti128_si256(mins_and_scales, 1);
++        const __m128i sc128 = _mm256_castsi256_si128(mins_and_scales);
++        const __m256i hbits = _mm256_loadu_si256((const __m256i*) x[i].qh);
++        [[maybe_unused]] __m512i wz[4], scz[4];   // the 512-bit form's
++        [[maybe_unused]] __m256i wy[8], scy[8];   // the 256-bit form's
++        if constexpr (W == 512) {
++            const __m512i sc4 = _mm512_broadcast_i32x4(sc128);
++            const __m512i hb = _mm512_broadcast_i64x4(hbits);
++            const __m512i sixteen = _mm512_set1_epi8(16);
++            nibbles_512(x[i].qs, wz);
++            for (int j = 0; j < 4; ++j) {
++                scz[j] = _mm512_shuffle_epi8(sc4, _mm512_load_si512((const void*) kT.sc4_512[j]));
++                // ggml's q5h: 16 where the sub-block's bit of qh is set (its slli(srli(and(...), bit), 4))
++                const __mmask64 k = _mm512_test_epi8_mask(hb, _mm512_load_si512((const void*) kT.hb5_512[j]));
++                wz[j] = _mm512_mask_add_epi8(wz[j], k, wz[j], sixteen);
++            }
++        } else {
++            const __m256i m4 = _mm256_set1_epi8(0xF), sixteen = _mm256_set1_epi8(16);
++            const __m256i scales = _mm256_broadcastsi128_si256(sc128);
++            for (int j = 0; j < 4; ++j) {
++                const __m256i q5bits = _mm256_loadu_si256((const __m256i*) (x[i].qs + 32 * j));
++                const __m256i l0 = _mm256_and_si256(q5bits, m4);
++                const __m256i l1 = _mm256_and_si256(_mm256_srli_epi16(q5bits, 4), m4);
++                const __mmask32 k0 = _mm256_test_epi8_mask(hbits, _mm256_set1_epi8((char) (1u << (2 * j))));
++                const __mmask32 k1 = _mm256_test_epi8_mask(hbits, _mm256_set1_epi8((char) (1u << (2 * j + 1))));
++                wy[2 * j] = _mm256_mask_add_epi8(l0, k0, l0, sixteen);
++                wy[2 * j + 1] = _mm256_mask_add_epi8(l1, k1, l1, sixteen);
++                scy[2 * j] = _mm256_shuffle_epi8(scales, _mm256_load_si256((const __m256i*) kT.sc4_256[2 * j]));
++                scy[2 * j + 1] = _mm256_shuffle_epi8(scales, _mm256_load_si256((const __m256i*) kT.sc4_256[2 * j + 1]));
++            }
++        }
++        for (int t = 0; t < NT; ++t) {
++            const block_q8_K* y = (const block_q8_K*) act[t] + i;
++            const float d = y->d * xd;
++            const float dmin = -y->d * xdmin;
++            const __m128i prod = mins_prod(mins, y);
++            const __m128i hsum = _mm_hadd_epi32(_mm_hadd_epi32(prod, mzero), mzero);
++            const float total = (float) _mm_extract_epi32(hsum, 0);
++            if constexpr (FMA) {
++                summs[t] = std::fma(dmin, total, summs[t]);
++            } else {
++                const float p = dmin * total;   // -ffp-contract=off: not fused
++                summs[t] = summs[t] + p;
++            }
++            __m256i sumi;
++            if constexpr (W == 512) {
++                __m512i s = _mm512_setzero_si512();
++                for (int j = 0; j < 4; ++j) {
++                    const __m512i q8 = _mm512_loadu_si512((const void*) (y->qs + 64 * j));
++                    s = _mm512_add_epi32(s, _mm512_madd_epi16(scz[j], _mm512_maddubs_epi16(wz[j], q8)));
++                }
++                sumi = fold(s);
++            } else {
++                sumi = _mm256_setzero_si256();
++                for (int j = 0; j < 4; ++j) {
++                    const __m256i q8_0 = _mm256_loadu_si256((const __m256i*) (y->qs + 64 * j));
++                    const __m256i q8_1 = _mm256_loadu_si256((const __m256i*) (y->qs + 64 * j + 32));
++                    const __m256i p16_0 = _mm256_madd_epi16(scy[2 * j], _mm256_maddubs_epi16(wy[2 * j], q8_0));
++                    const __m256i p16_1 = _mm256_madd_epi16(scy[2 * j + 1], _mm256_maddubs_epi16(wy[2 * j + 1], q8_1));
++                    sumi = _mm256_add_epi32(sumi, _mm256_add_epi32(p16_0, p16_1));
++                }
++            }
++            acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(sumi), acc[t]);
++        }
++    }
++    for (int t = 0; t < NT; ++t) res[t] = hsum_float_8(acc[t]) + summs[t];
++}
++
++// ======================================================================== Q6_K
++template <int W, int NT>
++void q6k_dot(const uint8_t* row, int nb, const void* const* act, float* res, size_t pf) {
++    const block_q6_K* x = (const block_q6_K*) row;
++    __m256 acc[NT];
++    for (int t = 0; t < NT; ++t) acc[t] = _mm256_setzero_ps();
++    for (int i = 0; i < nb; ++i) {
++        prefetch_ahead(&x[i], sizeof(block_q6_K), pf);
++        const float xd = h2f(x[i].d);
++        const __m128i scales = _mm_loadu_si128((const __m128i*) x[i].scales);
++        const __m256i scales_16 = _mm256_cvtepi8_epi16(scales);
++        // 512: w[2j] = [q4_0 | q4_1] against q8[128j .. +63], w[2j+1] = [q4_2 | q4_3] against q8[128j+64 .. +127]
++        // (ggml's names), scales 8j..8j+3 and 8j+4..8j+7, sixteen values each.  256: ggml's eight vectors.
++        [[maybe_unused]] __m512i wz[4], scz[4];   // the 512-bit form's
++        [[maybe_unused]] __m256i wy[8], scy[8];   // the 256-bit form's
++        if constexpr (W == 512) {
++            const __m512i m15 = _mm512_set1_epi8(15), m48 = _mm512_set1_epi8(48);
++            const __m256i scb = _mm256_broadcastsi128_si256(scales);
++            for (int q = 0; q < 4; ++q)
++                scz[q] = _mm512_cvtepi8_epi16(_mm256_shuffle_epi8(scb, _mm256_load_si256((const __m256i*) kT.sc6_512[q])));
++            for (int j = 0; j < 2; ++j) {
++                const __m512i l = _mm512_loadu_si512((const void*) (x[i].ql + 64 * j));
++                const __m256i h = _mm256_loadu_si256((const __m256i*) (x[i].qh + 32 * j));
++                // bits 4-5 of each byte: (h & 3) << 4 | (h & 12) << 2, and h & 48 | (h & 192) >> 2
++                const __m512i h01 = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_slli_epi16(h, 4)), _mm256_slli_epi16(h, 2), 1);
++                const __m512i h23 = _mm512_inserti64x4(_mm512_castsi256_si512(h), _mm256_srli_epi16(h, 2), 1);
++                wz[2 * j] = _mm512_or_si512(_mm512_and_si512(l, m15), _mm512_and_si512(h01, m48));
++                wz[2 * j + 1] = _mm512_or_si512(_mm512_and_si512(_mm512_srli_epi16(l, 4), m15), _mm512_and_si512(h23, m48));
++            }
++        } else {
++            const __m256i m3 = _mm256_set1_epi8(3), m15 = _mm256_set1_epi8(15);
++            for (int j = 0; j < 2; ++j) {
++                const __m256i q4bits1 = _mm256_loadu_si256((const __m256i*) (x[i].ql + 64 * j));
++                const __m256i q4bits2 = _mm256_loadu_si256((const __m256i*) (x[i].ql + 64 * j + 32));
++                const __m256i q4bitsH = _mm256_loadu_si256((const __m256i*) (x[i].qh + 32 * j));
++                const __m256i q4h_0 = _mm256_slli_epi16(_mm256_and_si256(q4bitsH, m3), 4);
++                const __m256i q4h_1 = _mm256_slli_epi16(_mm256_and_si256(q4bitsH, _mm256_set1_epi8(12)), 2);
++                const __m256i q4h_2 = _mm256_and_si256(q4bitsH, _mm256_set1_epi8(48));
++                const __m256i q4h_3 = _mm256_srli_epi16(_mm256_and_si256(q4bitsH, _mm256_set1_epi8(-64)), 2);
++                wy[4 * j + 0] = _mm256_or_si256(_mm256_and_si256(q4bits1, m15), q4h_0);
++                wy[4 * j + 1] = _mm256_or_si256(_mm256_and_si256(q4bits2, m15), q4h_1);
++                wy[4 * j + 2] = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(q4bits1, 4), m15), q4h_2);
++                wy[4 * j + 3] = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(q4bits2, 4), m15), q4h_3);
++                for (int k = 0; k < 4; ++k)
++                    scy[4 * j + k] = _mm256_cvtepi8_epi16(_mm_shuffle_epi8(scales, _mm_load_si128((const __m128i*) kT.sc6_256[4 * j + k])));
++            }
++        }
++        for (int t = 0; t < NT; ++t) {
++            const block_q8_K* y = (const block_q8_K*) act[t] + i;
++            const float d = y->d * xd;
++            const __m256i q8sums = _mm256_loadu_si256((const __m256i*) y->bsums);
++            const __m256i q8sclsub = _mm256_slli_epi32(_mm256_madd_epi16(q8sums, scales_16), 5);
++            __m256i sumi;
++            if constexpr (W == 512) {
++                __m512i s = _mm512_setzero_si512();
++                for (int q = 0; q < 4; ++q) {
++                    const __m512i q8 = _mm512_loadu_si512((const void*) (y->qs + 64 * q));
++                    s = _mm512_add_epi32(s, _mm512_madd_epi16(scz[q], _mm512_maddubs_epi16(wz[q], q8)));
++                }
++                sumi = fold(s);
++            } else {
++                sumi = _mm256_setzero_si256();
++                for (int j = 0; j < 2; ++j) {
++                    const int8_t* q8 = y->qs + 128 * j;
++                    const __m256i p16_0 = _mm256_madd_epi16(scy[4 * j + 0], _mm256_maddubs_epi16(wy[4 * j + 0], _mm256_loadu_si256((const __m256i*) (q8 + 0))));
++                    const __m256i p16_1 = _mm256_madd_epi16(scy[4 * j + 1], _mm256_maddubs_epi16(wy[4 * j + 1], _mm256_loadu_si256((const __m256i*) (q8 + 32))));
++                    const __m256i p16_2 = _mm256_madd_epi16(scy[4 * j + 2], _mm256_maddubs_epi16(wy[4 * j + 2], _mm256_loadu_si256((const __m256i*) (q8 + 64))));
++                    const __m256i p16_3 = _mm256_madd_epi16(scy[4 * j + 3], _mm256_maddubs_epi16(wy[4 * j + 3], _mm256_loadu_si256((const __m256i*) (q8 + 96))));
++                    sumi = _mm256_add_epi32(sumi, _mm256_add_epi32(p16_0, p16_1));
++                    sumi = _mm256_add_epi32(sumi, _mm256_add_epi32(p16_2, p16_3));
++                }
++            }
++            sumi = _mm256_sub_epi32(sumi, q8sclsub);
++            acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(sumi), acc[t]);
++        }
++    }
++    for (int t = 0; t < NT; ++t) res[t] = hsum_float_8(acc[t]);
++}
++
++// ======================================================================== rows
++template <int W, int NT>
++inline void dot_row(int type, int q5k_fma, const uint8_t* row, int nb, const void* const* act, float* res, size_t pf) {
++    switch (type) {
++        case 12: q4k_dot<W, NT>(row, nb, act, res, pf); break;
++        case 13:
++            if (q5k_fma) q5k_dot<W, NT, true>(row, nb, act, res, pf);
++            else q5k_dot<W, NT, false>(row, nb, act, res, pf);
++            break;
++        case 14: q6k_dot<W, NT>(row, nb, act, res, pf); break;
++        default: break;
++    }
++}
++
++template <int W, int NT>
++void rows_nt(int type, const KqbwMode& m, const uint8_t* w, size_t row_bytes, int nb, const void* const* act,
++             float* const* out, int r0, int r1) {
++    float s[NT];
++    for (int r = r0; r < r1; ++r) {
++        dot_row<W, NT>(type, m.q5k_fma, w + (size_t) r * row_bytes, nb, act, s, m.prefetch);
++        for (int t = 0; t < NT; ++t) out[t][r] = s[t];
++    }
++}
++
++template <int W, int NT>
++void gu_nt(int type, const KqbwMode& m, const uint8_t* blob, size_t gu_row, size_t up_off, int nb,
++           const void* const* act, float* const* ff, int r0, int r1) {
++    float g[NT], u[NT];
++    for (int r = r0; r < r1; ++r) {
++        dot_row<W, NT>(type, m.q5k_fma, blob + (size_t) r * gu_row, nb, act, g, m.prefetch);
++        dot_row<W, NT>(type, m.q5k_fma, blob + up_off + (size_t) r * gu_row, nb, act, u, m.prefetch);
++        // native_gu_rows' own SwiGLU, the same expression (no product-sum here for -ffp-contract to differ on)
++        for (int t = 0; t < NT; ++t) ff[t][r] = (g[t] / (1.f + std::exp(-g[t]))) * u[t];
++    }
++}
++
++template <int W>
++void rows_w(int type, const KqbwMode& m, const uint8_t* w, size_t row_bytes, int nb, const void* const* act, int nt,
++            float* const* out, int r0, int r1) {
++    for (int t0 = 0; t0 < nt; t0 += MAXT) {
++        const int k = nt - t0 < MAXT ? nt - t0 : MAXT;
++        const void* const* a = act + t0;
++        float* const* o = out + t0;
++        switch (k) {
++            case 1: rows_nt<W, 1>(type, m, w, row_bytes, nb, a, o, r0, r1); break;
++            case 2: rows_nt<W, 2>(type, m, w, row_bytes, nb, a, o, r0, r1); break;
++            case 3: rows_nt<W, 3>(type, m, w, row_bytes, nb, a, o, r0, r1); break;
++            case 4: rows_nt<W, 4>(type, m, w, row_bytes, nb, a, o, r0, r1); break;
++            case 5: rows_nt<W, 5>(type, m, w, row_bytes, nb, a, o, r0, r1); break;
++            case 6: rows_nt<W, 6>(type, m, w, row_bytes, nb, a, o, r0, r1); break;
++            case 7: rows_nt<W, 7>(type, m, w, row_bytes, nb, a, o, r0, r1); break;
++            default: rows_nt<W, 8>(type, m, w, row_bytes, nb, a, o, r0, r1); break;
++        }
++    }
++}
++
++template <int W>
++void gu_w(int type, const KqbwMode& m, const uint8_t* blob, size_t gu_row, size_t up_off, int nb,
++          const void* const* act, int nt, float* const* ff, int r0, int r1) {
++    for (int t0 = 0; t0 < nt; t0 += MAXT) {
++        const int k = nt - t0 < MAXT ? nt - t0 : MAXT;
++        const void* const* a = act + t0;
++        float* const* f = ff + t0;
++        switch (k) {
++            case 1: gu_nt<W, 1>(type, m, blob, gu_row, up_off, nb, a, f, r0, r1); break;
++            case 2: gu_nt<W, 2>(type, m, blob, gu_row, up_off, nb, a, f, r0, r1); break;
++            case 3: gu_nt<W, 3>(type, m, blob, gu_row, up_off, nb, a, f, r0, r1); break;
++            case 4: gu_nt<W, 4>(type, m, blob, gu_row, up_off, nb, a, f, r0, r1); break;
++            case 5: gu_nt<W, 5>(type, m, blob, gu_row, up_off, nb, a, f, r0, r1); break;
++            case 6: gu_nt<W, 6>(type, m, blob, gu_row, up_off, nb, a, f, r0, r1); break;
++            case 7: gu_nt<W, 7>(type, m, blob, gu_row, up_off, nb, a, f, r0, r1); break;
++            default: gu_nt<W, 8>(type, m, blob, gu_row, up_off, nb, a, f, r0, r1); break;
++        }
++    }
++}
++
++}  // namespace
++
++void kqbw_gu_rows(int type, const KqbwMode& m, const uint8_t* blob, size_t gu_row, size_t up_off, int n,
++                  const void* const* act, int nt, float* const* ff, int r0, int r1) {
++    if (m.width == 256) gu_w<256>(type, m, blob, gu_row, up_off, n / QK_K, act, nt, ff, r0, r1);
++    else gu_w<512>(type, m, blob, gu_row, up_off, n / QK_K, act, nt, ff, r0, r1);
++}
++
++void kqbw_rows(int type, const KqbwMode& m, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt,
++               float* const* out, int r0, int r1) {
++    if (m.width == 256) rows_w<256>(type, m, w, row_bytes, n / QK_K, act, nt, out, r0, r1);
++    else rows_w<512>(type, m, w, row_bytes, n / QK_K, act, nt, out, r0, r1);
++}
++
++}  // namespace strata::kernels::cpu
+diff --git a/engine/src/kernels/cpu/kqbw_parity.cpp b/engine/src/kernels/cpu/kqbw_parity.cpp
+new file mode 100644
+index 00000000..87f5cd90
+--- /dev/null
++++ b/engine/src/kernels/cpu/kqbw_parity.cpp
+@@ -0,0 +1,127 @@
++// src/kernels/cpu/kqbw_parity.cpp - the AVX-512BW K-quant expert rows (kq_avx512bw.cpp) against this build's dot, bit for bit.
++//
++//     kqbw_parity [--seeds N]     Q4_K, Q5_K and Q6_K; widths 512 and 256; prefetch 0 and 4096 bytes; N seeds (default 20) of
++//                                 native_expert.cpp's first-use check (n = 256 to 2560, 1 to 13 tokens, gate/up with the SwiGLU and
++//                                 plain rows).  Exits 1 on any difference, 77 (skipped) on a CPU without AVX-512 F/BW/DQ/VL.
++//     kqbw_parity --bench         one thread: rows per second of an expert's gate/up and down rows streamed from DRAM (a buffer far
++//                                 larger than the caches), these rows against the per-token dot, 1 to 4 tokens.
++#include "strata/kernels/cpu/expert_layout.hpp"
++#include "strata/kernels/cpu/kq_avx512bw.hpp"
++#include "strata/kernels/cpu/pool_quant.hpp"
++
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <vector>
++
++namespace cpu = strata::kernels::cpu;
++namespace pq = strata::kernels::cpu::pq;
++
++namespace {
++
++int parity(int seeds) {
++    int bad = 0, runs = 0;
++    for (const int type : {12, 13, 14})
++        for (const int width : {512, 256})
++            for (const size_t pf : {(size_t) 0, (size_t) 4096}) {
++                int q5 = -2, bad_here = 0;
++                for (int s = 0; s < seeds; ++s) {
++                    cpu::KqbwMode m;
++                    m.width = width;
++                    m.prefetch = pf;
++                    const int r = cpu::kqbw_check(type, m, 1000u * (uint32_t) s + 7u);
++                    ++runs;
++                    if (r < 0) {
++                        std::printf("kqbw_parity: FAIL type %d width %d prefetch %zu seed %d\n", type, width, pf, s);
++                        ++bad;
++                        ++bad_here;
++                    } else if (q5 == -2) q5 = r;
++                }
++                std::printf("kqbw_parity: type %d width %d prefetch %4zu: %s%s\n", type, width, pf, bad_here ? "see above" : "bit-exact",
++                            type == 13 && q5 >= 0 ? (q5 ? " (Q5_K mins: one FMA)" : " (Q5_K mins: product then sum)") : "");
++            }
++    std::printf("kqbw_parity: %d checks, %d differ\n", runs, bad);
++    return bad ? 1 : 0;
++}
++
++int bench() {
++    // Qwen4-35B-A3B's expert: n_embd 2048, n_ff 512.  Gate/up rows Q4_K, down rows Q5_K (UD-Q4_K_XL's common pair).
++    constexpr int n_embd = 2048, n_ff = 512, kExperts = 1024;
++    const size_t gu_row = pq::row_size_of(12, n_embd), d_row = pq::row_size_of(13, n_ff);
++    const size_t blob = 2 * gu_row * n_ff + d_row * n_embd;
++    std::vector<uint8_t> w(blob * kExperts);   // ~1.8 GiB: far beyond the caches
++    uint32_t seed = 5u;
++    for (auto& b : w) { seed = seed * 1664525u + 1013904223u; b = (uint8_t) (seed >> 24); }
++    for (size_t e = 0; e < (size_t) kExperts; ++e) {
++        uint8_t* x = w.data() + e * blob;
++        for (size_t r = 0; r < 2 * (size_t) n_ff; ++r)
++            for (size_t k = 0; k < gu_row / 144; ++k) { uint8_t* d = x + r * gu_row + k * 144; d[0] = 0x66; d[1] = 0x2e; d[2] = 0x66; d[3] = 0x2e; }
++        for (size_t r = 0; r < (size_t) n_embd; ++r)
++            for (size_t k = 0; k < d_row / 176; ++k) { uint8_t* d = x + 2 * gu_row * n_ff + r * d_row + k * 176; d[0] = 0x66; d[1] = 0x2e; d[2] = 0x66; d[3] = 0x2e; }
++    }
++    const int at = pq::traits(12).vec_dot_type;
++    const pq::Tr tg = pq::traits(12), td = pq::traits(13), ta = pq::traits(at);
++    if (!tg.has_dot() || !td.has_dot() || !ta.has_from_float() || pq::traits(13).vec_dot_type != at) return 2;
++    std::vector<uint8_t> a(4 * pq::row_size_of(at, n_embd)), h(4 * pq::row_size_of(at, n_ff));
++    const void* ap[4];
++    const void* hp[4];
++    for (int t = 0; t < 4; ++t) {
++        std::vector<float> xf(n_embd), hf(n_ff);
++        for (auto& v : xf) { seed = seed * 1664525u + 1013904223u; v = ((float) (seed >> 20) - 2048.f) / 2048.f; }
++        for (auto& v : hf) { seed = seed * 1664525u + 1013904223u; v = ((float) (seed >> 20) - 2048.f) / 2048.f; }
++        ta.from_float(xf.data(), a.data() + t * pq::row_size_of(at, n_embd), n_embd);
++        ta.from_float(hf.data(), h.data() + t * pq::row_size_of(at, n_ff), n_ff);
++        ap[t] = a.data() + t * pq::row_size_of(at, n_embd);
++        hp[t] = h.data() + t * pq::row_size_of(at, n_ff);
++    }
++    std::vector<float> ffb(4 * n_ff), outb(4 * n_embd);
++    float* ff[4];
++    float* out[4];
++    for (int t = 0; t < 4; ++t) { ff[t] = &ffb[t * n_ff]; out[t] = &outb[t * n_embd]; }
++    cpu::KqbwMode m;
++    m.prefetch = 4096;
++    std::printf("kqbw_parity --bench: one thread, %d experts (%.2f GiB) of Q4_K gate/up + Q5_K down, %d x %d, from DRAM\n", kExperts,
++                (double) w.size() / (1u << 30), n_embd, n_ff);
++    for (int nt = 1; nt <= 4; ++nt) {
++        double ms[2];
++        for (int k = 0; k < 2; ++k) {
++            const auto t0 = std::chrono::steady_clock::now();
++            for (int e = 0; e < kExperts; ++e) {
++                const uint8_t* x = w.data() + (size_t) e * blob;
++                if (k == 0) {
++                    for (int r = 0; r < n_ff; ++r)
++                        for (int t = 0; t < nt; ++t) {
++                            float g, u;
++                            tg.dot(n_embd, &g, x + (size_t) r * gu_row, ap[t]);
++                            tg.dot(n_embd, &u, x + gu_row * n_ff + (size_t) r * gu_row, ap[t]);
++                            ff[t][r] = g * u;
++                        }
++                    for (int r = 0; r < n_embd; ++r)
++                        for (int t = 0; t < nt; ++t) td.dot(n_ff, &out[t][r], x + 2 * gu_row * n_ff + (size_t) r * d_row, hp[t]);
++                } else {
++                    cpu::kqbw_gu_rows(12, m, x, gu_row, gu_row * n_ff, n_embd, ap, nt, ff, 0, n_ff);
++                    cpu::kqbw_rows(13, m, x + 2 * gu_row * n_ff, d_row, n_ff, hp, nt, out, 0, n_embd);
++                }
++            }
++            ms[k] = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / kExperts;
++        }
++        std::printf("  %d token(s): per-token dot %.3f ms/expert, AVX-512BW rows %.3f ms/expert, %.2fx\n", nt, ms[0], ms[1], ms[0] / ms[1]);
++    }
++    return 0;
++}
++
++}  // namespace
++
++int main(int argc, char** argv) {
++    if (!cpu::cpu_avx512bw_ok()) {
++        std::printf("kqbw_parity: SKIP, this CPU (%s) has no AVX-512 F/BW/DQ/VL\n", cpu::cpu_name().c_str());
++        return 77;
++    }
++    int seeds = 20;
++    for (int i = 1; i < argc; ++i) {
++        if (std::strcmp(argv[i], "--bench") == 0) return bench();
++        if (std::strcmp(argv[i], "--seeds") == 0 && i + 1 < argc) seeds = std::atoi(argv[++i]);
++    }
++    return parity(seeds);
++}
+diff --git a/engine/src/kernels/cpu/kqbw_realparity.cpp b/engine/src/kernels/cpu/kqbw_realparity.cpp
+new file mode 100644
+index 00000000..17817ed0
+--- /dev/null
++++ b/engine/src/kernels/cpu/kqbw_realparity.cpp
+@@ -0,0 +1,155 @@
++// src/kernels/cpu/kqbw_realparity.cpp - the pool's native expert rows on REAL weights, dumped for an off/on comparison of STRATA_KQBW.
++//
++//     kqbw_realparity --layers PACK/native_experts.txt --gguf TRUNK.gguf --out FILE [--experts 0,37,101,200,255] [--seed 1]
++//
++// For every layer of native_experts.txt and each listed expert, the expert's gate, up and down rows are read from the GGUF (the
++// absolute offsets the pack records) into the blob layout native_fmt gives, activations of 1 to 8 tokens are drawn (normal values
++// with a few large outliers, quantized the way the pool quantizes them) and native_gu_rows / native_down_rows - the engine's own
++// entry points, so the x4 policy, the STRATA_KQBW hook and its guards run as in a decode - write every float to FILE.  Run it once
++// with STRATA_KQBW unset and once with STRATA_KQBW=1 and compare the two files byte for byte (cmp): the switch claims the same bits.
++// The rows are also hashed per (layer, expert, token count, gate/up | down) on stdout, so two runs can be diffed line by line.
++// Build it in the engine build of the pack's model shape (q4_lite for Qwen4-35B-A3B); it refuses a pack whose expert blob size differs.
++#include "strata/kernels/cpu/native_expert.hpp"
++
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <fstream>
++#include <random>
++#include <sstream>
++#include <string>
++#include <vector>
++
++namespace cpu = strata::kernels::cpu;
++
++namespace {
++
++uint64_t fnv(const void* p, size_t n, uint64_t h = 1469598103934665603ull) {
++    const uint8_t* b = (const uint8_t*) p;
++    for (size_t i = 0; i < n; ++i) { h ^= b[i]; h *= 1099511628211ull; }
++    return h;
++}
++
++bool read_at(std::ifstream& f, void* dst, size_t n, uint64_t off) {
++    f.clear();
++    f.seekg((std::streamoff) off);
++    f.read((char*) dst, (std::streamsize) n);
++    return (size_t) f.gcount() == n;
++}
++
++}  // namespace
++
++int main(int argc, char** argv) {
++    std::string layers, gguf, out, experts_s = "0,37,101,200,255";
++    unsigned seed = 1;
++    for (int i = 1; i + 1 < argc; i += 2) {
++        const std::string a = argv[i];
++        if (a == "--layers") layers = argv[i + 1];
++        else if (a == "--gguf") gguf = argv[i + 1];
++        else if (a == "--out") out = argv[i + 1];
++        else if (a == "--experts") experts_s = argv[i + 1];
++        else if (a == "--seed") seed = (unsigned) std::atoi(argv[i + 1]);
++        else { std::fprintf(stderr, "kqbw_realparity: unknown option %s\n", a.c_str()); return 2; }
++    }
++    if (argc % 2 == 0 || layers.empty() || gguf.empty() || out.empty()) {
++        std::fprintf(stderr, "usage: kqbw_realparity --layers native_experts.txt --gguf TRUNK.gguf --out FILE [--experts a,b,..] [--seed N]\n");
++        return 2;
++    }
++    std::vector<int> experts;
++    {
++        std::stringstream ss(experts_s);
++        std::string t;
++        while (std::getline(ss, t, ',')) {
++            if (t.empty() || t.find_first_not_of("0123456789") != std::string::npos) {
++                std::fprintf(stderr, "kqbw_realparity: --experts wants numbers separated by commas, got \"%s\"\n", experts_s.c_str());
++                return 2;
++            }
++            experts.push_back(std::atoi(t.c_str()));
++        }
++        if (experts.empty()) { std::fprintf(stderr, "kqbw_realparity: --experts is empty\n"); return 2; }
++    }
++    for (const int e : experts)
++        if (e < 0 || e >= (int) strata::core::kCompiledGeometry.n_expert) {
++            std::fprintf(stderr, "kqbw_realparity: expert %d is outside 0..%d\n", e, (int) strata::core::kCompiledGeometry.n_expert - 1);
++            return 2;
++        }
++    const int64_t n_embd = strata::core::kCompiledGeometry.n_embd, n_ff = strata::core::kCompiledGeometry.n_ff;
++    std::ifstream fd(gguf, std::ios::binary);
++    if (!fd) { std::fprintf(stderr, "kqbw_realparity: cannot open %s\n", gguf.c_str()); return 2; }
++    std::FILE* lf = std::fopen(layers.c_str(), "r");
++    if (!lf) { std::fprintf(stderr, "kqbw_realparity: cannot open %s\n", layers.c_str()); return 2; }
++    std::FILE* of = std::fopen(out.c_str(), "wb");
++    if (!of) { std::fprintf(stderr, "kqbw_realparity: cannot write %s\n", out.c_str()); return 2; }
++    std::mt19937 rng(seed);
++    std::normal_distribution<float> nd(0.f, 1.f);
++    std::uniform_int_distribution<int> pick(0, 1 << 30);
++    constexpr int kMaxT = 8;
++    char line[1024];
++    int n_layers = 0, n_calls = 0;
++    while (std::fgets(line, sizeof line, lf)) {
++        int l, g, d;
++        unsigned long long offset, blob_bytes, gate_off, up_off, down_off;
++        char shard[512] = {0};
++        const int got = std::sscanf(line, "%d %d %d %llu %llu %llu %llu %llu %511s", &l, &g, &d, &offset, &blob_bytes, &gate_off, &up_off,
++                                    &down_off, shard);
++        if (got < 8) continue;
++        if (got == 9 && shard[0] != '\0') { std::fprintf(stderr, "kqbw_realparity: layer %d is in shard %s (not read)\n", l, shard); continue; }
++        cpu::NativeFmt f;
++        std::string err;
++        if (!cpu::native_fmt(g, d, n_embd, n_ff, f, err)) { std::fprintf(stderr, "kqbw_realparity: layer %d: %s\n", l, err.c_str()); return 2; }
++        f.layer = l;
++        if (f.bytes != (size_t) blob_bytes) {   // a build compiled for another model shape reads the wrong rows (and would still compare equal)
++            std::fprintf(stderr, "kqbw_realparity: layer %d: this build's expert blob is %zu bytes, the pack's %llu: build it with the pack's STRATA_GEOMETRY\n",
++                         l, f.bytes, blob_bytes);
++            return 2;
++        }
++        std::vector<uint8_t> blob(f.bytes + 64);
++        // activations for this layer: 8 tokens, N(0,1) with ~1% outliers x16 (x) and N(0,0.3) with ~1% x8 (h), quantized as the pool does
++        std::vector<std::vector<uint8_t>> xa(kMaxT, std::vector<uint8_t>(cpu::kNativeActBytes)),
++            ha(kMaxT, std::vector<uint8_t>(cpu::kNativeHBytes));
++        for (int t = 0; t < kMaxT; ++t) {
++            std::vector<float> x((size_t) n_embd), h((size_t) n_ff);
++            for (auto& v : x) { v = nd(rng); if (pick(rng) % 100 == 0) v *= 16.f; }
++            for (auto& v : h) { v = 0.3f * nd(rng); if (pick(rng) % 100 == 0) v *= 8.f; }
++            cpu::native_quant_act(f, x.data(), xa[(size_t) t].data());
++            cpu::native_quant_h(f, h.data(), ha[(size_t) t].data());
++        }
++        const void* ap[kMaxT];
++        const void* hp[kMaxT];
++        for (int t = 0; t < kMaxT; ++t) { ap[t] = xa[(size_t) t].data(); hp[t] = ha[(size_t) t].data(); }
++        for (const int e : experts) {
++            const size_t gu_bytes = f.gu_row * (size_t) n_ff, d_bytes = f.d_row * (size_t) n_embd;
++            if (!read_at(fd, blob.data(), gu_bytes, gate_off + (uint64_t) e * gu_bytes) ||
++                !read_at(fd, blob.data() + f.up_off, gu_bytes, up_off + (uint64_t) e * gu_bytes) ||
++                !read_at(fd, blob.data() + f.down_off, d_bytes, down_off + (uint64_t) e * d_bytes)) {
++                std::fprintf(stderr, "kqbw_realparity: read failed, layer %d expert %d\n", l, e);
++                return 2;
++            }
++            for (const int nt : {1, 2, 3, 4, 5, 8}) {
++                std::vector<float> ff((size_t) kMaxT * n_ff, 0.f), o((size_t) kMaxT * n_embd, 0.f);
++                float* fp[kMaxT];
++                float* op[kMaxT];
++                for (int t = 0; t < kMaxT; ++t) { fp[t] = &ff[(size_t) t * n_ff]; op[t] = &o[(size_t) t * n_embd]; }
++                cpu::native_gu_rows(f, blob.data(), ap, nt, fp, 0, (int) n_ff);
++                cpu::native_down_rows(f, blob.data(), hp, nt, op, 0, (int) n_embd);
++                if (std::fwrite(ff.data(), sizeof(float), (size_t) nt * n_ff, of) != (size_t) nt * n_ff ||
++                    std::fwrite(o.data(), sizeof(float), (size_t) nt * n_embd, of) != (size_t) nt * n_embd) {
++                    std::fprintf(stderr, "kqbw_realparity: cannot write %s\n", out.c_str());
++                    return 2;
++                }
++                std::printf("L%02d e%03d types %d/%d nt %d gu %016llx down %016llx\n", l, e, g, d, nt,
++                            (unsigned long long) fnv(ff.data(), (size_t) nt * n_ff * sizeof(float)),
++                            (unsigned long long) fnv(o.data(), (size_t) nt * n_embd * sizeof(float)));
++                ++n_calls;
++            }
++        }
++        ++n_layers;
++    }
++    std::fclose(lf);
++    if (std::fclose(of) != 0) { std::fprintf(stderr, "kqbw_realparity: cannot write %s\n", out.c_str()); return 2; }
++    if (n_calls == 0) { std::fprintf(stderr, "kqbw_realparity: no expert layer found in the layers file\n"); return 2; }
++    std::fprintf(stderr, "kqbw_realparity: %d layers, %zu experts each, %d gate/up + down calls -> %s\n", n_layers, experts.size(), n_calls,
++                 out.c_str());
++    return n_layers > 0 ? 0 : 1;
++}
+diff --git a/engine/src/kernels/cpu/native_expert.cpp b/engine/src/kernels/cpu/native_expert.cpp
+index b62ae44a..211c472d 100644
+--- a/engine/src/kernels/cpu/native_expert.cpp
++++ b/engine/src/kernels/cpu/native_expert.cpp
+@@ -10,6 +10,7 @@
+ #include "strata/kernels/cpu/iq_avx1.hpp"
+ #include "strata/kernels/cpu/kq_avx2.hpp"
+ #include "strata/kernels/cpu/kq_avx512.hpp"
++#include "strata/kernels/cpu/kq_avx512bw.hpp"
+ #include "strata/kernels/cpu/nvfp4_avx2.hpp"
+ #include "strata/kernels/cpu/nvfp4_avx512.hpp"
+ #include "strata/kernels/cpu/expert_layout.hpp"
+@@ -20,6 +21,9 @@
+ // The weight types' dot products, the activation quantizers and the row geometry: the Strata quant layer (STRATA_OWN_CPU_QUANT, the default build, no
+ // ggml-cpu in the pool) or, as before, ggml-cpu's type traits (pool_quant.hpp).
+ #include "strata/kernels/cpu/pool_quant.hpp"
++#if defined(STRATA_OWN_CPU_QUANT)
++#include "strata/quant/isa.hpp"
++#endif
+ 
+ #include <algorithm>
+ #include <cmath>
+@@ -384,6 +388,129 @@ bool kq512_ok(int type, bool direct) {
+     memo[key] = ok;
+     return ok;
+ }
++
++// The AVX-512BW K-quant rows (kq_avx512bw.cpp): Q4_K / Q5_K / Q6_K gate/up and down rows on a CPU with AVX-512 F/BW/DQ/VL but not
++// what kq_avx512.cpp needs (cpu_avx512_ok(): VNNI and VBMI) and without AVX-512 VNNI at all, i.e. Skylake-SP / Skylake-X, where these rows
++// otherwise run on the quant layer's 256-bit dots, one token per call.  A CPU with AVX-512 VNNI (Cascade Lake and newer) keeps the quant
++// layer's zmm dots: these rows stay off there, and in the ggml-cpu pool build (STRATA_OWN_CPU_QUANT off).  Every token's row is
++// that dot to the bit at any group size, so one token takes
++// them too and no output changes; each type is checked once against this build's dot (1 to 13 tokens, n = 256 to 2560, the SwiGLU
++// included), trying both roundings of Q5_K's mins term, and a type that differs keeps the per-token dot.  OPT-IN (a new CPU path;
++// the default stays the per-token dot): STRATA_KQBW=1.  Read on first use:
++//   STRATA_KQBW_WIDTH=256: the integer chain in ymm (AVX-512VL forms, no 512-bit frequency licence);
++//   STRATA_KQBW_PF=<bytes>: prefetch distance ahead of the block being decoded (default 4096, below 64 = off, at most 65536; a prefetch never
++//   changes a result);  STRATA_KQBW_MIN=N: from N tokens in the call on (default 1).
++struct KqbwUse {
++    bool on = false;
++    KqbwMode mode;
++    int min_tokens = 1;
++};
++const KqbwUse& kqbw_use() {
++    static const KqbwUse u = [] {
++        KqbwUse v;
++        const char* e = std::getenv("STRATA_KQBW");
++#if defined(STRATA_OWN_CPU_QUANT)
++        const bool avx2_dots = strata::quant::best_isa() != strata::quant::Isa::Avx512;   // the quant layer runs its 256-bit dots (no VNNI)
++#else
++        const bool avx2_dots = false;                      // the ggml-cpu pool build: other dots than the ones these rows match, so off
++#endif
++        v.on = e != nullptr && e[0] == '1' && e[1] == '\0' && cpu_isa_cap() >= 3 && cpu_avx512bw_ok() && !cpu_avx512_ok() && avx2_dots &&
++               cpu_avx2_ok();
++        const char* w = std::getenv("STRATA_KQBW_WIDTH");
++        v.mode.width = w != nullptr && std::atoi(w) == 256 ? 256 : 512;
++        const char* pf = std::getenv("STRATA_KQBW_PF");
++        const long b = pf != nullptr && pf[0] != '\0' ? std::atol(pf) : 4096;
++        v.mode.prefetch = b < 64 ? 0 : (size_t) std::min(b, 65536L);
++        const char* mn = std::getenv("STRATA_KQBW_MIN");
++        v.min_tokens = mn != nullptr && mn[0] != '\0' ? std::max(1, std::atoi(mn)) : 1;
++        return v;
++    }();
++    return u;
++}
++}  // namespace
++int kqbw_check(int type, const KqbwMode& mode, uint32_t seed0) {
++    const Tr tr = traits(type);
++    if (!tr.has_dot()) return -1;
++    const Tr ta = traits(tr.vec_dot_type);
++    if (!ta.has_from_float()) return -1;
++    const size_t bb = type_size_of(type);
++    for (const int fma : (type == 13 ? std::vector<int>{1, 0} : std::vector<int>{1})) {
++        KqbwMode m = mode;
++        m.q5k_fma = fma;
++        bool ok = true;
++        uint32_t seed = seed0 + (uint32_t) type;
++        auto rnd = [&seed] { seed = seed * 1664525u + 1013904223u; return seed >> 8; };
++        for (const int n : {256, 512, 2048, 2560}) {
++            if (!ok) break;
++            constexpr int rows = 16, kT = 13;
++            const size_t rb = row_size_of(type, (int64_t) n), nb = rb / bb;
++            std::vector<uint8_t> w((size_t) 2 * rows * rb);
++            for (auto& b : w) b = (uint8_t) rnd();
++            for (int r = 0; r < 2 * rows; ++r)
++                for (size_t k = 0; k < nb; ++k) {
++                    uint8_t* d = &w[(size_t) r * rb + k * bb];
++                    if (type == 14) { d[208] = 0x66; d[209] = 0x2e; }                   // Q6_K::d after ql[128], qh[64], scales[16]
++                    else { d[0] = 0x66; d[1] = 0x2e; d[2] = 0x66; d[3] = 0x2e; }        // d, dmin ~ 0.1 (f16)
++                }
++            const size_t ab = row_size_of(tr.vec_dot_type, (int64_t) n);
++            std::vector<uint8_t> act((size_t) kT * ab);
++            const void* ap[kT];
++            for (int t = 0; t < kT; ++t) {
++                std::vector<float> x((size_t) n);
++                for (auto& v : x) v = ((float) (rnd() % 2001) - 1000.f) * 0.001f * (t % 3 == 0 ? 4.f : 1.f);
++                ta.from_float(x.data(), act.data() + (size_t) t * ab, n);
++                ap[t] = act.data() + (size_t) t * ab;
++            }
++            for (const int nt : {1, 2, 3, 5, 8, 9, 13}) {
++                std::vector<float> got((size_t) nt * rows), want((size_t) nt * rows);
++                float* gp[kT];
++                for (int t = 0; t < nt; ++t) gp[t] = &got[(size_t) t * rows];
++                kqbw_gu_rows(type, m, w.data(), rb, (size_t) rows * rb, n, ap, nt, gp, 0, rows);
++                for (int t = 0; t < nt; ++t)
++                    for (int r = 0; r < rows; ++r) {
++                        float g = 0.f, u = 0.f;
++                        tr.dot(n, &g, w.data() + (size_t) r * rb, ap[t]);
++                        tr.dot(n, &u, w.data() + (size_t) rows * rb + (size_t) r * rb, ap[t]);
++                        want[(size_t) t * rows + r] = (g / (1.f + std::exp(-g))) * u;
++                    }
++                if (std::memcmp(got.data(), want.data(), got.size() * sizeof(float)) != 0) { ok = false; break; }
++                kqbw_rows(type, m, w.data(), rb, n, ap, nt, gp, 0, rows);
++                for (int t = 0; t < nt; ++t)
++                    for (int r = 0; r < rows; ++r) tr.dot(n, &want[(size_t) t * rows + r], w.data() + (size_t) r * rb, ap[t]);
++                if (std::memcmp(got.data(), want.data(), got.size() * sizeof(float)) != 0) { ok = false; break; }
++            }
++        }
++        if (ok) return fma;
++    }
++    return -1;
++}
++namespace {
++// the mode of Q4_K / Q5_K / Q6_K, checked once (the first call, from whichever pool thread); null where the rows are not taken
++const KqbwMode* kqbw_mode(int type) {
++    struct Modes {
++        bool ok[3] = {false, false, false};
++        KqbwMode m[3];
++    };
++    static const Modes s = [] {
++        Modes v;
++        const KqbwUse& u = kqbw_use();
++        if (!u.on) return v;
++        for (int i = 0; i < 3; ++i) {
++            v.m[i] = u.mode;
++            const int r = kqbw_check(12 + i, u.mode, 60138u);
++            if (r < 0)
++                std::fprintf(stderr, "strata: the AVX-512BW rows of type %d differ from this build's dot: its dot runs per token instead\n", 12 + i);
++            v.ok[i] = r >= 0;
++            if (r >= 0) v.m[i].q5k_fma = r;
++        }
++        std::fprintf(stderr, "strata generate: CPU K-quant expert rows: AVX-512BW, %d-bit, prefetch %zu B, from %d token(s); "
++                             "Q4_K %s, Q5_K %s (mins %s), Q6_K %s\n",
++                     u.mode.width, u.mode.prefetch, u.min_tokens, v.ok[0] ? "on" : "off", v.ok[1] ? "on" : "off",
++                     !v.ok[1] ? "-" : v.m[1].q5k_fma ? "fma" : "mul+add", v.ok[2] ? "on" : "off");
++        return v;
++    }();
++    return type >= 12 && type <= 14 && s.ok[type - 12] ? &s.m[type - 12] : nullptr;
++}
+ }  // namespace
+ 
+ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt& f, std::string& err) {
+@@ -729,6 +856,12 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
+         kq512_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1, rdna23_cpu);
+         return;
+     }
++    // the AVX-512BW K-quant rows on an AVX-512 CPU without VNNI + VBMI (kq_avx512bw.cpp, see kqbw_use): the per-token dot's bits
++    if (!rdna23_cpu && f.tail_off == 0 && nt >= kqbw_use().min_tokens && (Arithmetic == NativeArithmetic::Default || flavour_avx2()))
++        if (const KqbwMode* km = kqbw_mode(f.gu_type)) {
++            kqbw_gu_rows(f.gu_type, *km, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
++            return;
++        }
+     // KQ matches the ggml AVX2/FMA dot; other builds keep their own singleton arithmetic.
+     if (kq && f.gu_type == 12 && nt >= 2 &&
+         (Arithmetic == NativeArithmetic::Default || (flavour_avx2()))) {   // one token: ggml's own dot below (the same bits, less overhead)
+@@ -882,6 +1015,11 @@ void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void*
+         kq512_rows(f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1, rdna23_cpu);
+         return;
+     }
++    if (!rdna23_cpu && f.tail_off == 0 && nt >= kqbw_use().min_tokens && (Arithmetic == NativeArithmetic::Default || flavour_avx2()))
++        if (const KqbwMode* km = kqbw_mode(f.d_type)) {   // the AVX-512BW K-quant rows (see native_gu_rows_impl)
++            kqbw_rows(f.d_type, *km, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
++            return;
++        }
+     if (cpu_avx2_ok() && kq && nt >= 2 && (f.d_type == 7 || f.d_type == 8) &&
+         (Arithmetic == NativeArithmetic::Default || (flavour_avx2()))) {   // Q5_1 / Q8_0 down: bit-exact, any group size
+         kq256_rows(f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
+diff --git a/engine/src/kernels/cpu/portable.cpp b/engine/src/kernels/cpu/portable.cpp
+index 5f5b88b7..53e72392 100644
+--- a/engine/src/kernels/cpu/portable.cpp
++++ b/engine/src/kernels/cpu/portable.cpp
+@@ -1,6 +1,6 @@
+ // src/kernels/cpu/portable.cpp - the CPU kernel symbols on a non-x86 build (aarch64: DGX Spark / GB10, Grace).
+ //
+-// Replaces expert.cpp, q2_avx2.cpp, iq_avx2.cpp, iq_avx512.cpp, kq_avx2.cpp and kq_avx1.cpp, which are AVX-only.
++// Replaces expert.cpp, q2_avx2.cpp, iq_avx2.cpp, iq_avx512.cpp, kq_avx2.cpp, kq_avx1.cpp and kq_avx512bw.cpp, which are AVX-only.
+ // What a native (GGUF) pack needs from this file is the activation quantizer (expert.cpp's scalar loop, bitwise
+ // the same as its AVX-512 version) and the BF16 router dot (NEON).  The i-quant / k-quant multi-token kernels
+ // report themselves unsupported, so native_expert.cpp takes ggml-cpu's vec_dot, which has NEON paths.  The
+@@ -12,6 +12,7 @@
+ #include "strata/kernels/cpu/iq_avx512.hpp"
+ #include "strata/kernels/cpu/kq_avx1.hpp"
+ #include "strata/kernels/cpu/kq_avx2.hpp"
++#include "strata/kernels/cpu/kq_avx512bw.hpp"
+ #include "strata/kernels/cpu/iq_avx1.hpp"
+ #include "strata/kernels/cpu/nvfp4_avx2.hpp"
+ #include "strata/kernels/cpu/nvfp4_avx512.hpp"
+@@ -169,6 +170,12 @@ void kq512_gu_rows(int, const uint8_t*, size_t, size_t, int, const void* const*,
+ void kq512_rows(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int, bool) {
+     unsupported("the AVX-512 k-quant kernel");
+ }
++void kqbw_gu_rows(int, const KqbwMode&, const uint8_t*, size_t, size_t, int, const void* const*, int, float* const*, int, int) {
++    unsupported("the AVX-512BW k-quant kernel");
++}
++void kqbw_rows(int, const KqbwMode&, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {
++    unsupported("the AVX-512BW k-quant kernel");
++}
+ void bf16_rows_dot_multi_avx1(const uint16_t*, int, int, const float*, int, float*) {
+     unsupported("the AVX1 router dot");
+ }
+diff --git a/engine/sycl/CMakeLists.txt b/engine/sycl/CMakeLists.txt
+index c77e5765..bd059dad 100644
+--- a/engine/sycl/CMakeLists.txt
++++ b/engine/sycl/CMakeLists.txt
+@@ -249,7 +249,7 @@ if(STRATA_NATIVE_EXPERTS)
+     message(STATUS "Strata SYCL: no ggml in this build (own CPU pool, parity tests off)")
+   endif()
+   strata_resolve(_cpu_native src/kernels/cpu/native_expert.cpp src/kernels/cpu/iq_avx512.cpp src/kernels/cpu/iq_avx2.cpp
+-                             src/kernels/cpu/kq_avx2.cpp src/kernels/cpu/kq_dots_avx2.cpp src/kernels/cpu/kq_avx512.cpp src/kernels/cpu/kq_avx1.cpp   # 0.1.31: the Q4_K/Q5_K/Q5_1/Q8_0 expert rows
++                             src/kernels/cpu/kq_avx2.cpp src/kernels/cpu/kq_dots_avx2.cpp src/kernels/cpu/kq_avx512.cpp src/kernels/cpu/kq_avx512bw.cpp src/kernels/cpu/kq_avx1.cpp   # 0.1.31: the Q4_K/Q5_K/Q5_1/Q8_0 expert rows
+                              src/kernels/cpu/q2_avx1.cpp src/kernels/cpu/iq_avx1.cpp   # 0.1.42: AVX1 (no AVX2) Q2_0 / i-quant rows
+                              src/kernels/cpu/nvfp4_avx512.cpp src/kernels/cpu/nvfp4_avx2.cpp   # NVFP4 expert rows (native_expert.cpp calls them)
+                              src/kernels/cpu/tq_cpu.cpp src/kernels/cpu/tq_avx2.cpp src/kernels/cpu/tq_avx512.cpp)   # Gyro trellis CPU rows (native_expert.cpp calls them; the SYCL GPU path does not run these types)
+@@ -265,6 +265,8 @@ if(STRATA_NATIVE_EXPERTS)
+   set_source_files_properties(${STRATA_ROOT}/src/kernels/cpu/kq_avx2.cpp ${STRATA_ROOT}/src/kernels/cpu/kq_dots_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
+   set_source_files_properties(${STRATA_ROOT}/src/kernels/cpu/kq_avx512.cpp PROPERTIES COMPILE_OPTIONS
+     "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx512vbmi;-mavx2;-mfma;-mf16c")
++  set_source_files_properties(${STRATA_ROOT}/src/kernels/cpu/kq_avx512bw.cpp PROPERTIES COMPILE_OPTIONS
++    "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx2;-mfma;-mf16c;-ffp-contract=off")   # AVX-512BW K-quant rows (no VNNI / VBMI)
+   set_source_files_properties(${STRATA_ROOT}/src/kernels/cpu/kq_avx1.cpp PROPERTIES COMPILE_OPTIONS "-mavx")
+   set_source_files_properties(${STRATA_ROOT}/src/kernels/cpu/q2_avx1.cpp ${STRATA_ROOT}/src/kernels/cpu/iq_avx1.cpp PROPERTIES
+     COMPILE_OPTIONS "-msse4.2;-mavx;-mno-avx2;-mno-fma;-mno-f16c")
+diff --git a/terminal/data/settings-register.json b/terminal/data/settings-register.json
+index f00c9b18..84d638ba 100644
+--- a/terminal/data/settings-register.json
++++ b/terminal/data/settings-register.json
+@@ -36456,6 +36456,118 @@
+    "retire_after": "",
+    "retired_in": ""
+   },
++  {
++   "name": "STRATA_KQBW",
++   "backends": [
++    "cpu"
++   ],
++   "reads": [
++    {
++     "file": "engine/src/kernels/cpu/native_expert.cpp",
++     "line": 411,
++     "backend": "cpu",
++     "fn": "getenv"
++    }
++   ],
++   "parse": "flag",
++   "default_state": "off",
++   "code_default": null,
++   "engine_sets": [],
++   "engine_defaults": [],
++   "launch_files": [],
++   "launch_sets": [],
++   "launch_reads": [],
++   "doc_mentions": [],
++   "status": "opt-in",
++   "owner": "",
++   "note": "1 = Q4_K/Q5_K/Q6_K CPU expert rows on AVX-512BW CPUs without VNNI (Skylake-SP / Skylake-X); off by default; each type is checked bit-exact against the contract dot at first use",
++   "retire_after": "",
++   "retired_in": ""
++  },
++  {
++   "name": "STRATA_KQBW_MIN",
++   "backends": [
++    "cpu"
++   ],
++   "reads": [
++    {
++     "file": "engine/src/kernels/cpu/native_expert.cpp",
++     "line": 424,
++     "backend": "cpu",
++     "fn": "getenv"
++    }
++   ],
++   "parse": "int",
++   "default_state": null,
++   "code_default": "1",
++   "engine_sets": [],
++   "engine_defaults": [],
++   "launch_files": [],
++   "launch_sets": [],
++   "launch_reads": [],
++   "doc_mentions": [],
++   "status": "opt-in",
++   "owner": "",
++   "note": "with STRATA_KQBW=1: the fewest tokens of an expert call that take the AVX-512BW rows (default 1)",
++   "retire_after": "",
++   "retired_in": ""
++  },
++  {
++   "name": "STRATA_KQBW_PF",
++   "backends": [
++    "cpu"
++   ],
++   "reads": [
++    {
++     "file": "engine/src/kernels/cpu/native_expert.cpp",
++     "line": 421,
++     "backend": "cpu",
++     "fn": "getenv"
++    }
++   ],
++   "parse": "int",
++   "default_state": null,
++   "code_default": "4096",
++   "engine_sets": [],
++   "engine_defaults": [],
++   "launch_files": [],
++   "launch_sets": [],
++   "launch_reads": [],
++   "doc_mentions": [],
++   "status": "opt-in",
++   "owner": "",
++   "note": "with STRATA_KQBW=1: software prefetch distance in bytes ahead of the row walk (default 4096; below 64 = off)",
++   "retire_after": "",
++   "retired_in": ""
++  },
++  {
++   "name": "STRATA_KQBW_WIDTH",
++   "backends": [
++    "cpu"
++   ],
++   "reads": [
++    {
++     "file": "engine/src/kernels/cpu/native_expert.cpp",
++     "line": 419,
++     "backend": "cpu",
++     "fn": "getenv"
++    }
++   ],
++   "parse": "int",
++   "default_state": null,
++   "code_default": "512",
++   "engine_sets": [],
++   "engine_defaults": [],
++   "launch_files": [],
++   "launch_sets": [],
++   "launch_reads": [],
++   "doc_mentions": [],
++   "status": "opt-in",
++   "owner": "",
++   "note": "with STRATA_KQBW=1: 256 = the same kernels on 256-bit vectors (default 512)",
++   "retire_after": "",
++   "retired_in": ""
++  },
+   {
+    "name": "STRATA_KQ_GU_LANES",
+    "backends": [
+diff --git a/tools/check_isa_guard.py b/tools/check_isa_guard.py
+index d65c62d4..1473cc1d 100644
+--- a/tools/check_isa_guard.py
++++ b/tools/check_isa_guard.py
+@@ -41,9 +41,10 @@ WIDE_PUBLIC = {
+     "tq_rows_avx512", "q50_512_down_rows", "iq512_fused_gu_rows", "iq512_reference_gu_rows", "iq512x_rows",                        # trellis rows (tq_cpu.cpp: behind cpu_avx512_ok())
+     "i8_cpu_avx512_quantize", "i8_cpu_avx512_expert", "i8_cpu_avx512_expert_wide",   # STRATA_RDNA23's int8 CPU expert (prefill.cpp: behind i8_cpu_avx512_supported, native_expert.cpp)
+     "r23_avx512_transpose_vec", "r23_avx512_dot_rows", "r23_avx512_fwht128_transpose",   # q4lite's STRATA_RDNA23 CPU pool (q4_moe_cpu_rdna23.cpp: behind rdna23_avx512_supported)
++    "kqbw_gu_rows", "kqbw_rows",   # K-quant rows on AVX-512BW without VNNI (native_expert.cpp: behind STRATA_KQBW=1 and cpu_avx512bw_ok())
+ }
+ WIDE_OBJECTS = ("expert.cpp", "iq_avx512.cpp", "iq_avx2.cpp", "q2_avx2.cpp", "kq_avx2.cpp", "kq_avx512.cpp", "nvfp4_avx512.cpp", "tq_avx512.cpp",
+-                "q4_moe_cpu_rdna23_avx512.cpp")
++                "q4_moe_cpu_rdna23_avx512.cpp", "kq_avx512bw.cpp")
+ # Also compiled above the baseline (AVX2/FMA for nvfp4_avx2, AVX for the older CPUs' rows) and reached only behind a CPU
+ # check.  STATIC INITIALISERS in any of these run on EVERY CPU at program start (#2324: nvfp4_avx2.cpp / nvfp4_avx512.cpp
+ # built a table in a constructor, the compiler used AVX/FMA for it, and a Westmere / Sandy Bridge Xeon died with an
