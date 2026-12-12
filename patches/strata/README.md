@@ -6,19 +6,21 @@ You don't need Lomina for any of it.
 
 ## What Strata does here
 
-Qwen4-35B-A3B, UD-Q4_K_XL, one GPU per server. Strata ran with its own setup defaults, our Lomina builds with their production settings. Both engines read the same GGUF file. Strata's setup also rounds the 302 dense tensors to BF16 for its own pack, the same as for every user. Measured back to back in one session on 9 December 2026, tok/s (each engine started twice, 3 runs per start, the mean of the two medians):
+Qwen4-35B-A3B, UD-Q4_K_XL, one GPU per server. Strata ran with its own setup defaults, our Lomina builds with their production settings. Both engines read the same GGUF file. Both draft with Qwen's updated MTP weights: Strata packs them from Qwen's release, Lomina now reads them from the updated GGUF (see the update below). Strata's setup also rounds the 302 dense tensors to BF16 for its own pack, the same as for every user. Strata was measured on 9 December 2026, the Lomina columns on 12 December, with the same steps and clients. tok/s, each engine started twice, 3 runs per start, the mean of the two medians:
 
 | | RTX 3090 Lomina | RTX 3090 Strata | RTX 3060 Lomina | RTX 3060 Strata |
 |---|---|---|---|---|
-| 1 stream, temperature 0 | 144 | **223** (+55%) | 72 | **91** (+26%) |
-| 1 stream, sampled | 120 | **209** (+74%) | 66 | **89** (+34%) |
-| prompt reading, 34K tokens | 2,915 | **3,424** (+17%) | 1,095 | **1,380** (+26%) |
-| 2 streams, temperature 0, total | 183 | 181 | **91** | 75 |
-| 2 streams, sampled, total | 165 | **189** (+14%) | **85** | 76 |
+| 1 stream, temperature 0 | 152 | **223** (+47%) | 70 | **91** (+30%) |
+| 1 stream, sampled | 134 | **209** (+57%) | 65 | **89** (+37%) |
+| prompt reading, 34K tokens | 2,900 | **3,424** (+18%) | 1,083 | **1,380** (+27%) |
+| 2 streams, temperature 0, total | 172 | 181 | **88** | 75 |
+| 2 streams, sampled, total | 163 | **189** (+16%) | **83** | 76 |
+
+Update, 12 December. Our first version of this table was not fair to Lomina. Strata builds its MTP drafter from Qwen's updated MTP weights of 7 December. Our Lomina builds still used the MTP layer of the GGUF file from 4 December. Unsloth has since put the updated layer into the file, so we measured Lomina again with it, old and new file back to back (old, new, new, old). On the RTX 3090 the new layer gives Lomina +10% at one stream and +12% sampled, with more MTP drafts accepted (72% against 62%). At two streams it changes nothing beyond noise. On the RTX 3060 it is 3% slower at one stream and the same at two streams. The old file measured the same day was within 5% of our 9 December numbers, so the two sessions compare well. Greedy text is the same with both files. Strata still leads at one stream and in prompt reading.
 
 Accuracy is in the same band as ours. We measure KL divergence against llama.cpp's own logits of the same file and divide it by llama.cpp's own CPU-vs-CUDA difference. Strata got 0.96 on the RTX 3090 and 1.06 on the RTX 3060. Our gate is 1.5.
 
-The bigger quant is fast too. With UD-Q6_K_XL and our accuracy settings (listed below), Strata did 197 tok/s on the RTX 3090 and 83 tok/s on the RTX 3060 at one stream, in a session on 10 December. That is more than our Lomina builds did with the smaller Q4 file the day before. Different sessions, so compare roughly. Its KL to llama.cpp's Q6 logits was at llama.cpp's own CPU-vs-CUDA level, a ratio of 0.97 to 1.04 over our runs.
+The bigger quant is fast too. With UD-Q6_K_XL and our accuracy settings (listed below), Strata did 197 tok/s on the RTX 3090 and 83 tok/s on the RTX 3060 at one stream, in a session on 10 December. That is more than our Lomina builds do with the smaller Q4 file, also with the updated MTP layer. Different sessions, so compare roughly. Its KL to llama.cpp's Q6 logits was at llama.cpp's own CPU-vs-CUDA level, a ratio of 0.97 to 1.04 over our runs.
 
 What made it easy to test and build on:
 
